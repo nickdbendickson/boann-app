@@ -17,6 +17,7 @@ import os
 import numpy as np
 
 from . import bc9
+from . import bridge as br
 from . import culvert as cv
 from . import deckio as bl
 
@@ -111,12 +112,18 @@ class Deck:
         os.makedirs(res, exist_ok=True)
         self.root = os.path.join(res, str(par.get("resroot", "run")))
         self.breach = TerrainBreach.read(self, path("breachfile")) if "breachfile" in par else None
-        # bridges (bridge.py) run on ACC only so far: stop rather than run the deck as open sky
-        if has("bridgefile"):
-            raise EngineError("the .par file has a bridgefile, which Boann's FV-family engines do "
-                              "not run yet. Use the ACC engine for bridges.")
-        # culverts (culvert.py): FV1 runs them; the other FV-family engines refuse them
         self.grid = grid
+        # bridges (bridge.py): FV1 runs them; the other FV-family engines refuse them
+        self.bridges, self.bridge_settings = [], None
+        if has("bridgefile"):
+            try:
+                self.bridge_settings, self.bridges = br.load(path("bridgefile"), grid, self.z,
+                                                             par)
+            except br.BridgeError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the bridge file: {}".format(e))
+        # culverts (culvert.py): FV1 runs them; the other FV-family engines refuse them
         self.culverts, self.culvert_settings = [], None
         if has("culvertfile"):
             try:
@@ -230,6 +237,14 @@ def refuse_culverts(deck, engine):
         raise EngineError(
             "the .par file has a culvertfile, which Boann's {} engine does not run yet. Use the "
             "ACC, NIT or FV1 engine for culverts.".format(engine))
+
+
+def refuse_bridges(deck, engine):
+    """Only ACC, NIT and FV1 run bridges so far: stop rather than run the deck as open sky."""
+    if getattr(deck, "bridges", None):
+        raise EngineError(
+            "the .par file has a bridgefile, which Boann's {} engine does not run yet. Use the "
+            "ACC, NIT or FV1 engine for bridges.".format(engine))
 
 
 def refuse_breach(deck, engine):

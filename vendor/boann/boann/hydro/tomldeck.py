@@ -28,7 +28,7 @@ writes that .par so it can be read or kept.
     breach = "breach.txt"        # breachfile
     gauges = "run.gauge"         # gaugefile
     culverts = "run.culvert"     # culvertfile (ACC, NIT, FV1; culvert_* tuning words go in [solver])
-    bridges = "run.bridge"       # bridgefile (ACC; bridge_rules goes in [solver])
+    bridges = "run.bridge"       # bridgefile (ACC, NIT, FV1; bridge_rules goes in [solver])
     physicalinflow = true
 
     [output]

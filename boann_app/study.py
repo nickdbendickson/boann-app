@@ -12,7 +12,9 @@ study.json
     n_table ({NLCD class: n}, the person's changes to fetch.NLCD's values),
     watershed ({outlet, area_km2, bbox, touches_edge} from the last "Find watershed", or None),
     culverts [{name, x1, y1, x2, y2 (upstream end first), shape (box|pipe), span, rise,
-    barrels, inv_up, inv_dn (None = the DEM's lowest bed near that end), n, inlet}],
+    barrels, inv_up, inv_dn (None = the DEM's lowest bed near that end), n, inlet, blocked
+    (blocked share of the opening, 0 to 0.9; Boann 10.12.0), block_method (area: sediment on the
+    floor; energy: debris at the entrance)}],
     bridges [{name, x1, y1, x2, y2 (the upstream deck edge, abutment to abutment), deck_top,
     low_chord (None = from the DEM / deck depth), piers, pier_width}]
     Structure sizes, inverts and deck levels are metres; their positions are in the DEM's
@@ -58,7 +60,7 @@ CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_
                   "pipe_cmp_projecting")
 # solvers that run each kind of structure in the bundled Boann
 CULVERT_SOLVERS = ("acc", "fv", "nit")
-BRIDGE_SOLVERS = ("acc",)
+BRIDGE_SOLVERS = ("acc", "fv", "nit")        # fv and nit from Boann 10.11.0
 
 
 class StudyError(ValueError):
@@ -192,6 +194,14 @@ class Study(object):
             d["inlet"] = str(q.get("inlet") or "")
             if d["inlet"] not in CULVERT_INLETS:
                 raise StudyError("unknown culvert inlet {!r}".format(d["inlet"]))
+            v = q.get("blocked")
+            d["blocked"] = 0.0 if v in (None, "") else _number(v, "culvert blocked")
+            if not 0.0 <= d["blocked"] <= 0.9:
+                raise StudyError("culvert {}: blocked is a share of the opening, 0 to 0.9".format(
+                    d["name"]))
+            d["block_method"] = str(q.get("block_method") or "area").lower()
+            if d["block_method"] not in ("area", "energy"):
+                raise StudyError("culvert {}: blockage method is area or energy".format(d["name"]))
             culverts.append(d)
         c["culverts"] = culverts
         bridges = []
@@ -388,6 +398,11 @@ class Study(object):
                 parts.append("n={:g}".format(q["n"]))
             if q.get("inlet"):
                 parts.append("inlet={}".format(q["inlet"]))
+            if q.get("blocked"):
+                parts.append("br={:g}".format(q["blocked"]))
+                parts.append("bm={}".format(q.get("block_method") or "area"))
+                notes.append("culvert {}: {:.0f} % blocked ({} method)".format(
+                    q["name"], 100 * q["blocked"], q.get("block_method") or "area"))
             cl.append(" ".join(parts))
         bl = []
         for b in self.cfg["bridges"]:

@@ -51,11 +51,12 @@ from . import nit_backend as nb
 from . import backends as be
 from . import bc9
 from . import culvert as cv
+from . import bridge as br
 from . import restart
 from . import tracker
 
 NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
-VERSION = "1.1.0"   # 1.1.0 (Boann 10.7.0): culverts (culvertfile)
+VERSION = "2.0.0"   # 2.0.0 (Boann 11.0.0): bridge cap on the upstream energy level; 1.2.0 (Boann 10.11.0): bridges (bridgefile); 1.1.0 (Boann 10.7.0): culverts
 DEFAULT_R = 4
 MAX_R = 16
 BATCH_STEPS = 256
@@ -216,9 +217,8 @@ class Deck:
             self.gauges = dio._load("gauge file", dio.read_gauges, gf)
         # culverts (culvert.py): placed on the coarse grid by Model
         self.culvert_path = path("culvertfile")
-        if path("bridgefile"):
-            raise EngineError("the .par file has a bridgefile, which Boann's NIT engine does not "
-                              "run yet. Use the ACC engine for bridges.")
+        # bridges (bridge.py): rules on the coarse faces under a bridge deck, placed by Model
+        self.bridge_path = path("bridgefile")
 
 
 class Model:
@@ -342,11 +342,27 @@ class Model:
             except OSError as e:
                 raise EngineError("cannot read the culvert file: {}".format(e))
         n_cp = len(cpts[0])
+        # bridges: rules on the coarse faces the deck line crosses (road crest and opening read
+        # on the deck's own DEM); their block goes after the culverts' in ser_v
+        self.bridges, self.bridge_settings = [], None
+        bblock, bbits = np.zeros(0), []
+        if d.bridge_path:
+            cgrid = bc9.Grid(nxc, nyc, dxc, d.xll, ytop - nyc * dxc, ok)
+            fgrid = bc9.Grid(d.nxf, d.nyf, d.dxf, d.xll, d.yll, d.valid)
+            try:
+                self.bridge_settings, self.bridges = br.load(d.bridge_path, cgrid, t.zbed, d.par,
+                                                             fine=(fgrid, d.z))
+            except br.BridgeError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the bridge file: {}".format(e))
+            if self.bridges:
+                bblock, bbits = br.kernel_pack(self.bridges, self.bridge_settings)
         # kernel buffers
         n_values = sum(len(s[0]) for s in d.series)
         real = self.real = nb.real_dtype(bk)
         a = self.a = bk.allocate(nb.layout(nyc, nxc, r, len(points) + n_cp, len(d.series),
-                                           n_values + cblock.size, real=real))
+                                           n_values + cblock.size + bblock.size, real=real))
         a["s"][:] = t.s.reshape(-1)
         a["sx"][:] = t.sx.reshape(-1)
         a["sy"][:] = t.sy.reshape(-1)
@@ -391,6 +407,13 @@ class Model:
                 a["pval"][s0 + 4] = a["pval"][s0 + 5] = big
                 self.c_state.append(s0)
             p.n_culv, p.cblk = len(self.culverts), n_values
+        if bblock.size:
+            b0 = n_values + cblock.size
+            a["ser_v"][b0:b0 + bblock.size] = bblock
+            okb = a["ok"]
+            for c, bit in bbits:                       # on the cell west / north of the face
+                okb[c] |= np.uint8(bit)
+            p.n_bface, p.bbase = bblock.size // br.BLOCK, b0
         p.nx, p.ny, p.r, p.m = nxc, nyc, r, r * r
         p.n_p, p.n_series = len(points) + n_cp, len(d.series)
         p.rain1 = 0 if d.rain_index is None else d.rain_index + 1
@@ -775,6 +798,8 @@ def _run(d, bk, progress, cancel, say):
     if m.culverts:
         cv.write_series(root, m.culverts, culvert_rows)
         stats["culverts"] = cv.summary(m.culverts, m.culvert_state(), say)
+    if m.bridges:
+        stats["bridges"] = br.summary(m.bridges, m.bridge_settings, say)
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if trk is not None:
         stats.update(trk.finish(root))

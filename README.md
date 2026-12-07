@@ -69,7 +69,7 @@ GPU (Metal).
 4. **Culverts and bridges**: draw a culvert from its upstream end to its downstream end, and a
    bridge along its upstream deck edge. Culverts: pipe or box, size, barrels, inverts (empty =
    the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv and nit.
-   Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on acc.
+   Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on acc, fv and nit. A culvert can be part blocked (sediment on the floor or debris at the inlet).
    The road or rail fill stays in the DEM, so water that tops it flows over it.
 5. **Gauges**: click points to get depth and speed over time.
 6. **Check and run**: the checks below run first, and the Run button stays off while anything
