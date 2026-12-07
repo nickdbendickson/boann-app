@@ -116,7 +116,8 @@ def _ends(f, dem_crs, layer_crs):
 def culverts_from(layer, dem_crs):
     """Culverts from a line layer: each line drawn from the upstream end to the downstream end.
     Fields used when present (any case): name, shape (box|pipe), span, rise (or diameter),
-    barrels, inv_up, inv_dn, n, inlet. Sizes and inverts in metres."""
+    barrels, inv_up, inv_dn, n, inlet, blocked (share 0-0.9, or percent above 1), block_method
+    (area|energy). Sizes and inverts in metres."""
     out = []
     if layer is None:
         return out
@@ -132,8 +133,18 @@ def culverts_from(layer, dem_crs):
                     "span": _field(f, ("span", "width"), rise), "rise": rise,
                     "barrels": _field(f, ("barrels",), 1), "inv_up": _field(f, ("inv_up",)),
                     "inv_dn": _field(f, ("inv_dn",)), "n": _field(f, ("n", "mannings_n")),
-                    "inlet": str(_field(f, ("inlet",), "") or "")})
+                    "inlet": str(_field(f, ("inlet",), "") or ""),
+                    "blocked": _share(_field(f, ("blocked", "blockage", "br"), 0)),
+                    "block_method": str(_field(f, ("block_method", "bm"), "area") or "area")})
     return out
+
+
+def _share(v):
+    try:
+        v = float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v / 100.0 if v > 1 else v
 
 
 def bridges_from(layer, dem_crs):

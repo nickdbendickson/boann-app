@@ -119,6 +119,8 @@ struct Params {
     uint theta;           // 1: adaptive theta blend of the upstream face's old discharge (10.5.0)
     uint n_culv;          // culverts (0: none); their block is ser_v[cblk ..)
     uint cblk;
+    uint n_bface;         // bridge faces (0: none, 10.11.0); their block is ser_v[bbase ..)
+    uint bbase;
 };
 
 #define MF_ARGS_NIT \
@@ -268,6 +270,123 @@ inline nreal nit_q_theta(NitFace f, nreal q, nreal qnb, nreal S, nreal n, nreal 
     return num / den;
 }
 
+// -- bridges (Boann culvert and bridge design, 2026-12-05; bridge.py; 10.11.0, the ACC rules of
+// kernels_acc9.metal on NIT's sub-grid faces) ----------------------------------------------------
+//
+// A bridge face is an inner coarse face the bridge's upstream deck edge crosses. Its update is the
+// face's own (nit_q, or the theta blend) with
+//   - pier drag below the low chord in the implicit denominator, Cd beta' |q| / (2 h dx), beta'
+//     the piers' share of the opening times the share of the face's wet area below the chord;
+//   - rules 2 only: once the upstream energy level (level + the approach velocity head, 11.0.0)
+//     passes the low chord, a cap on discharge running from the higher level to the lower: flow
+//     through the opening under the deck less the piers (free sluice, or submerged orifice once
+//     the tailwater is above the low chord, each summed over the face's sub-edges, opening
+//     Z_k = low chord - sill_k), plus weir flow over the deck (crest = the higher of the deck top
+//     and the sub-edge's sill), drowned past the modular limit M, all on the energy level. The cap never raises a
+//     discharge or turns one round, so a pool at rest stays at rest.
+// Block of NIT_BBLK reals per bridge face at ser_v[p.bbase], as bridge.kernel_pack: key hi, key lo
+// (key = 2 f + axis, base 4096), low chord, deck top, beta, pier Cd, Cd free, Cd submerged, weir C,
+// M, rules, bridge index. The face's west / north cell carries ok bit 8 (x face) or 16 (y face).
+#define NIT_OK_BX 8u
+#define NIT_OK_BY 16u
+#define NIT_BBLK 12u
+#define NIT_NOFACE 0xFFFFFFFFu
+
+// ser_v offset of bridge face (f, axis)'s entry; NIT_NOFACE when it has none
+inline uint nit_bface(device const nreal* ser_v, uint f, uint axis, constant Params& p) {
+    uint key = 2u * f + axis;
+    nreal hi = (nreal)(key >> 12), lo = (nreal)(key & 4095u);
+    device const nreal* blk = ser_v + p.bbase;
+    uint a = 0u, b = p.n_bface;              // binary search over the sorted keys
+    while (a < b) {
+        uint m = (a + b) >> 1;
+        device const nreal* e = blk + m * NIT_BBLK;
+        if (e[0] < hi || (e[0] == hi && e[1] < lo)) a = m + 1u; else b = m;
+    }
+    if (a < p.n_bface) {
+        device const nreal* e = blk + a * NIT_BBLK;
+        if (e[0] == hi && e[1] == lo) return p.bbase + a * NIT_BBLK;
+    }
+    return NIT_NOFACE;
+}
+
+// the old discharge the theta blend puts in the numerator (nit_q_theta's qb)
+inline nreal nit_theta_q0(NitFace f, nreal q, nreal qnb, nreal dt, nreal dx, nreal thmin) {
+    nreal c = fabs(q) / f.h;
+    nreal cg = sqrt((nreal)NIT_G * f.h);
+    if (cg < c) c = cg;
+    nreal th = (nreal)1.0 - dt / dx * c;
+    if (th < thmin) th = thmin;
+    return th * q + ((nreal)1.0 - th) * qnb;
+}
+
+// a bridge face's discharge per metre: e its block entry, sill its r sub-edge sills, ef the face
+// level, f the face at ef, q the old discharge (friction), qb the numerator's old discharge
+#define NIT_BSWITCH 0.05   // bridge.SWITCH_BAND
+
+inline nreal nit_bridge(device const nreal* e, device const nreal* sill, uint r, nreal ef,
+                        NitFace f, nreal eL, nreal eR, nreal q, nreal qb, nreal S, nreal n,
+                        nreal dt, nreal dxf, nreal dx) {
+    if (f.A <= (nreal)NIT_A_DRY) return 0;
+    nreal g = (nreal)NIT_G;
+    nreal zlow = e[2], ztop = e[3], beta = e[4];
+    nreal top = (ef < zlow) ? ef : zlow;
+    nreal ab = 0;
+    for (uint k = 0; k < r; ++k) {
+        nreal d = top - sill[k];
+        ab += (d > 0) ? d : (nreal)0;
+    }
+    nreal below = ab * dxf / f.A;
+    if (below > (nreal)1.0) below = 1.0;
+    nreal num = qb - g * f.h * dt * S;
+    nreal den = (nreal)1.0 + g * dt * n * n * fabs(q) * f.h / (f.K * f.K)
+                + dt * e[5] * beta * below * fabs(q) / ((nreal)2.0 * f.h * dx);
+    nreal qn = num / den;
+    if (e[10] > (nreal)1.5 && eL != eR) {
+        nreal eu = (eL > eR) ? eL : eR, ed = (eL > eR) ? eR : eL;
+        nreal sg = (eL > eR) ? (nreal)1.0 : (nreal)-1.0;
+        // upstream energy level: + the approach velocity head (the face's discharge over its
+        // mean depth, toward the bridge only, at most critical: h / 2) [11.0.0]
+        nreal qa = q * sg, E = eu;
+        if (qa > 0 && f.h > (nreal)NIT_A_DRY) {
+            nreal hv = qa * qa / ((nreal)2.0 * g * f.h * f.h);
+            E = eu + ((hv < (nreal)0.5 * f.h) ? hv : (nreal)0.5 * f.h);
+        }
+        if (E > zlow && qn * sg > 0) {
+            nreal qf = 0, w = 0, M = e[9];
+            for (uint k = 0; k < r; ++k) {
+                nreal s = sill[k];
+                nreal Z = zlow - s;
+                if (Z > 0) {
+                    nreal a = Z * ((nreal)1.0 - beta);
+                    nreal hd = E - s - (nreal)0.5 * Z;
+                    nreal sf = e[6] * a * sqrt((nreal)2.0 * g * ((hd > 0) ? hd : (nreal)0));
+                    nreal so = e[7] * a * sqrt((nreal)2.0 * g * (E - ed));
+                    // outlet free: sluice; tailwater above the low chord: orifice (blend over
+                    // the first NIT_BSWITCH of this sub-edge's opening height)
+                    nreal wb = (ed - zlow) / ((nreal)NIT_BSWITCH * Z);
+                    wb = (wb < 0) ? (nreal)0 : ((wb > (nreal)1.0) ? (nreal)1.0 : wb);
+                    qf += sf + wb * (so - sf);
+                }
+                nreal crest = (ztop > s) ? ztop : s;
+                if (E > crest) {
+                    nreal H = E - crest, Hd = ed - crest;
+                    nreal wk = e[8] * H * sqrt(H);
+                    if (Hd > M * H) {
+                        nreal sr = Hd / H;
+                        nreal fr = sr * sqrt((nreal)1.0 - sr) / (M * sqrt((nreal)1.0 - M));
+                        wk = wk * ((fr < (nreal)1.0) ? fr : (nreal)1.0);
+                    }
+                    w += wk;
+                }
+            }
+            nreal cap = (qf + w) * dxf / dx;
+            if (fabs(qn) > cap) qn = sg * cap;
+        }
+    }
+    return qn;
+}
+
 // linear in time, held at the end values (spec "Time series"); the knots of series k are
 // ser_t[ser_off[k] .. ser_off[k+1])
 inline nreal nit_sample(uint k, nreal tm, device const uint* ser_off, device const nreal* ser_t,
@@ -317,7 +436,7 @@ inline nreal nit_next_knot(uint k, nreal t, nreal eps, device const uint* ser_of
 // outlet count, first state word, tau, kcap, m, first inlet level point, inlet level count, first
 // outlet level point, outlet level count. State words (pval): Q, eta_in, eta_out, |Q| max,
 // eta_in max, eta_out max.
-#define NIT_CBLK 21u
+#define NIT_CBLK 24u
 
 // Q at headwater depth hw and head difference dh: the table's nodes are square-root spaced and
 // Q^2 is interpolated; above hwmax Q grows as sqrt(hw)
@@ -380,12 +499,16 @@ inline void nit_culverts(device const nreal* zb, device const nreal* V, device c
         nreal w_in = nit_patch_water(V, pcell, s_in, n_in);
         nreal w_out = nit_patch_water(V, pcell, s_out, n_out);
         nreal de = e_in - e_out;
+        // blockage scenario (10.12.0): sticky once the inlet headwater reaches the trigger
+        if (pval[s_st + 6u] == 0 && e_in - hd[0] >= hd[23]) pval[s_st + 6u] = 1;
+        bool bl = pval[s_st + 6u] != 0;
         nreal q = 0;
         if (de > 0) {
-            q = nit_ctab(blk + (uint)(hd[7] + (nreal)0.5), e_in - hd[0], de, hd[2], hd[3], nh, nt);
+            q = nit_ctab(blk + (uint)(hd[bl ? 21 : 7] + (nreal)0.5), e_in - hd[0], de, hd[2], hd[3],
+                         nh, nt);
         } else if (de < 0) {
-            q = -nit_ctab(blk + (uint)(hd[8] + (nreal)0.5), e_out - hd[1], -de, hd[2], hd[4], nh,
-                          nt);
+            q = -nit_ctab(blk + (uint)(hd[bl ? 22 : 8] + (nreal)0.5), e_out - hd[1], -de, hd[2],
+                          hd[4], nh, nt);
         }
         // equalisation (off unless m > 0): on the patches' plan areas
         nreal ain = (nreal)n_in * dx * dx, aout = (nreal)n_out * dx * dx;
@@ -509,7 +632,14 @@ kernel void k_faces_nit(MF_ARGS_NIT) {
                 NitFace f = nit_face(sill, r, ef, dxf, dx);
                 nreal S = (eR - eL) / dx;
                 nreal n = (nreal)0.5 * (nf[L] + nf[R]);
-                if (p.theta != 0u) {
+                uint be = ((ok[L] & NIT_OK_BX) != 0u) ? nit_bface(ser_v, fi, 0u, p) : NIT_NOFACE;
+                if (be != NIT_NOFACE) {
+                    nreal q0 = qx[fi], qb = q0;
+                    if (p.theta != 0u && f.A > (nreal)NIT_A_DRY)
+                        qb = nit_theta_q0(f, q0, qo[(q0 >= 0) ? fi - 1u : fi + 1u], dt, dx,
+                                          cst[C_THMIN]);
+                    q = nit_bridge(ser_v + be, sill, r, ef, f, eL, eR, q0, qb, S, n, dt, dxf, dx);
+                } else if (p.theta != 0u) {
                     nreal q0 = qx[fi];
                     q = nit_q_theta(f, q0, qo[(q0 >= 0) ? fi - 1u : fi + 1u], S, n, dt, dx,
                                     cst[C_THMIN]);
@@ -543,7 +673,15 @@ kernel void k_faces_nit(MF_ARGS_NIT) {
                 NitFace f = nit_face(sill, r, ef, dxf, dx);
                 nreal S = (eR - eL) / dx;
                 nreal n = (nreal)0.5 * (nf[L] + nf[R]);
-                if (p.theta != 0u) {
+                uint be = ((ok[L] & NIT_OK_BY) != 0u) ? nit_bface(ser_v, fi, 1u, p) : NIT_NOFACE;
+                if (be != NIT_NOFACE) {
+                    nreal q0 = qy[fi], qb = q0;
+                    uint xf = ny * (nx + 1u);
+                    if (p.theta != 0u && f.A > (nreal)NIT_A_DRY)
+                        qb = nit_theta_q0(f, q0, qo[xf + ((q0 >= 0) ? fi - nx : fi + nx)], dt, dx,
+                                          cst[C_THMIN]);
+                    q = nit_bridge(ser_v + be, sill, r, ef, f, eL, eR, q0, qb, S, n, dt, dxf, dx);
+                } else if (p.theta != 0u) {
                     nreal q0 = qy[fi];
                     uint xf = ny * (nx + 1u);
                     q = nit_q_theta(f, q0, qo[xf + ((q0 >= 0) ? fi - nx : fi + nx)], S, n, dt, dx,

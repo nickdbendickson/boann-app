@@ -248,9 +248,8 @@ def run_checks(study):
         out.append(("stop", "Culverts run on the acc, fv and nit solvers; this study uses {}. "
                     "Pick another solver or accuracy setting.".format(study.solver)))
     if c.get("bridges") and study.solver not in BRIDGE_SOLVERS:
-        out.append(("stop", "Bridges run on the acc solver in this Boann (Screen or Everyday); "
-                    "this study uses {}. Remove the bridges or set the solver to acc.".format(
-                        study.solver)))
+        out.append(("stop", "Bridges run on the acc, fv and nit solvers; this study uses {}. "
+                    "Pick another solver or accuracy setting.".format(study.solver)))
     if c.get("culverts") or c.get("bridges"):
         out.append(("ok", "{} culvert(s) and {} bridge(s); the road or rail fill stays in the "
                     "DEM, so water that tops it is modelled as overland flow.".format(

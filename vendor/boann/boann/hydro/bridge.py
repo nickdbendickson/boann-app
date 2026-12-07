@@ -10,14 +10,21 @@ abutments, become bridge faces and take up to three extra rules:
                         which, spread over one cell, is a momentum loss of
                           Cd beta' q |q| / (2 h dx)    (beta' = pier width share below the chord)
   above the low chord   the face discharge (per metre) is capped at flow through the opening
-                        under the deck, less the piers, a = (low chord - bed)(1 - beta):
-                          free (sluice)   q = Cd_free a sqrt(2 g (eta_up - bed - a_h / 2))
-                          submerged       q = Cd_sub  a sqrt(2 g (eta_up - eta_down))
-                        the smaller of the two (so the switch is continuous)
-  above the deck top    plus weir flow over the deck, q = C H^1.5, H = eta_up - deck top,
+                        under the deck, less the piers, a = (low chord - bed)(1 - beta), driven by
+                        the upstream ENERGY level E = eta_up + V^2 / 2g (V the approach velocity,
+                        the face's discharge over the upstream depth, at most critical):
+                          outlet free (sluice)       q = Cd_free a sqrt(2 g (E - bed - a_h / 2))
+                          outlet submerged (orifice) q = Cd_sub  a sqrt(2 g (E - eta_down))
+                        the orifice once the downstream level is above the low chord (a straight
+                        blend over the first 5 % of the opening height, so the switch is
+                        continuous). Pressure flow starts when E reaches the low chord.
+  above the deck top    plus weir flow over the deck, q = C H^1.5, H = E - deck top,
                         drowned once the downstream head passes M H (modular limit), as
                           q = C H^1.5 min(1, s sqrt(1 - s) / (M sqrt(1 - M))), s = H_down / H
                         which equals the free weir at s = M and falls to 0 at s = 1.
+                        (11.0.0: the energy level and the outlet switch; 10.8-10.12 used the water
+                        level and the smaller of sluice and orifice, 0.1-0.7 m high against
+                        an independent 1D steady bridge model on the B1 channel.)
 
 The cap only ever lowers a face discharge that runs from the higher level to the lower one, so a
 pool at rest stays at rest. Rules 'drag' (design candidate B1) uses the pier drag alone, 'full'
@@ -41,6 +48,8 @@ BLOCK = 12                  # reals per bridge face in the kernel's bridge block
 KEY_BASE = 4096.0           # face keys are stored as hi, lo = divmod(2 f + axis, KEY_BASE)
 DECK_DEPTH = 1.0            # m: low chord = deck top - this, when the low chord is not given
 APPROACH_CELLS = 3          # cells either side of each end searched for the road crest
+SWITCH_BAND = 0.05          # outlet sluice -> orifice blend: tailwater 0..this x opening
+#                             height above the low chord
 OK_BX, OK_BY = 8, 16        # cell bits: the x face east of / the y face south of the cell is a
 #                             bridge face (acc9 A9_OK_BX / A9_OK_BY)
 RULES = {"drag": 1, "full": 2}
@@ -204,17 +213,24 @@ def road_crest(b, grid, z):
     return top
 
 
+def _valid_faces(b, grid):
+    v = grid.valid.ravel()
+    return [f for f in bridge_faces(b, grid) if v[f[2]] and v[f[3]]]
+
+
 class Placed:
     """A bridge on the grid: its faces and the levels they use."""
 
-    def __init__(self, b, grid, z):
+    def __init__(self, b, grid, z, fine=None):
+        """fine: (grid, z) of the deck's own DEM when `grid` is a coarser solver grid (NIT): the
+        road crest and the opening are read there, the faces are `grid`'s."""
         self.b = b
-        self.faces = [f for f in bridge_faces(b, grid)
-                      if grid.valid.ravel()[f[2]] and grid.valid.ravel()[f[3]]]
+        self.faces = _valid_faces(b, grid)
         if not self.faces:
             raise BridgeError("bridge {}: its deck line crosses no face between two valid "
                               "cells".format(b.name))
-        self.deck_top = b.deck_top if b.deck_top is not None else road_crest(b, grid, z)
+        fgrid, fz = fine if fine is not None else (grid, z)
+        self.deck_top = b.deck_top if b.deck_top is not None else road_crest(b, fgrid, fz)
         self.low_chord = b.low_chord if b.low_chord is not None else \
             self.deck_top - b.deck_depth
         if self.low_chord > self.deck_top:
@@ -224,7 +240,8 @@ class Placed:
         # past the banks counts only where there are cells), at most the line's length
         (x1, y1), (x2, y2) = b.p1, b.p2
         ux, uy = abs(x2 - x1) / b.length, abs(y2 - y1) / b.length
-        self.opening = min(b.length, len(self.faces) * grid.dx / (ux + uy))
+        nfine = len(self.faces) if fine is None else len(_valid_faces(b, fgrid))
+        self.opening = min(b.length, nfine * fgrid.dx / (ux + uy))
         self.beta = b.piers * b.pier_width / self.opening
         if self.beta >= 1.0:
             raise BridgeError("bridge {}: the piers ({} x {:g} m) fill the whole {:.1f} m "
@@ -249,10 +266,11 @@ class Settings:
         return cls(r)
 
 
-def load(path, grid, z, par):
-    """(settings, [Placed]) for the deck's bridge file. Two bridges may not share a face."""
+def load(path, grid, z, par, fine=None):
+    """(settings, [Placed]) for the deck's bridge file. Two bridges may not share a face. fine:
+    (grid, z) of the deck's own DEM when grid is a coarser solver grid (Placed)."""
     settings = Settings.from_par(par)
-    placed = [Placed(b, grid, z) for b in read_bridges(path)]
+    placed = [Placed(b, grid, z, fine) for b in read_bridges(path)]
     seen = {}
     for pb in placed:
         for ax, f, _, _ in pb.faces:
@@ -298,26 +316,40 @@ def face_q(etaL, etaR, zL, zR, q, row, dx, dt, nf2=0.0, g=G, h_dry=1e-3, h_max=1
     if rules >= 2 and etaL != etaR:
         eu, ed = max(etaL, etaR), min(etaL, etaR)
         sgn = 1.0 if etaL > etaR else -1.0
-        if eu > zlow and qn * sgn > 0.0:
-            qn = sgn * min(abs(qn), cap(eu, ed, zf, zlow, ztop, beta, cdf, cds, cw, M, g))
+        hu = eu - (zL if etaL > etaR else zR)
+        E = eu + approach_head(q * sgn, hu, g)
+        if E > zlow and qn * sgn > 0.0:
+            qn = sgn * min(abs(qn), cap(E, ed, zf, zlow, ztop, beta, cdf, cds, cw, M, g))
     return qn
 
 
-def cap(eu, ed, zf, zlow, ztop, beta, cdf, cds, cw, M, g=G):
-    """Most discharge per metre a bridge face passes with levels eu > ed (float64, tests)."""
+def approach_head(qa, h, g=G):
+    """Velocity head of the approach flow, qa^2 / (2 g h^2) for qa running toward the bridge
+    (0 otherwise or when dry), at most h / 2 (critical flow)."""
+    if qa <= 0.0 or h <= 0.0:
+        return 0.0
+    return min(qa * qa / (2.0 * g * h * h), 0.5 * h)
+
+
+def cap(E, ed, zf, zlow, ztop, beta, cdf, cds, cw, M, g=G):
+    """Most discharge per metre a bridge face passes with upstream energy level E (water level +
+    approach velocity head) and downstream level ed < E (float64, tests). Below the low chord at
+    the outlet: free sluice; from SWITCH_BAND x opening height above it: submerged orifice; a
+    straight blend between."""
     Z = max(zlow - zf, 0.0)
     a = Z * (1.0 - beta)
-    qf = cdf * a * math.sqrt(2.0 * g * max(eu - zf - 0.5 * Z, 0.0))
-    qs = cds * a * math.sqrt(2.0 * g * max(eu - ed, 0.0))
-    c = min(qf, qs)
-    if eu > ztop:
-        H = eu - ztop
-        w = cw * H * math.sqrt(H)
+    qf = cdf * a * math.sqrt(2.0 * g * max(E - zf - 0.5 * Z, 0.0))
+    qs = cds * a * math.sqrt(2.0 * g * max(E - ed, 0.0))
+    w = min(max((ed - zlow) / (SWITCH_BAND * Z), 0.0), 1.0) if Z > 0.0 else 1.0
+    c = qf + w * (qs - qf)
+    if E > ztop:
+        H = E - ztop
+        wq = cw * H * math.sqrt(H)
         Hd = ed - ztop
         if Hd > M * H:
             s = Hd / H
-            w *= min(1.0, s * math.sqrt(1.0 - s) / (M * math.sqrt(1.0 - M)))
-        c += w
+            wq *= min(1.0, s * math.sqrt(1.0 - s) / (M * math.sqrt(1.0 - M)))
+        c += wq
     return c
 
 
