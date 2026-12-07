@@ -278,6 +278,8 @@ function renderStructures() {
       ${numIn("inv_dn", q.inv_dn, "Downstream invert (m)")}
       ${numIn("n", q.n, "Barrel n (0.013)")}
       <label>Inlet<select data-f="inlet">${INLETS.map((t) => `<option value="${t}" ${q.inlet === t ? "selected" : ""}>${t || "default for the shape"}</option>`).join("")}</select></label>
+      <label>Blocked (%)<input type="number" min="0" max="90" step="5" data-f="blocked_pct" value="${q.blocked ? Math.round(q.blocked * 100) : ""}"></label>
+      <label>Blockage<select data-f="block_method"><option value="area" ${q.block_method !== "energy" ? "selected" : ""}>sediment on the floor (area)</option><option value="energy" ${q.block_method === "energy" ? "selected" : ""}>debris at the inlet (energy)</option></select></label>
     </div></div>`).join("");
   $("bridgeList").innerHTML = c.bridges.map((b, i) => `<div class="card" data-kind="bridges" data-i="${i}">
     <div class="head"><input value="${esc(b.name)}" data-f="name"><span><button class="small" data-act="move">Redraw</button> <button class="small" data-act="del">Remove</button></span></div>
@@ -301,7 +303,8 @@ for (const id of ["culvertList", "bridgeList"]) {
     const card = ev.target.closest(".card"); const f = ev.target.dataset.f; if (!card || !f) return;
     const kind = card.dataset.kind, i = +card.dataset.i; const l = S.cur.cfg[kind].slice();
     let v = ev.target.value; if (ev.target.type === "number") v = v === "" ? null : +v;
-    l[i] = { ...l[i], [f]: v };
+    if (f === "blocked_pct") l[i] = { ...l[i], blocked: v ? v / 100 : 0 };
+    else l[i] = { ...l[i], [f]: v };
     if (f === "shape" && v === "pipe") l[i].span = l[i].rise;
     structChanged(kind, l);
   };
@@ -317,7 +320,7 @@ function lineClick(w) {
   if (L.pts.length < 2) return;
   const [a, b] = L.pts; const l = S.cur.cfg[L.kind].slice();
   const geo = { x1: a[0], y1: a[1], x2: b[0], y2: b[1] };
-  if (L.i < 0) l.push(L.kind === "culverts" ? { name: "culvert" + (l.length + 1), shape: "pipe", span: 1.2, rise: 1.2, barrels: 1, inv_up: null, inv_dn: null, n: null, inlet: "", ...geo }
+  if (L.i < 0) l.push(L.kind === "culverts" ? { name: "culvert" + (l.length + 1), shape: "pipe", span: 1.2, rise: 1.2, barrels: 1, inv_up: null, inv_dn: null, n: null, inlet: "", blocked: 0, block_method: "area", ...geo }
                                             : { name: "bridge" + (l.length + 1), deck_top: null, low_chord: null, piers: 0, pier_width: null, ...geo });
   else l[L.i] = { ...l[L.i], ...geo };
   S.line = null; setTool(null); structChanged(L.kind, l);

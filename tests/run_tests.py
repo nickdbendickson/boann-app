@@ -233,7 +233,7 @@ class StudyTests(unittest.TestCase):
         x0, y0 = self.src
         s = self.study(culverts=[{"name": "c 1", "x1": x0 + 200, "y1": y0, "x2": x0 + 220,
                                   "y2": y0, "shape": "box", "span": 2, "rise": 1.5,
-                                  "barrels": 2}],
+                                  "barrels": 2, "blocked": 0.25, "block_method": "energy"}],
                        bridges=[{"name": "b1", "x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300,
                                  "y2": y0 + 40, "low_chord": 401.0, "deck_top": 403.0,
                                  "piers": 2}])
@@ -246,6 +246,8 @@ class StudyTests(unittest.TestCase):
         self.assertIn("shape=box", cl)
         self.assertIn("barrels=2", cl)
         self.assertTrue(any(t.startswith("inv_up=") for t in cl))
+        self.assertIn("br=0.25", cl)
+        self.assertIn("bm=energy", cl)
         bl = open(os.path.join(s.model, "bridges.txt")).read()
         self.assertIn("low_chord=401", bl)
         self.assertIn("piers=2", bl)
@@ -253,13 +255,14 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(any("invert" in n for n in notes))
         f, _ = checks.run_checks(s)
         self.assertFalse(checks.blocking(f), f)
-        s.update({"preset": "final"})                     # fv: culverts yes, bridges no
-        stop = checks.blocking(checks.run_checks(s)[0])
-        self.assertTrue(any("Bridges run on the acc" in t for t in stop), stop)
-        self.assertFalse(any("Culverts run" in t for t in stop))
-        s.update({"solver": "dg2"})
+        s.update({"preset": "final"})                     # fv: culverts and bridges (11.0)
+        self.assertFalse(checks.blocking(checks.run_checks(s)[0]))
+        s.update({"solver": "fv2"})
         stop = checks.blocking(checks.run_checks(s)[0])
         self.assertTrue(any("Culverts run" in t for t in stop), stop)
+        self.assertTrue(any("Bridges run" in t for t in stop), stop)
+        self.assertRaises(StudyError, s.update, {"culverts": [{"x1": 0, "y1": 0, "x2": 1,
+                                                               "y2": 1, "blocked": 0.95}]})
         self.assertRaises(StudyError, s.update, {"bridges": [{"x1": 0, "y1": 0, "x2": 1, "y2": 1,
                                                               "deck_top": 1, "low_chord": 2}]})
         self.assertRaises(StudyError, s.update, {"culverts": [{"x1": 0, "y1": 0, "x2": 1,
@@ -406,6 +409,40 @@ class EngineTests(unittest.TestCase):
             pdf = report.build(s)
             self.assertTrue(pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF"))
             self.assertIn(b"/Count 3", pdf)
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+    def test_structures_run_on_fv_and_nit(self):
+        """Boann 11: a part-blocked culvert and a bridge run on fv and nit, not only acc."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, src = valley(tmp)
+            x0, y0 = src
+            for solver in ("fv", "nit"):
+                s = Study(os.path.join(tmp, solver))
+                s.update({"dem": dem, "hours": 0.25, "preset": "everyday", "solver": solver,
+                          "inflows": [{"name": "breach", "x": x0, "y": y0,
+                                       "series": breach_series(60, 0.1, 0.25)}],
+                          "culverts": [{"name": "c1", "x1": x0 + 200, "y1": y0, "x2": x0 + 220,
+                                        "y2": y0, "shape": "box", "span": 2, "rise": 1.5,
+                                        "blocked": 0.3}],
+                          "bridges": [{"name": "b1", "x1": x0 + 300, "y1": y0 - 40,
+                                       "x2": x0 + 300, "y2": y0 + 40, "piers": 1}]})
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), (solver, f))
+                run = engine.Run(s.write_model(), s.solver, summary["cells"])
+                t0 = time.time()
+                while run.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.5)
+                st = run.status()
+                self.assertEqual(st["state"], "done", (solver, st["log"][-2000:]))
+                log = "\n".join(st["log"]) if isinstance(st["log"], list) else st["log"]
+                self.assertIn("bridge", log.lower(), solver)
         finally:
             if old is not None:
                 os.environ["HOME"] = old

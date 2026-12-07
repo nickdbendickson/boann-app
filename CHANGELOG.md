@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- Boann 11.0.0 (boann repo 7c24c1f, an export of DWR_Plugins main 7391759), was 10.9.0.
+- Bridges now run on fv and nit as well as acc, so the Final setting (fv) takes bridges. Boann
+  11.0 drives bridge pressure flow and the deck weir from the upstream energy level, which
+  matches an independent 1-D bridge model within about 1 cm on its test channel.
+- A culvert can be set part blocked (0-90 %): sediment on the floor (reduced area) or debris
+  at the inlet (energy loss). Written as br= / bm= on its line; the QGIS plugin reads blocked
+  (share or %) and block_method fields.
+- The app still works out the rain total itself (Boann's mass CSV fix is in 11.0.1).
+
 ## 0.2.1
 
 - Public builds leave the DG2 solver out until its clean-room rewrite is done:
