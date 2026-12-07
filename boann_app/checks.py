@@ -269,6 +269,10 @@ def run_checks(study):
         out.append(("warn", "Advanced: the solver is set to {} instead of the {} setting's {}."
                     .format(c["solver"], PRESETS[c["preset"]]["label"],
                             PRESETS[c["preset"]]["solver"])))
+    from . import engine                         # here: engine imports this module
+    if study.solver not in engine.solvers():
+        out.append(("stop", "This copy of Boann has no {} solver (public builds leave it out). "
+                    "Pick another solver under Advanced.".format(study.solver)))
     if study.solver in ("dg2", "fv2"):
         out.append(("warn", "{} is for second opinions; it is slow and the Final setting (fv) "
                     "is the record run.".format(study.solver)))

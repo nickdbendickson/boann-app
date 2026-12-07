@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- Public builds leave the DG2 solver out until its clean-room rewrite is done:
+  `build_bundle.py --no-dg2` and `build_qgis_plugin.py --no-dg2` (tools/strip_dg2.py). Tag
+  builds and hand runs marked "public" use it; pull-request builds keep DG2.
+- The app lists only the solvers its copy of Boann has (engine.solvers(), info "solvers"), hides
+  the rest in the solver menu, and refuses a missing one in a study and in the checks.
+- The kernel prebuild skips a solver whose source is not in the build.
+
 ## 0.2.0
 
 - Download a DEM from USGS 3DEP for a point and area (any cell size from 1 m), saved as a
