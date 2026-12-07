@@ -46,6 +46,87 @@ LAYERS = (
 )
 
 
+# Hazard classes H1-H6 from the combined hazard curves of Australian Rainfall and Runoff (2019),
+# Book 6 chapter 7 (Smith et al. 2014): a cell is in the first class whose depth, speed and
+# depth x speed limits it is within. Peak depth, peak speed and the peak of depth x speed (the
+# engine's own track, so the product is taken at one time) are used.
+HAZARD = (
+    # class, depth max (m), speed max (m/s), depth x speed max (m2/s), colour, meaning
+    (1, 0.3, 2.0, 0.3, (44, 160, 44), "Generally safe for people, vehicles and buildings"),
+    (2, 0.5, 2.0, 0.6, (166, 217, 106), "Unsafe for small vehicles"),
+    (3, 1.2, 2.0, 0.6, (255, 230, 80), "Unsafe for vehicles, children and the elderly"),
+    (4, 2.0, 2.0, 1.0, (253, 141, 60), "Unsafe for people and vehicles"),
+    (5, 4.0, 4.0, 4.0, (227, 26, 28), "Unsafe for people and vehicles; buildings need "
+                                      "engineering design"),
+    (6, None, None, None, (103, 0, 13), "Unsafe for people and vehicles; all buildings "
+                                        "vulnerable to failure"),
+)
+
+
+def hazard_classes(depth, speed, dv):
+    """Class 1-6 per cell (0 = dry, under 3 cm)."""
+    d = np.nan_to_num(depth)
+    v = np.nan_to_num(speed)
+    p = np.nan_to_num(dv) if dv is not None else d * v
+    out = np.full(d.shape, 6, dtype=np.uint8)
+    for k, dm, vm, pm, _c, _t in reversed(HAZARD[:-1]):
+        inside = (d <= dm) & (v <= vm) & (p <= pm)
+        out[inside] = k
+    out[d < 0.03] = 0
+    return out
+
+
+def _hazard(study):
+    d = results_dir(study)
+    if not (has_grid(d, "run.max") and has_grid(d, "run.maxVc")):
+        return None
+    depth = read_grid(d, "run.max")
+    speed = read_grid(d, "run.maxVc").z
+    dv = read_grid(d, "run.maxDV").z if has_grid(d, "run.maxDV") else None
+    if speed.shape != depth.z.shape or (dv is not None and dv.shape != speed.shape):
+        return None
+    return depth, hazard_classes(depth.z, speed, dv)
+
+
+def hazard_png(study):
+    r = _hazard(study)
+    if r is None:
+        raise KeyError("hclass")
+    cls, _step = raster.decimate(r[1], 1600)
+    rgba = np.zeros(cls.shape + (4,), dtype=np.uint8)
+    for k, _d, _v, _p, col, _t in HAZARD:
+        rgba[cls == k] = col + (215,)
+    return raster.png_bytes(rgba)
+
+
+def hazard_summary(study):
+    """[{class, colour, meaning, area_km2}] (area in the DEM's units squared times k^2)."""
+    r = _hazard(study)
+    if r is None:
+        return None
+    g, cls = r
+    k = 1.0
+    p = os.path.join(study.model, "app_frame.json")
+    if os.path.isfile(p) and os.path.isfile(os.path.join(results_dir(study), "app_reframed.json")):
+        with open(p, encoding="utf-8") as f:
+            k = float(json.load(f).get("k", 1.0))
+    cell_km2 = (g.dx * k) ** 2 / 1e6
+    return [{"class": "H{}".format(c), "colour": "#%02x%02x%02x" % col, "meaning": t,
+             "area_km2": float((cls == c).sum() * cell_km2)} for c, _d, _v, _p, col, t in HAZARD]
+
+
+def write_hazard_tif(study):
+    """run_hazard_class.tif (0 dry, 1-6 = H1-H6) beside the other products."""
+    r = _hazard(study)
+    if r is None:
+        return None
+    g, cls = r
+    out = os.path.join(results_dir(study), "run_hazard_class.tif")
+    hg = raster.Grid(cls.astype(np.float64), g.xll, g.yll, g.dx, g.epsg, g.units, g.geographic)
+    raster.write_geotiff(out, hg)
+    return out
+
+
 def results_dir(study):
     return os.path.join(study.model, "results")
 
@@ -76,11 +157,19 @@ def available(study):
         out.append({"key": key, "title": title, "units": units, "ramp": ramp, "min": lo,
                     "max": max(hi, lo + 1e-6), "peak": mx,
                     "bounds": list(g.bounds)})
+        if key == "speed" and has_grid(d, "run.max"):
+            out.append({"key": "hclass", "title": "Hazard class (ARR 2019)", "units": "H1-H6",
+                        "ramp": "classes", "min": 1, "max": 6, "peak": None,
+                        "bounds": list(g.bounds),
+                        "classes": [{"class": "H{}".format(c), "colour": "#%02x%02x%02x" % col,
+                                     "meaning": t} for c, _d, _v, _p, col, t in HAZARD]})
     return out
 
 
 def layer_png(study, key):
     meta = dict((k, (f, ramp, thr)) for f, k, _t, _u, ramp, thr in LAYERS)
+    if key == "hclass":
+        return hazard_png(study)
     if key not in meta:
         raise KeyError(key)
     fname, ramp, thr = meta[key]
@@ -110,6 +199,12 @@ def value_at(study, x, y):
             out[key] = {"title": title, "units": units,
                         "value": None if v is None or not np.isfinite(v) or v < 0
                         else round(v, 3)}
+    if not dry and "speed" in out and out["speed"]["value"] is not None:
+        dv = out.get("hazard", {}).get("value")
+        c = int(hazard_classes(np.array([depth]), np.array([out["speed"]["value"]]),
+                               None if dv is None else np.array([dv]))[0])
+        out["hclass"] = {"title": "Hazard class", "units": "", "value": "H{}".format(c)
+                         if c else None}
     return out
 
 
@@ -143,13 +238,29 @@ def mass(study):
     if not rows:
         return None
     last = rows[-1]
-    return {"time_h": [float(r["time_s"]) / 3600.0 for r in rows],
-            "area_km2": [float(r["wet_area_m2"]) / 1e6 for r in rows],
-            "volume_m3": [float(r["volume_m3"]) for r in rows],
-            "inflow_total_m3": float(last.get("inflow_total_m3") or 0),
-            "outflow_total_m3": float(last.get("outflow_total_m3") or 0),
-            "rain_total_m3": float(last.get("rain_total_m3") or 0),
-            "error_pct": float(last.get("cumulative_error_pct") or 0)}
+    out = {"time_h": [float(r["time_s"]) / 3600.0 for r in rows],
+           "area_km2": [float(r["wet_area_m2"]) / 1e6 for r in rows],
+           "volume_m3": [float(r["volume_m3"]) for r in rows],
+           "inflow_total_m3": float(last.get("inflow_total_m3") or 0),
+           "outflow_total_m3": float(last.get("outflow_total_m3") or 0),
+           "rain_total_m3": float(last.get("rain_total_m3") or 0),
+           "error_pct": float(last.get("cumulative_error_pct") or 0)}
+    # Rain: Boann 10.9's mass CSV reads the .mass file's rain column (a running volume) as a
+    # rate, so its rain total and per-cent error are wrong for rain runs. The app's own sum:
+    # the rain the series puts down over every valid cell, and the volume error from that.
+    fp = os.path.join(study.model, "app_frame.json")
+    frame = {}
+    if os.path.isfile(fp):
+        with open(fp, encoding="utf-8") as f:
+            frame = json.load(f)
+    if frame.get("rain_m") and frame.get("valid_m2"):
+        rain = frame["rain_m"] * frame["valid_m2"]       # as the model was written
+        out["rain_total_m3"] = rain
+        held = rain + out["inflow_total_m3"]
+        err = out["volume_m3"][-1] - (held - out["outflow_total_m3"])
+        out["error_pct"] = 100.0 * err / held if held > 0 else 0.0
+        out["error_note"] = "rain total and volume error worked out by the app"
+    return out
 
 
 def record(study):
