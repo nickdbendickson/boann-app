@@ -35,8 +35,8 @@ def picture(study, key, max_side=900):
     res = results.results_dir(study)
     meta = [m for m in results.available(study) if m["key"] == key][0]
     fname = dict((k, f) for f, k, _t, _u, _r, _th in results.LAYERS)[key]
-    g = raster.read_asc(os.path.join(res, fname))
-    depth = raster.read_asc(os.path.join(res, "run.max")).z
+    g = results.read_grid(res, fname)
+    depth = results.read_grid(res, "run.max").z
     hs = _terrain_like(study, g)
     step = max(1, int(math.ceil(max(g.ny, g.nx) / float(max_side))))
     v = g.z[::step, ::step]

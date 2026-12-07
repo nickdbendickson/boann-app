@@ -143,10 +143,19 @@ function unitM() { const u = S.cur && S.cur.dem && S.cur.dem.units; return u ===
 
 // terrain inputs
 $("demFile").onchange = async () => {
-  const f = $("demFile").files[0]; if (!f) return;
-  toast("Uploading " + f.name + " ...");
-  try { S.cur = await api("POST", "study/" + S.cur.id + "/dem", undefined, { body: f, name: f.name });
-        await afterDem(); } catch (e) { fail(e); }
+  const files = [...$("demFile").files]; if (!files.length) return;
+  // a .prj first, so the grid that follows finds it beside itself
+  files.sort((a, b) => (b.name.toLowerCase().endsWith(".prj") ? 1 : 0) - (a.name.toLowerCase().endsWith(".prj") ? 1 : 0));
+  const grid = files.find((f) => !f.name.toLowerCase().endsWith(".prj"));
+  if (!grid) { fail(new Error("Pick the DEM (.tif or .asc), with its .prj for an .asc")); return; }
+  try {
+    for (const f of files) {
+      toast("Uploading " + f.name + " ...");
+      const r = await api("POST", "study/" + S.cur.id + "/dem", undefined, { body: f, name: f.name });
+      if (f === grid) S.cur = r;
+    }
+    await afterDem();
+  } catch (e) { fail(e); }
   $("demFile").value = "";
 };
 $("demPathBtn").onclick = async () => {

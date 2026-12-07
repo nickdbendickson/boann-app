@@ -48,6 +48,7 @@ def _env():
     if root:
         env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"          # Boann's log decodes the same on every system
     return env
 
 
@@ -57,7 +58,7 @@ def boann_cmd(*args):
 
 def call(*args, timeout=120):
     p = subprocess.run(boann_cmd(*args), env=_env(), capture_output=True, text=True,
-                       timeout=timeout)
+                       encoding="utf-8", errors="replace", timeout=timeout)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -112,21 +113,24 @@ class Run(object):
         self.proc = subprocess.Popen(
             boann_cmd("run", case, "--progress", "--stats-json", stats_json),
             cwd=self.folder, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, **kw)
+            text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         self.state = "running"
         self._t = threading.Thread(target=self._read, daemon=True)
         self._t.start()
 
     def _read(self):
-        for line in self.proc.stdout:
-            line = line.rstrip()
-            m = PROGRESS.match(line)
-            if m:
-                self.t_h, self.sim_h = float(m.group(1)), float(m.group(2))
-                continue
-            self.log.append(line)
-            if len(self.log) > 400:
-                del self.log[:100]
+        try:
+            for line in self.proc.stdout:
+                line = line.rstrip()
+                m = PROGRESS.match(line)
+                if m:
+                    self.t_h, self.sim_h = float(m.group(1)), float(m.group(2))
+                    continue
+                self.log.append(line)
+                if len(self.log) > 400:
+                    del self.log[:100]
+        except Exception as e:                     # never leave a run looking alive
+            self.log.append("(the app stopped reading Boann's log: {})".format(e))
         rc = self.proc.wait()
         self.ended = time.time()
         if self.state == "cancelling":

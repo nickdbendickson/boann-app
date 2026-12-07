@@ -20,6 +20,8 @@ import math
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 
 import numpy as np
@@ -74,15 +76,18 @@ class Study(object):
                 self.cfg.update(json.load(f))
         self._dem = None
         self._dem_key = None
+        self.lock = threading.RLock()
 
     # ------------------------------------------------------------ settings
 
     def save(self):
-        os.makedirs(self.folder, exist_ok=True)
-        tmp = os.path.join(self.folder, "study.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.cfg, f, indent=2)
-        os.replace(tmp, os.path.join(self.folder, "study.json"))
+        # the page can send two changes at once: one writer at a time, each with its own temp file
+        with self.lock:
+            os.makedirs(self.folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".study-", suffix=".json", dir=self.folder)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=2)
+            os.replace(tmp, os.path.join(self.folder, "study.json"))
 
     def update(self, changes):
         """Take the person's changes, checking each value's kind (not yet whether it makes
@@ -175,11 +180,41 @@ class Study(object):
             raise StudyError("pick a DEM first")
         if not os.path.isfile(path):
             raise StudyError("the DEM {} is not there any more".format(path))
-        key = (path, os.path.getmtime(path))
+        st = os.stat(path)
+        prj = os.path.splitext(path)[0] + ".prj"         # an .asc's coordinate system
+        key = (path, st.st_mtime_ns, st.st_size,
+               os.stat(prj).st_mtime_ns if os.path.isfile(prj) else 0)
         if self._dem_key != key:
-            self._dem = raster.read_dem(path)
+            self._dem = self._cached_read(path, key)
             self._dem_key = key
         return self._dem
+
+    def _cached_read(self, path, key):
+        """The DEM, from a float32 copy in the study folder when the file has not changed since
+        (a big LZW GeoTIFF takes a while to decode; the copy loads at once)."""
+        cache = os.path.join(self.folder, "inputs", ".dem_cache.npz")
+        tag = json.dumps([path, key[1], key[2], key[3], 1])
+        try:
+            with np.load(cache, allow_pickle=False) as d:
+                if str(d["tag"]) == tag:
+                    m = json.loads(str(d["meta"]))
+                    g = raster.Grid(d["z"].astype(np.float64), m["xll"], m["yll"], m["dx"],
+                                    m["epsg"], m["units"], m["geographic"])
+                    g.wkt = m.get("wkt")
+                    return g
+        except (OSError, KeyError, ValueError):
+            pass
+        g = raster.read_dem(path)
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            meta = {"xll": g.xll, "yll": g.yll, "dx": g.dx, "epsg": g.epsg, "units": g.units,
+                    "geographic": g.geographic, "wkt": g.wkt}
+            tmp = cache + ".tmp.npz"
+            np.savez(tmp, z=g.z.astype(np.float32), tag=np.array(tag), meta=np.array(json.dumps(meta)))
+            os.replace(tmp, cache)
+        except OSError:
+            pass
+        return g
 
     def area_dem(self):
         g = self.source_dem()
@@ -242,10 +277,12 @@ class Study(object):
             sources["rain"] = "storm.rain"
         output = {"dirroot": "results", "resroot": "run", "saveint": sim_s + 10.0,
                   "outputs": "tif,csv,geojson"}
-        if self.cfg["gauges"]:
+        gauges = [p for p in self.cfg["gauges"]                 # outside the model: left out
+                  if xmin < p["x"] * k < xmax and ymin < p["y"] * k < ymax]
+        if gauges:
             with open(os.path.join(self.model, "points.csv"), "w") as f:
                 f.write("name,x,y\n")
-                for p in self.cfg["gauges"]:
+                for p in gauges:
                     f.write("{},{:.3f},{:.3f}\n".format(p["name"], p["x"] * k, p["y"] * k))
             output["pointfile"] = "points.csv"
             output["sampleint"] = max(30.0, min(600.0, sim_s / 500.0))

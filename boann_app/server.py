@@ -162,8 +162,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authed(self):
         c = http.cookies.SimpleCookie(self.headers.get("Cookie") or "")
-        m = c.get("boann_app")
+        m = c.get(self._cookie_name())
         return bool(m) and secrets.compare_digest(m.value, self.app.token)
+
+    def _cookie_name(self):
+        # cookies are shared by every port of a host: one name per app instance's port
+        return "boann_app_{}".format(self.server.server_address[1])
 
     def _body_json(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -185,8 +189,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/":
                 hdr = {}
                 if q.get("t") and secrets.compare_digest(q["t"], self.app.token):
-                    hdr["Set-Cookie"] = ("boann_app={}; HttpOnly; SameSite=Strict; Path=/"
-                                         .format(self.app.token))
+                    hdr["Set-Cookie"] = ("{}={}; HttpOnly; SameSite=Strict; Path=/"
+                                         .format(self._cookie_name(), self.app.token))
                     # drop the token from the address bar
                     return self._send(302, b"", "text/plain", dict(hdr, Location="/"))
                 if not self._authed():
@@ -264,8 +268,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 if a.runs.get(sid) and a.runs[sid].state == "running":
                     raise StudyError("the study is running; cancel the run to change it")
-                s.update(self._body_json())
-                s.save()
+                body = self._body_json()
+                with s.lock:                        # changes from the page apply one at a time
+                    s.update(body)
+                    s.save()
             return self._send(200, a.study_json(sid))
         what = rest[0]
         if what == "dem" and method == "POST":
@@ -366,13 +372,14 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(target + ".part", target)
             if ext == ".prj":                       # a .prj beside an uploaded .asc
                 return self._send(200, a_json(self.app, sid))
-        try:
-            g = raster.read_dem(target)
-        except raster.RasterError as e:
-            raise StudyError(str(e))
+        old = dict(s.cfg)
         s.update({"dem": target, "area": None, "inflows": [], "gauges": []})
+        try:
+            s.source_dem()                          # read (and cache) it now: refuse a bad file
+        except (raster.RasterError, StudyError, OSError) as e:
+            s.cfg = old
+            raise StudyError(str(e))
         s.save()
-        del g
         return self._send(200, self.app.study_json(sid))
 
 

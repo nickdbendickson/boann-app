@@ -64,6 +64,11 @@ def main(argv=None):
     if os.path.isdir(root):
         shutil.rmtree(root)
     os.makedirs(root)
+    # on a Mac everything goes inside Boann.app, so Gatekeeper's app translocation (an
+    # unsigned app downloaded from the internet runs from a copy elsewhere) takes it all along
+    mac = tag.startswith("macos")
+    base = os.path.join(root, "Boann.app", "Contents", "Resources") if mac else root
+    os.makedirs(base, exist_ok=True)
     # 1. Python
     archive = a.python_archive
     if not archive:
@@ -73,13 +78,13 @@ def main(argv=None):
             urllib.request.urlretrieve(python_url(tag), archive + ".part")
             os.replace(archive + ".part", archive)
     with tarfile.open(archive) as t:
-        t.extractall(root)                     # a single python/ folder
-    py = os.path.join(root, "python", "python.exe" if os.name == "nt" else "bin/python3")
+        t.extractall(base)                     # a single python/ folder
+    py = os.path.join(base, "python", "python.exe" if os.name == "nt" else "bin/python3")
     # 2. numpy
     run([py, "-m", "pip", "install", "--no-warn-script-location", "--disable-pip-version-check",
          NUMPY])
     # 3. the app and Boann
-    app = os.path.join(root, "app")
+    app = os.path.join(base, "app")
     os.makedirs(app)
     for item in ("boann_app", "vendor", "tools", "BOANN.lock", "README.md", "CHANGELOG.md"):
         src = os.path.join(HERE, item)
@@ -93,10 +98,11 @@ def main(argv=None):
     # 5. the launcher
     if tag.startswith("windows"):
         with open(os.path.join(root, "Boann.bat"), "w", newline="\r\n") as f:
-            f.write("@echo off\r\ntitle Boann\r\ncd /d \"%~dp0app\"\r\n"
-                    "\"%~dp0python\\python.exe\" -m boann_app %*\r\n"
-                    "if errorlevel 1 pause\r\n")
-    elif tag.startswith("macos"):
+            # newline="\r\n" turns each \n into the CRLF cmd.exe wants
+            f.write("@echo off\ntitle Boann\ncd /d \"%~dp0app\"\n"
+                    "\"%~dp0python\\python.exe\" -m boann_app %*\n"
+                    "if errorlevel 1 pause\n")
+    elif mac:
         contents = os.path.join(root, "Boann.app", "Contents")
         os.makedirs(os.path.join(contents, "MacOS"))
         with open(os.path.join(contents, "Info.plist"), "w") as f:
@@ -117,7 +123,7 @@ def main(argv=None):
     # 6. a quick check that the bundle starts and finds Boann
     run([py, "-c", "import sys; sys.path.insert(0, 'app'); from boann_app import engine; "
          "i = engine.info(); print(i.get('boann'), i.get('device')); "
-         "sys.exit(0 if i.get('boann') else 1)"], cwd=root)
+         "sys.exit(0 if i.get('boann') else 1)"], cwd=base)
     # 7. pack
     if tag.startswith("linux"):
         out = root + ".tar.gz"
@@ -166,7 +172,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 
 # The app's server runs while Boann.app is open: Quit (Dock) stops it and any run.
 MAC_LAUNCHER = """#!/bin/sh
-HERE="$(cd "$(dirname "$0")/../../.." && pwd)"
+HERE="$(cd "$(dirname "$0")/../Resources" && pwd)"
 LOG="$HOME/Library/Logs/Boann-app.log"
 cd "$HERE/app" || exit 1
 "$HERE/python/bin/python3" -m boann_app >"$LOG" 2>&1 &
@@ -182,7 +188,8 @@ opens the app. Keep the window open while you work; close it to stop the app.
 
 Mac: double-click Boann.app. The first time, macOS says it cannot check the developer: right-click
 Boann.app > Open > Open (the app is not signed yet). Your browser opens the app; quit Boann from
-the Dock to stop it. The log is in ~/Library/Logs/Boann-app.log.
+the Dock to stop it. The log is in ~/Library/Logs/Boann-app.log. If macOS still refuses it, run
+this once in Terminal from the folder holding Boann.app:  xattr -dr com.apple.quarantine Boann.app
 
 Linux: run ./boann.sh in a terminal.
 

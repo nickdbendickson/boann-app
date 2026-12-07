@@ -53,8 +53,8 @@
           <!-- terrain -->
           <div class="step" data-step="terrain">
             <h3>Terrain (DEM)</h3>
-            <p class="muted">A GeoTIFF (.tif) or ESRI ASCII grid (.asc) in a projected system, in metres or feet (UTM, State Plane). Bare-earth LiDAR is best.</p>
-            <label class="file">Upload a DEM <input type="file" id="demFile" accept=".tif,.tiff,.asc"></label>
+            <p class="muted">A GeoTIFF (.tif) or ESRI ASCII grid (.asc) in a projected system, in metres or feet (UTM, State Plane). Pick an .asc together with its .prj. Bare-earth LiDAR is best.</p>
+            <label class="file">Upload a DEM <input type="file" id="demFile" accept=".tif,.tiff,.asc,.prj" multiple></label>
             <div class="or">or use a file on this computer</div>
             <div class="row"><input id="demPath" placeholder="/path/to/dem.tif"><button id="demPathBtn">Use</button></div>
             <div id="demInfo" class="info"></div>

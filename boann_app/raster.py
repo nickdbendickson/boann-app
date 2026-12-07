@@ -180,7 +180,7 @@ def _lzw_decode(data):
     return bytes(out)
 
 
-def read_geotiff(path, max_cells=400_000_000):
+def read_geotiff(path, max_cells=150_000_000):
     """A single-band GeoTIFF: strips or tiles; no compression, deflate or LZW; predictor 1/2/3;
     8-64-bit integers or 32/64-bit floats; classic TIFF or BigTIFF; north-up only."""
     with open(path, "rb") as f:
@@ -225,7 +225,8 @@ def read_geotiff(path, max_cells=400_000_000):
             tags[tag] = list(struct.unpack(e + fmt * cnt, raw))
     width, height = tags[256][0], tags[257][0]
     if width * height > max_cells:
-        raise RasterError("{}: {:,} x {:,} cells is too large for the app".format(path, width, height))
+        raise RasterError("{}: {:,} x {:,} cells is too large for the app; clip the DEM to the "
+                          "study area first".format(os.path.basename(path), width, height))
     spp = tags.get(277, [1])[0]
     bps = tags.get(258, [32])[0]
     fmt_code = tags.get(339, [1])[0]

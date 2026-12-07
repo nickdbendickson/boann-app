@@ -8,7 +8,35 @@ import numpy as np
 
 from . import raster
 
-# engine grid -> (layer key, title, units, colour ramp, show-from threshold)
+# engine grid -> (layer key, title, units, colour ramp, show-from threshold); the GeoTIFF Boann
+# writes beside each is read instead when it is there (binary: much faster than the text grid)
+TIFS = {"run.max": "run_peak_depth.tif", "run.maxVc": "run_peak_speed.tif",
+        "run.maxDV": "run_peak_depth_x_velocity.tif", "run.inittm": "run_arrival_time.tif",
+        "run.mxe": "run_peak_wse.tif"}
+_CACHE = {}
+
+
+def read_grid(folder, fname):
+    """A result grid, from its GeoTIFF when there is one, kept in memory until the file changes."""
+    names = ([TIFS[fname]] if fname in TIFS else []) + [fname]
+    for p in (os.path.join(folder, n) for n in names):
+        if os.path.isfile(p):
+            st = os.stat(p)
+            key = (st.st_mtime_ns, st.st_size)
+            hit = _CACHE.get(p)
+            if hit and hit[0] == key:
+                return hit[1]
+            g = raster.read_dem(p) if p.lower().endswith(".tif") else raster.read_asc(p)
+            if len(_CACHE) > 16:
+                _CACHE.clear()
+            _CACHE[p] = (key, g)
+            return g
+    raise FileNotFoundError(os.path.join(folder, fname))
+
+
+def has_grid(folder, fname):
+    return (os.path.isfile(os.path.join(folder, fname))
+            or os.path.isfile(os.path.join(folder, TIFS.get(fname, "\0"))))
 LAYERS = (
     ("run.max", "depth", "Peak depth", "m", "depth", 0.03),
     ("run.maxVc", "speed", "Peak speed", "m/s", "speed", 0.01),
@@ -26,14 +54,12 @@ def available(study):
     d = results_dir(study)
     out = []
     depth = None
-    p = os.path.join(d, "run.max")
-    if os.path.isfile(p):
-        depth = raster.read_asc(p).z
+    if has_grid(d, "run.max"):
+        depth = read_grid(d, "run.max").z
     for fname, key, title, units, ramp, thr in LAYERS:
-        p = os.path.join(d, fname)
-        if not os.path.isfile(p):
+        if not has_grid(d, fname):
             continue
-        g = raster.read_asc(p)
+        g = read_grid(d, fname)
         v = g.z
         wet = np.isfinite(v)
         if depth is not None and depth.shape == v.shape:
@@ -59,9 +85,9 @@ def layer_png(study, key):
         raise KeyError(key)
     fname, ramp, thr = meta[key]
     d = results_dir(study)
-    g = raster.read_asc(os.path.join(d, fname))
+    g = read_grid(d, fname)
     v = g.z
-    depth = raster.read_asc(os.path.join(d, "run.max")).z
+    depth = read_grid(d, "run.max").z
     show = np.nan_to_num(depth) >= 0.03
     v = np.where(show, v, np.nan)
     if key == "arrival":
@@ -75,14 +101,12 @@ def value_at(study, x, y):
     d = results_dir(study)
     out = {}
     depth = None
-    p = os.path.join(d, "run.max")
-    if os.path.isfile(p):
-        depth = raster.read_asc(p).value_at(x, y)
+    if has_grid(d, "run.max"):
+        depth = read_grid(d, "run.max").value_at(x, y)
     dry = depth is None or not np.isfinite(depth) or depth < 0.03
     for fname, key, title, units, _r, _t in LAYERS:
-        p = os.path.join(d, fname)
-        if os.path.isfile(p):
-            v = None if dry else raster.read_asc(p).value_at(x, y)
+        if has_grid(d, fname):
+            v = None if dry else read_grid(d, fname).value_at(x, y)
             out[key] = {"title": title, "units": units,
                         "value": None if v is None or not np.isfinite(v) or v < 0
                         else round(v, 3)}

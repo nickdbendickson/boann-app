@@ -305,7 +305,7 @@ class ServerTests(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         h = {"Host": host or "127.0.0.1:{}".format(self.port)}
         if cookie:
-            h["Cookie"] = "boann_app=" + self.app.token
+            h["Cookie"] = "boann_app_{}={}".format(self.port, self.app.token)
         if body is not None:
             body = json.dumps(body)
             h["Content-Type"] = "application/json"
