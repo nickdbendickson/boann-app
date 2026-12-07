@@ -1,0 +1,803 @@
+"""Boann NIT: sub-grid local inertial (Boann 9.0.0; replaces the sub-grid local-inertial solver of
+Boann 3.79-8.x, whose Runner engine word "gpu-subli" now runs this).
+
+The local-inertial scheme run on a COARSE grid whose cells each keep their r x r fine (LiDAR) pixels
+as a volume table and whose faces keep their r sub-edge sills: Nithila Devi & Kuiry (2024) [N24] as
+frozen in Segais (clean-room), with the compound face conveyance of van Ormondt et al. (2025) [vO25]
+and the hidden-barrier scan and channel sinuosity of SegaisGrid. Written from the Boann 9.0 clean-
+engine spec (signed 2026-12-04); see nit_ref.py (the float64 reference step), kernels_nit.metal (the
+kernels: float64 on the CPU, float32 on the Apple GPU) and nit_terrain.py.
+
+It reads an ordinary Runner deck unchanged: the deck DEM is the FINE grid and "subgrid <r>" in the
+.par sets the coarsening factor (default 4). Every result raster is written at the deck's own (fine)
+cell size, so the Runner, Hazard and Screening read them as from any other engine:
+  .max     max(eta_max - z_fine, 0) per fine pixel (eta_max: the coarse cell's highest wet level)
+  .mxe     eta_max where that pixel was wet
+  .inittm  per fine pixel: first time eta - z_pixel > inittm_depth (hours)
+  .maxVc   the coarse cell's peak speed; .maxtm its time of peak depth (hours)
+  .maxDV   min(coarse peak h x speed, fine peak depth x the cell's peak speed)
+  -NNNN.wd max(eta - z_fine, 0) at each saveint
+The coarse grids (spec "Outputs": eta - zbed) are in the run's stats (coarse_* keys) and, with
+"nitcoarse" in the .par, written as <resroot>.coarse.max / .coarse.inittm.
+
+Deck words read: DEMfile, fpfric, manningfile, startfile, bcifile, bdyfile, rainfall, gaugefile,
+sim_time, initial_tstep, cfl, massint, saveint, inittm_depth, dirroot, resroot, subgrid,
+facerule slope|subedge, nitcrests 0|1, nitcrestheight <m>, nitsinuosity 0|1 (default 0, see
+SINUOSITY_DEFAULT), nitcoarse, nittheta <T> (10.5.0, default 0 = off), nitslopegate <lo> <hi>
+(10.5.0, default off).
+Refused: breachfile (the tables are built from the bed at the start; spec "Breach file").
+Ignored with a note: upwind (spec decision 5: no flux weighting in NIT), sourcecfl (NIT always
+counts the step's inflow as available water), theta, advection.
+
+Spec gaps decided here (reported to the spec owner; see also nit_ref.py):
+  * Point inflow volume is q x the DECK cell size x dt: the Runner writes each inflow cell's share
+    as q per deck (fine) cell width, so the hydrograph's volume enters unchanged.
+  * A coarse cell's Manning n is the mean of its valid fine pixels' n (then x sinuosity^1.5).
+  * A start-depth grid (fine) is placed as volume: V0 = a_f x the sum of its fine depths per cell.
+  * The fine grid is padded to a whole number of coarse cells with walls (no storage); an edge in
+    the padding takes its sills from the deck's last real row / column.
+"""
+import math
+import os
+import time
+
+import numpy as np
+
+from . import deckio as dio
+from . import nit_tables as ntab
+from . import nit_ref as nref
+from . import nit_terrain as nterr
+from . import nit_backend as nb
+from . import backends as be
+from . import bc9
+from . import culvert as cv
+from . import restart
+from . import tracker
+
+NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
+VERSION = "1.1.0"   # 1.1.0 (Boann 10.7.0): culverts (culvertfile)
+DEFAULT_R = 4
+MAX_R = 16
+BATCH_STEPS = 256
+# Channel sinuosity friction (n x sinuosity^1.5) is OFF unless the deck says "nitsinuosity 1".
+# Spec gap, chose off because on Lake Delhi 2010 (30 m deck, r = 4, n 0.06, the SGC-retirement
+# gate) it raised the 8 high-water marks by 0.45 ft (mean error +1.84 ft with it, +1.39 ft
+# without; old SGC +1.20 ft): the fine pixels of a 4 x 4 cell already carry the meander, so the
+# n boost counts it twice on a broad valley. Segais tuned it on narrow ravines at 30-90 m.
+SINUOSITY_DEFAULT = False
+NODATA = dio.NODATA
+EngineError = dio.EngineError
+Cancelled = dio.Cancelled
+H_DRY = nref.H_DRY
+
+KIND = {"FREE": nref.FREE, "HFIX": nref.HFIX, "HVAR": nref.HVAR}
+
+
+def _flag(par, key, default):
+    v = par.get(key)
+    if v is None:
+        return default
+    if v is True:
+        return True
+    return str(v).strip().lower() not in ("0", "no", "false", "off")
+
+
+class Deck:
+    """Everything a NIT run needs, read from a .par deck (paths relative to its folder)."""
+
+    def __init__(self, par_path, log=None):
+        self.par_path = os.path.abspath(par_path)
+        wd = os.path.dirname(self.par_path)
+        par = self.par = dio.read_par(par_path)
+        notes = self.notes = []
+
+        def path(key):
+            v = par.get(key)
+            return os.path.join(wd, str(v)) if v and v is not True else None
+        if path("breachfile"):
+            raise EngineError("Boann NIT cannot run an in-terrain breach (breachfile): its volume "
+                              "tables are built from the bed at the start. Use ACC or FV1 for an "
+                              "in-terrain breach.")
+        dem = path("demfile")
+        if not dem or not os.path.isfile(dem):
+            raise EngineError("no DEM file in the deck ({})".format(par.get("demfile")))
+        z, self.xll, self.yll, self.dxf, nod = dio._load("DEM", dio._read_asc, dem)
+        z = np.asarray(z, np.float64)
+        self.valid = np.isfinite(z) & ~np.isclose(z, nod, atol=1e-4)
+        if not self.valid.any():
+            raise EngineError("the DEM has no valid cells")
+        self.z = np.where(self.valid, z, np.nan)
+        self.nyf, self.nxf = z.shape
+        n0 = float(par.get("fpfric", 0.05))
+        n = np.full(z.shape, n0)
+        mf = path("manningfile")
+        if mf:
+            a, *_r, nn = dio._load("Manning grid", dio._read_asc, mf, z.shape)
+            good = np.isfinite(a) & ~np.isclose(a, nn, atol=1e-4) & (a > 0)
+            n = np.where(good, a, n0)
+        self.n = n
+        self.h0 = None
+        sf = path("startfile")
+        if sf:
+            a, *_r, nn = dio._load("start depth grid", dio._read_asc, sf, z.shape)
+            good = np.isfinite(a) & ~np.isclose(a, nn, atol=1e-4)
+            self.h0 = np.where(good & self.valid, np.maximum(a, 0.0), 0.0)
+        r = int(float(par.get("subgrid", DEFAULT_R)))
+        if r < 1 or r > MAX_R:
+            raise EngineError("subgrid r must be between 1 and {} (got {})".format(MAX_R, r))
+        self.r = r
+        rule = str(par.get("facerule", "slope")).strip().lower()
+        if rule not in nref.FACE_RULES:
+            raise EngineError("facerule must be one of {} (got {})".format(nref.FACE_RULES, rule))
+        self.rule = rule
+        self.crests = _flag(par, "nitcrests", True)
+        self.crest_height = float(par.get("nitcrestheight", 0.15))
+        self.sinuosity = _flag(par, "nitsinuosity", SINUOSITY_DEFAULT)
+        self.coarse_out = _flag(par, "nitcoarse", False)
+        # 10.5.0 face options from Segais's clean-room NIT (segais #24 / #25), off by default here:
+        # nittheta T (0 < T <= 1) blends the upstream face's old discharge in (theta >= T);
+        # nitslopegate LO HI weights the slope rule's drop by the cells' mean-bed slope.
+        self.theta_min = float(par.get("nittheta", 0.0) or 0.0)
+        if not 0.0 <= self.theta_min <= 1.0:
+            raise EngineError("nittheta must be between 0 (off) and 1 (got {})".format(self.theta_min))
+        self.slope_gate = None
+        sg = par.get("nitslopegate")
+        if sg not in (None, True) and str(sg).strip().lower() not in ("0", "off", "no", "false"):
+            try:
+                lo, hi = (float(v) for v in str(sg).split())
+            except ValueError:
+                raise EngineError("nitslopegate needs two bed slopes, LO HI (got {!r})".format(sg))
+            if lo < 0 or hi < 0:
+                raise EngineError("nitslopegate slopes must not be negative (got {!r})".format(sg))
+            self.slope_gate = (lo, hi)
+        elif sg is True:
+            raise EngineError("nitslopegate needs two bed slopes, LO HI (or 0 for off)")
+        if self.slope_gate is not None and self.rule != "slope":
+            notes.append("'nitslopegate' is ignored: it weights the slope rule's drop and the "
+                         "face rule is {}.".format(self.rule))
+            self.slope_gate = None
+        for k, why in (("upwind", "NIT has no flux weighting (spec decision 5)"),
+                       ("sourcecfl", "NIT always counts the step's inflow as available water"),
+                       ("advection", "NIT has no advection term"),
+                       ("theta", "NIT has no theta weighting")):
+            if k in par:
+                notes.append("'{}' in the deck is ignored: {}.".format(k, why))
+        self.sim = float(par.get("sim_time", 0.0))
+        if not self.sim > 0:
+            raise EngineError("sim_time must be positive")
+        self.dt_max = float(par.get("initial_tstep", 10.0))
+        if not self.dt_max > 0:
+            raise EngineError("initial_tstep must be positive")
+        self.cfl = float(par.get("cfl", 0.7))
+        self.massint = float(par.get("massint", self.sim))
+        if not self.massint > 0:
+            self.massint = self.sim
+        self.saveint = float(par.get("saveint", self.sim + 10.0))
+        self.arr_depth = float(par.get("inittm_depth", 0.0))
+        dirroot = os.path.join(wd, str(par.get("dirroot", "results")))
+        os.makedirs(dirroot, exist_ok=True)
+        self.root = os.path.join(dirroot, str(par.get("resroot", "run")))
+        # boundaries
+        self.series, self.ser_names = [], {}
+        bdy = path("bdyfile")
+        named = dio._load("boundary series file", dio.read_bdy, bdy) if bdy else {}
+
+        def ser(name):
+            if name not in named:
+                raise EngineError("no series '{}' in the .bdy file".format(name))
+            if name not in self.ser_names:
+                self.ser_names[name] = len(self.series)
+                self.series.append(named[name])
+            return self.ser_names[name]
+        self.qvar, self.levels_p, self.edge_lines = [], [], []
+        bci = path("bcifile")
+        if bci:
+            pts, _free = dio._load("boundary file", dio.read_bci, bci)
+            for x, y, name in pts:
+                self.qvar.append((x, y, ser(name), name))
+            for side, a, b, kind, payload in dio._load("boundary file", dio.read_bci_levels, bci):
+                if side == "P":
+                    if kind == "FREE":
+                        raise EngineError("a point boundary cannot be FREE")
+                    self.levels_p.append((a, b, kind, ser(payload) if kind == "HVAR" else None,
+                                          float(payload) if kind == "HFIX" else 0.0))
+                else:
+                    self.edge_lines.append((side, a, b, kind, ser(payload) if kind == "HVAR"
+                                            else None, float(payload) if kind == "HFIX" else 0.0))
+        self.rain_index = None
+        rf = path("rainfall")
+        if rf:
+            ts, rate = dio._load("rainfall file", dio.read_rain, rf)
+            self.rain_index = len(self.series)
+            self.series.append((np.asarray(ts, np.float64), np.asarray(rate, np.float64)))
+        self.gauges = []
+        gf = path("gaugefile")
+        if gf:
+            self.gauges = dio._load("gauge file", dio.read_gauges, gf)
+        # culverts (culvert.py): placed on the coarse grid by Model
+        self.culvert_path = path("culvertfile")
+        if path("bridgefile"):
+            raise EngineError("the .par file has a bridgefile, which Boann's NIT engine does not "
+                              "run yet. Use the ACC engine for bridges.")
+
+
+class Model:
+    """The coarse grid, its tables and the kernel buffers of one deck."""
+
+    def __init__(self, d, bk, log=None):
+        self.d, self.b = d, bk
+        r = self.r = d.r
+        nyf, nxf = d.nyf, d.nxf
+        nyp, nxp = -(-nyf // r) * r, -(-nxf // r) * r
+        hi = float(np.nanmax(d.z)) + 1000.0
+        dem = np.full((nyp, nxp), hi)
+        dem[:nyf, :nxf] = np.where(d.valid, d.z, hi)
+        # the edges' own sills: the padding repeats the deck's last real row and column
+        edge = np.pad(np.where(d.valid, d.z, hi), ((0, nyp - nyf), (0, nxp - nxf)), mode="edge")
+        self.dem = dem
+        vpad = np.zeros((nyp, nxp), bool)
+        vpad[:nyf, :nxf] = d.valid
+        nyc, nxc = nyp // r, nxp // r
+        self.nyc, self.nxc = nyc, nxc
+        ok = vpad.reshape(nyc, r, nxc, r).any(axis=(1, 3))
+        self.ok = ok
+        self.records = {}
+        cx = cy = None
+        if r > 1 and d.crests:
+            t0 = time.perf_counter()
+            cx, cy, rec = nterr.barrier_crests(dem, r, d.crest_height)
+            rec["scan_s"] = round(time.perf_counter() - t0, 3)
+            self.records["auto_crests"] = rec
+        t = self.t = ntab.Tables(dem, r, d.dxf, edge_dem=edge, crest_x=cx, crest_y=cy)
+        npad = np.zeros((nyp, nxp))
+        npad[:nyf, :nxf] = np.where(d.valid, d.n, 0.0)
+        cnt = vpad.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
+        nsum = npad.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
+        ncell = np.where(cnt > 0, nsum / np.maximum(cnt, 1), 0.05)
+        if r > 1 and d.sinuosity:
+            t0 = time.perf_counter()
+            sres = nterr.cell_sinuosity(dem, d.dxf, r)
+            ncell = ncell * sres["sinuosity"] ** 1.5
+            rec = {k: sres[k] for k in ("channel_cells", "mean_in_channel_cells", "max",
+                                        "channel_area_m2", "chord_cells")}
+            rec["exponent"] = 1.5
+            rec["scan_s"] = round(time.perf_counter() - t0, 3)
+            self.records["sinuosity"] = rec
+        self.ncell = ncell
+        # start: fine depths placed as volume
+        V0 = np.zeros((nyc, nxc))
+        if d.h0 is not None:
+            hp = np.zeros((nyp, nxp))
+            hp[:nyf, :nxf] = d.h0
+            V0 = t.asub * hp.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
+        V0 = np.where(ok, V0, 0.0)
+        eta0 = np.where(ok, t.invert(V0), t.zbed)
+        # boundaries on the coarse grid
+        dxc = t.dx
+        ytop = d.yll + nyf * d.dxf
+
+        def cell_of(x, y, what):
+            i = int(math.floor((x - d.xll) / dxc))
+            j = int(math.floor((ytop - y) / dxc))
+            if not (0 <= i < nxc and 0 <= j < nyc) or not ok[j, i]:
+                raise EngineError("{} at ({:.2f}, {:.2f}) is off the grid or on a no-data cell"
+                                  .format(what, x, y))
+            return j, i
+        points = []
+        for x, y, si, name in d.qvar:
+            j, i = cell_of(x, y, "inflow '{}'".format(name))
+            points.append((j, i, "QVAR", si, 0.0))
+        lvl = np.zeros(nyc * nxc, np.uint32)
+        for x, y, kind, si, v in d.levels_p:
+            j, i = cell_of(x, y, "point level")
+            points.append((j, i, kind, si, v))
+            lvl[j * nxc + i] = len(points)               # the last level line on a cell wins
+        self.points = points
+        ne = 2 * (nxc + nyc)
+        ekind = np.zeros(ne, np.int64)
+        elev = np.zeros(ne)
+        eser = np.zeros(ne, np.int64)
+        xc = d.xll + (np.arange(nxc) + 0.5) * dxc
+        yc = ytop - (np.arange(nyc) + 0.5) * dxc
+        for side, a, b, kind, si, v in d.edge_lines:
+            lo, hi_ = min(a, b), max(a, b)
+            if side in ("N", "S"):
+                ks = np.flatnonzero((xc >= lo) & (xc <= hi_) & ok[0 if side == "N" else nyc - 1, :])
+            else:
+                ks = np.flatnonzero((yc >= lo) & (yc <= hi_) & ok[:, 0 if side == "W" else nxc - 1])
+            if not ks.size:
+                raise EngineError("the boundary line '{} {:g} {:g} {}' covers no edge cell"
+                                  .format(side, a, b, kind))
+            e = nref.edge_index(side, 0, nxc, nyc) + ks
+            ekind[e] = KIND[kind]
+            elev[e] = v
+            eser[e] = si if si is not None else 0
+        self.ekind, self.elev, self.eser = ekind, elev, eser
+        # the float64 reference, for the start state's speeds (the kernels track every later one)
+        self.ref = nref.Model(t, ok, ncell, series=d.series,
+                              points=[(j, i, k, s, v) for j, i, k, s, v in points],
+                              ekind=ekind, elev=elev,
+                              eser=np.where(ekind == nref.HVAR, eser, -1),
+                              rain=None if d.rain_index is None else d.series[d.rain_index],
+                              face_rule=d.rule, cfl=d.cfl, dt_max=d.dt_max, eta0=eta0,
+                              theta_min=d.theta_min, slope_gate=d.slope_gate)
+        self.ref.V = V0.copy()
+        self.ref.eta = eta0.copy()
+        self.ref.V0 = self.ref.volume()
+        # culverts: links between coarse cells, their points after the deck's (culvert.py)
+        self.culverts, self.c_state, cpts, cblock = [], [], ([], [], []), np.zeros(0)
+        if d.culvert_path:
+            cgrid = bc9.Grid(nxc, nyc, dxc, d.xll, ytop - nyc * dxc, ok)
+            fgrid = bc9.Grid(d.nxf, d.nyf, d.dxf, d.xll, d.yll, d.valid)
+            try:
+                _cs, self.culverts, cnotes = cv.load_coarse(d.culvert_path, fgrid, d.z, cgrid,
+                                                            t.zbed, d.par)
+                d.notes.extend(cnotes)
+                if self.culverts:
+                    cells, kinds, _ci, cblock = cv.kernel_pack(self.culverts, cgrid, _cs,
+                                                               len(points))
+                    cpts = (cells, kinds, _ci)
+            except cv.CulvertError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the culvert file: {}".format(e))
+        n_cp = len(cpts[0])
+        # kernel buffers
+        n_values = sum(len(s[0]) for s in d.series)
+        real = self.real = nb.real_dtype(bk)
+        a = self.a = bk.allocate(nb.layout(nyc, nxc, r, len(points) + n_cp, len(d.series),
+                                           n_values + cblock.size, real=real))
+        a["s"][:] = t.s.reshape(-1)
+        a["sx"][:] = t.sx.reshape(-1)
+        a["sy"][:] = t.sy.reshape(-1)
+        a["zb"][:] = np.stack([t.zbed, t.zmean], axis=-1).reshape(-1)
+        a["nf"][:] = np.where(ok, ncell, 0.0).reshape(-1)
+        a["V"][:] = V0.reshape(-1)
+        a["eta"][:] = eta0.reshape(-1)
+        a["ok"][:] = ok.reshape(-1).astype(np.uint8)
+        a["ekind"][:] = ekind
+        a["elev"][:] = elev
+        a["eser"][:] = eser
+        for k, (j, i, kind, si, v) in enumerate(points):
+            a["pcell"][k] = j * nxc + i
+            a["pkind"][k] = {"QVAR": 0, "HFIX": 1, "HVAR": 2}[kind]
+            a["pser"][k] = si if si is not None else 0
+            a["pval"][k] = v
+        off = 0
+        for k, (ts, vs) in enumerate(d.series):
+            a["ser_off"][k] = off
+            a["ser_t"][off:off + len(ts)] = ts
+            # point inflows: q per DECK cell width (see the module notes); the kernels multiply
+            # by the coarse dx, so the series carries dx_fine / dx_coarse
+            is_q = any(p[2] == "QVAR" and p[3] == k for p in points)
+            a["ser_v"][off:off + len(ts)] = np.asarray(vs) * (d.dxf / dxc if is_q else 1.0)
+            off += len(ts)
+        a["ser_off"][len(d.series)] = off
+        a["lvl"][:] = lvl
+        p = self.p = nb.NitParams()
+        if n_cp:
+            n0 = len(points)
+            big = -1.0e30 if real == np.float64 else -3.0e38
+            for k, (c, kind) in enumerate(zip(cpts[0], cpts[1])):
+                a["pcell"][n0 + k] = c
+                a["pkind"][n0 + k] = 3 if kind in ("in", "out") else 4   # P_CULV / P_CSTATE
+            a["ser_v"][n_values:n_values + cblock.size] = cblock
+            okb = a["ok"]
+            for c, kind in zip(cpts[0], cpts[1]):
+                if kind in ("in", "out"):
+                    okb[c] |= np.uint8(2)            # k_cont_nit adds the culvert plan here
+            for k in range(len(self.culverts)):
+                s0 = int(round(cblock[k * cv.BLOCK + 13]))
+                a["pval"][s0 + 4] = a["pval"][s0 + 5] = big
+                self.c_state.append(s0)
+            p.n_culv, p.cblk = len(self.culverts), n_values
+        p.nx, p.ny, p.r, p.m = nxc, nyc, r, r * r
+        p.n_p, p.n_series = len(points) + n_cp, len(d.series)
+        p.rain1 = 0 if d.rain_index is None else d.rain_index + 1
+        p.rule = nref.RULE_CODE[d.rule]
+        p.gate = 1 if d.slope_gate is not None else 0
+        p.theta = 1 if d.theta_min > 0.0 else 0
+        cst = a["cst"]
+        C = nb.C
+        cst[C["DTMAX"]] = d.dt_max
+        cst[C["ALPHA"]] = min(d.cfl, nref.CFL_MAX)
+        cst[C["DX"]] = dxc
+        cst[C["DXF"]] = t.dxf
+        cst[C["ASUB"]] = t.asub
+        cst[C["ARR"]] = d.arr_depth
+        cst[C["EPS"]] = 1e-9 if real == np.float64 else 0.05
+        cst[C["THMIN"]] = d.theta_min
+        if d.slope_gate is not None:
+            cst[C["GLO"]], cst[C["GHI"]] = d.slope_gate
+        cst[C["MINDT"]] = 1e30
+        # the start state: speeds for the first step, maxima and arrival at t = 0
+        self._start_track()
+
+    def _start_track(self):
+        a, t, ok = self.a, self.t, self.ok
+        ref = self.ref
+        h = ref.depth()
+        wet = h > H_DRY
+        ux, uy = ref.cell_speed()
+        C = nb.C
+        a["cst"][C["WSIG"]] = float(np.where(wet, np.sqrt(nref.G * h) + np.maximum(ux, uy), 0.0)
+                                    .max()) if wet.any() else 0.0
+        # storage rate of the start state, by the reference's own rule
+        a["cst"][C["RATE"]] = self._start_rate() if wet.any() else 0.0
+        mx = a["mx"].reshape(self.nyc, self.nxc, nb.NM)
+        mx[..., nb.M_ETA] = np.where(wet & ok, ref.eta, -1e30)
+        mx[..., nb.M_H] = np.where(ok, h, 0.0)
+        mx[..., nb.M_TMAX] = np.where(ok & (h > 0.0), 0.0, -1.0)
+        spd = np.hypot(ux, uy)
+        mx[..., nb.M_VMAX] = np.where(ok, spd, 0.0)
+        mx[..., nb.M_DV] = np.where(ok, h * spd, 0.0)
+        arr = a["arr"].reshape(self.nyc, self.nxc, t.m)
+        arr[...] = np.where(ok[..., None] & (ref.eta[..., None] - t.s > self.d.arr_depth), 0.0,
+                            -1.0)
+
+    def _start_rate(self):
+        ref, t = self.ref, self.t
+        rate = 0.0
+        for inner, sl, sr, okp in ((ref._inner_x, t.s[:, :-1], t.s[:, 1:],
+                                    ref.ok[:, :-1] & ref.ok[:, 1:]),
+                                   (ref._inner_y, t.s[:-1, :], t.s[1:, :],
+                                    ref.ok[:-1, :] & ref.ok[1:, :])):
+            if okp.size == 0:
+                continue
+            _ef, dd, top = inner(ref.eta)
+            _A, hf, _K = ref._hk(dd)
+            aL = np.sum(sl < top[..., None], axis=-1) * t.asub
+            aR = np.sum(sr < top[..., None], axis=-1) * t.asub
+            ar = np.maximum(np.minimum(aL, aR), t.asub)
+            rr = np.where(okp & (hf > H_DRY), np.sqrt(nref.G * hf / ar), 0.0)
+            if rr.size:
+                rate = max(rate, float(rr.max()))
+        return rate
+
+    # -- state on the host ---------------------------------------------------------------------
+
+    def culvert_state(self):
+        """[(Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max)] per culvert, as the last step
+        left them."""
+        pv = self.a["pval"]
+        return [tuple(float(v) for v in pv[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
+
+    def eta(self):
+        return self.a["eta"].reshape(self.nyc, self.nxc).astype(np.float64)
+
+    def volume(self):
+        return float(np.sum(np.where(self.ok, self.a["V"].reshape(self.nyc, self.nxc)
+                                     .astype(np.float64), 0.0)))
+
+    def fine_depth(self, eta_c):
+        """max(eta - z_fine, 0) on the deck's own grid (no-data where the deck has none)."""
+        r = self.r
+        up = np.repeat(np.repeat(eta_c, r, axis=0), r, axis=1)[:self.d.nyf, :self.d.nxf]
+        z = self.dem[:self.d.nyf, :self.d.nxf]
+        return np.where(self.d.valid, np.maximum(up - z, 0.0), 0.0)
+
+    def batch(self, t, t_end, nsteps):
+        a = self.a
+        cst = a["cst"]
+        C = nb.C
+        cst[C["T"]] = t
+        cst[C["TEND"]] = t_end
+        for k in ("VIN", "VOUT", "VRAIN", "VCLIP", "STEPS"):
+            cst[C[k]] = 0.0
+        cst[C["MINDT"]] = 1e30
+        self.b.run_batch(self.p, nsteps)
+        # look the state words up again: with OpenCL copies on demand the lookup is what reads
+        # them back from the GPU (the array held from before the batch is the host's old copy,
+        # so the batch looked like it made no step)
+        cst = a["cst"]
+        g = lambda k: float(cst[C[k]])        # noqa: E731
+        return {"t": g("T"), "steps": int(round(g("STEPS"))), "vin": g("VIN"), "vout": g("VOUT"),
+                "vrain": g("VRAIN"), "clip": g("VCLIP"), "min_dt": g("MINDT"),
+                "last_dt": g("LASTDT"), "qin": g("QIN"), "hmax": g("HMAX"), "vmax": g("VMAX")}
+
+
+def _gauge_cells(m, gauges):
+    """Per gauge: (face array name, [flat face indices], sign) on the coarse grid (spec "Gauge
+    file"): ceil(length / dx) cells from the cell holding (x, y), x and y from the lower-left."""
+    out = []
+    dxc = m.t.dx
+    nyc, nxc = m.nyc, m.nxc
+    ytop = m.d.nyf * m.d.dxf
+    for x, y, dirn, length in gauges:
+        i = int(math.floor(x / dxc))
+        j = int(math.floor((ytop - y) / dxc))
+        n = max(1, int(math.ceil(length / dxc - 1e-9)))
+        faces = []
+        for k in range(n):
+            jj, ii = (j + k, i) if dirn in ("E", "W") else (j, i + k)
+            if not (0 <= jj < nyc and 0 <= ii < nxc):
+                continue
+            if dirn == "E":
+                faces.append(("qx", jj * (nxc + 1) + ii + 1, 1.0))
+            elif dirn == "W":
+                faces.append(("qx", jj * (nxc + 1) + ii, -1.0))
+            elif dirn == "S":
+                faces.append(("qy", (jj + 1) * nxc + ii, 1.0))
+            else:
+                faces.append(("qy", jj * nxc + ii, -1.0))
+        out.append(faces)
+    return out
+
+
+def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", precision=None):
+    """Run a .par deck with Boann NIT. backend 'auto' (Metal on a Mac with a GPU, else the float64
+    CPU build), 'cpu', 'metal' or 'opencl'. precision='f32' runs the float32 CPU build (tests)."""
+    def say(msg):
+        if log:
+            log(msg)
+    d = Deck(par_path)
+    d.boann_par_path = os.path.abspath(par_path)        # for tracker.py's case keys
+    for n_ in d.notes:
+        say(n_)
+    try:
+        bk = nb.make_backend(backend, log=say, precision=precision)
+    except be.BackendError as e:
+        raise EngineError(str(e))
+    try:
+        return _run(d, bk, progress, cancel, say)
+    finally:
+        bk.close()
+
+
+def _run(d, bk, progress, cancel, say):
+    t_start = time.time()
+    m = Model(d, bk)
+    a = m.a
+    nyc, nxc, r = m.nyc, m.nxc, m.r
+    dxc = m.t.dx
+    xll, yll, dxf = d.xll, d.yll, d.dxf
+    root = d.root
+    sim, massint, saveint = d.sim, d.massint, d.saveint
+    gauge_faces = _gauge_cells(m, d.gauges)
+
+    def gauge_row(tt):
+        qx, qy = a["qx"], a["qy"]
+        vals = []
+        for faces in gauge_faces:
+            q = 0.0
+            for arr_name, k, sgn in faces:
+                q += sgn * float((qx if arr_name == "qx" else qy)[k]) * dxc
+            vals.append(q)
+        return "{:<12.3f} ".format(tt) + " ".join("{:.4f}".format(v) for v in vals) + "\n"
+
+    mass_f = open(root + ".mass", "w")
+    mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
+                 "Qin         Hds        Qout          Qerror         Verror       "
+                 "Rain-Inf+Evap\n")
+    dis_f = None
+    if gauge_faces:
+        dis_f = open(root + ".discharge", "w")
+        dis_f.write("Time " + " ".join("gauge{}".format(k + 1) for k in range(len(gauge_faces)))
+                    + "\n")
+        dis_f.write(gauge_row(0.0))
+    vol0 = m.volume()
+    tot = {"vin": 0.0, "vout": 0.0, "vrain": 0.0, "clip": 0.0}
+    st = {"steps": 0, "min_dt": None, "last_dt": d.dt_max, "batches": 0, "hmax": 0.0,
+          "vmax": 0.0}
+    last = {"t": 0.0, "vin": 0.0, "vout": 0.0, "vrain": 0.0, "err": 0.0}
+    culvert_rows = []
+
+    def write_mass(tt):
+        if m.culverts:
+            culvert_rows.append([tt] + [v for c in m.culvert_state() for v in c[:3]])
+        vol = m.volume()
+        err = vol - (vol0 + tot["vin"] - tot["vout"])
+        span = max(tt - last["t"], 1e-9)
+        qin = ((tot["vin"] - tot["vrain"]) - (last["vin"] - last["vrain"])) / span
+        qout = (tot["vout"] - last["vout"]) / span
+        h = np.maximum(m.eta() - m.t.zbed, 0.0)
+        area = float(((h > H_DRY) & m.ok).sum()) * dxc * dxc
+        mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
+                     "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
+                         tt, st["last_dt"], st["min_dt"] if st["min_dt"] else st["last_dt"],
+                         st["steps"], area, vol, qin, 0.0, qout, 0.0, err - last["err"],
+                         (tot["vrain"] - last["vrain"]) / span))
+        mass_f.flush()
+        last.update(t=tt, vin=tot["vin"], vout=tot["vout"], vrain=tot["vrain"], err=err)
+
+    trk = None
+    if getattr(d, "boann_par_path", None):
+        trk = tracker.for_run(d.boann_par_path, d.nyf, d.nxf, xll, yll, dxf,
+                              m.dem[:d.nyf, :d.nxf], d.valid, sim, saveint)
+
+    def track(tt):
+        # depth on the fine grid; velocity = the coarse cell's face discharges over its mean
+        # depth (volume / cell area), spread over its fine cells
+        hc = a["V"].reshape(nyc, nxc).astype(np.float64) / (dxc * dxc)
+        qx = a["qx"].reshape(nyc, nxc + 1).astype(np.float64)
+        qy = a["qy"].reshape(nyc + 1, nxc).astype(np.float64)
+        uc, vc = tracker.cell_velocity(qx, qy, hc)
+        upf = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:d.nyf, :d.nxf]  # noqa
+        trk.sample(tt, m.fine_depth(m.eta()), upf(uc), upf(vc), faces=(qx, qy))
+
+    if trk is not None:
+        trk.set_face_grid(nyc, nxc, dxc)
+        track(0.0)
+    snap_k = 0
+    next_snap = 0.0 if 0.0 < saveint <= sim else None
+    next_mass = massint
+    t = 0.0
+    mean_dt = d.dt_max
+    last_prog = time.time()
+    ck = restart.for_run(d.boann_par_path, root, "nit", (nyc, nxc), m.real) \
+        if getattr(d, "boann_par_path", None) else None
+    if ck is not None and ck.resume_path:
+        t, saved, rs, logs, tstate = ck.load()
+        restart.restore_arrays(a, saved)
+        snap_k, next_snap, next_mass, mean_dt, vol0 = (rs[k] for k in (
+            "snap_k", "next_snap", "next_mass", "mean_dt", "vol0"))
+        tot.update(rs["tot"])
+        st.update(rs["st"])
+        last.update(rs["last"])
+        mass_f.seek(0)
+        mass_f.truncate()
+        mass_f.write(logs.get("mass", ""))
+        if dis_f:
+            dis_f.seek(0)
+            dis_f.truncate()
+            dis_f.write(logs.get("discharge", ""))
+        if trk is not None and tstate:
+            trk.restore(tstate)
+        say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
+
+    def checkpoint(tt):
+        mass_f.flush()
+        logs = {"mass": open(root + ".mass", encoding="utf-8").read()}
+        if dis_f:
+            dis_f.flush()
+            logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
+        ck.save(tt, a, {"snap_k": snap_k, "next_snap": next_snap, "next_mass": next_mass,
+                        "mean_dt": mean_dt, "vol0": vol0, "tot": tot, "st": st, "last": last},
+                logs=logs, tracker=trk)
+
+    try:
+        while t < sim - 1e-9:
+            if cancel and cancel():
+                raise Cancelled("cancelled")
+            if next_snap is not None and t >= next_snap - 1e-6:
+                dio._write_asc("{}-{:04d}.wd".format(root, snap_k), np.where(
+                    d.valid, m.fine_depth(m.eta()), NODATA), xll, yll, dxf)
+                snap_k += 1
+                next_snap = snap_k * saveint if snap_k * saveint <= sim + 1e-9 else None
+            # the step is cut only at a snapshot and at sim_time (and, inside the kernel, at
+            # series knots): spec "Time step". The .mass / .discharge rows are written at the
+            # first step end at or after each massint, so they do not shorten a step.
+            t_event = min(sim, next_snap if next_snap is not None else sim)
+            # aim short (80 % of the way at the larger of the last and the mean step) and top
+            # up, so the row lands on the first step end past massint
+            want = int(0.8 * (min(t_event, next_mass) - t) / max(mean_dt, st["last_dt"], 1e-6))
+            n = max(1, min(BATCH_STEPS, want))
+            out = m.batch(t, t_event, n)
+            st["batches"] += 1
+            if out["steps"]:
+                for k in ("vin", "vout", "vrain", "clip"):
+                    tot[k] += out[k]
+                st["steps"] += out["steps"]
+                st["min_dt"] = out["min_dt"] if st["min_dt"] is None else min(st["min_dt"],
+                                                                              out["min_dt"])
+                st["last_dt"] = out["last_dt"]
+                st["hmax"] = max(st["hmax"], out["hmax"])
+                st["vmax"] = max(st["vmax"], out["vmax"])
+                mean_dt = (out["t"] - t) / out["steps"]
+            elif out["t"] < t_event - 1e-6:
+                raise EngineError("Boann NIT made no progress at t = {:.1f} s".format(t))
+            if not np.isfinite(out["t"]):
+                raise EngineError("Boann NIT went unstable at t = {:.1f} s".format(t))
+            t = out["t"]
+            if t >= t_event - 1e-9:
+                t = t_event
+            if t >= next_mass - 1e-6:
+                write_mass(t)
+                if dis_f:
+                    dis_f.write(gauge_row(t))
+                while next_mass <= t + 1e-6:
+                    next_mass += massint
+            if trk is not None and trk.due(t):
+                track(t)
+            if ck is not None and ck.interval > 0 and ck.due(t) and t < sim - 1e-9:
+                checkpoint(t)
+            now = time.time()
+            if progress and now - last_prog > 2.0:
+                progress(t, sim)
+                last_prog = now
+        if last["t"] < t - 1e-6:
+            write_mass(t)
+            if dis_f:
+                dis_f.write(gauge_row(t))
+        if next_snap is not None and t >= next_snap - 1e-6:
+            dio._write_asc("{}-{:04d}.wd".format(root, snap_k), np.where(
+                d.valid, m.fine_depth(m.eta()), NODATA), xll, yll, dxf)
+    finally:
+        mass_f.close()
+        if dis_f:
+            dis_f.close()
+    if not np.isfinite(m.volume()):
+        raise EngineError("Boann NIT went unstable (the water volume is not finite)")
+
+    # results on the deck's own grid
+    t_ = m.t
+    mx = a["mx"].reshape(nyc, nxc, nb.NM).astype(np.float64)
+    ok = m.ok
+    eta_max = mx[..., nb.M_ETA]
+    wet_c = ok & (eta_max > -1e29)
+    eta_max = np.where(wet_c, eta_max, t_.zbed)
+    nyf, nxf = d.nyf, d.nxf
+    up = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:nyf, :nxf]   # noqa: E731
+    zf = m.dem[:nyf, :nxf]
+    fd_max = np.where(d.valid & up(wet_c), np.maximum(up(eta_max) - zf, 0.0), 0.0)
+    wetf = fd_max > H_DRY
+    vmax_f = up(mx[..., nb.M_VMAX])
+    dv_f = np.where(wetf, np.minimum(up(mx[..., nb.M_DV]), fd_max * vmax_f), 0.0)
+    tmax_c = mx[..., nb.M_TMAX]
+    arr_c = a["arr"].reshape(nyc, nxc, t_.m).astype(np.float64)
+    rank = t_.rank[:nyf, :nxf]
+    jj = np.repeat(np.arange(nyc), r)[:nyf][:, None]
+    ii = np.repeat(np.arange(nxc), r)[:nxf][None, :]
+    arr_f = arr_c[np.broadcast_to(jj, (nyf, nxf)), np.broadcast_to(ii, (nyf, nxf)), rank]
+    arr_ok = d.valid & (arr_f >= 0.0)
+    dio._write_asc(root + ".max", np.where(d.valid, fd_max, NODATA), xll, yll, dxf)
+    dio._write_asc(root + ".maxVc", np.where(d.valid, vmax_f, NODATA), xll, yll, dxf)
+    dio._write_asc(root + ".maxDV", np.where(d.valid, dv_f, NODATA), xll, yll, dxf)
+    dio._write_asc(root + ".inittm", np.where(arr_ok, arr_f / 3600.0, NODATA), xll, yll, dxf,
+                   fmt="%.4f")
+    tm_f = up(tmax_c)
+    dio._write_asc(root + ".maxtm", np.where(d.valid & wetf & (tm_f >= 0.0), tm_f / 3600.0, NODATA),
+                   xll, yll, dxf, fmt="%.4f")
+    dio._write_asc(root + ".mxe", np.where(d.valid & wetf, up(eta_max), NODATA), xll, yll, dxf)
+    hmax_c = mx[..., nb.M_H]
+    if d.coarse_out:
+        dio._write_asc(root + ".coarse.max", np.where(ok, hmax_c, NODATA), xll,
+                       yll + nyf * dxf - nyc * dxc, dxc)
+        dio._write_asc(root + ".coarse.inittm", np.where(ok & (arr_c[..., 0] >= 0),
+                       arr_c[..., 0] / 3600.0, NODATA), xll, yll + nyf * dxf - nyc * dxc, dxc,
+                       fmt="%.4f")
+    vol = m.volume()
+    wall = time.time() - t_start
+    stats = {"engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+             "precision": "float64" if m.real == np.float64 else "float32",
+             "scheme": "nit", "subgrid_r": r, "face_rule": d.rule, "theta_min": d.theta_min,
+             "slope_gate": list(d.slope_gate) if d.slope_gate else None, "coarse_cells": nyc * nxc,
+             "fine_cells": nyf * nxf, "steps": st["steps"], "batches": st["batches"],
+             "sim_time_s": t, "wall_s": round(wall, 2), "injected_m3": tot["vin"],
+             "outflow_m3": tot["vout"], "rain_m3": tot["vrain"], "clipped_m3": tot["clip"],
+             "final_volume_m3": vol, "start_volume_m3": vol0,
+             "mass_error_m3": vol - (vol0 + tot["vin"] - tot["vout"]),
+             "min_dt_s": st["min_dt"], "last_dt_s": st["last_dt"],
+             "max_depth_coarse_m": float(hmax_c.max()) if hmax_c.size else 0.0,
+             "max_velocity_mps": float(mx[..., nb.M_VMAX].max()) if hmax_c.size else 0.0,
+             "auto_crests": m.records.get("auto_crests", "off"),
+             "sinuosity": m.records.get("sinuosity", "off"), "notes": d.notes}
+    if m.culverts:
+        cv.write_series(root, m.culverts, culvert_rows)
+        stats["culverts"] = cv.summary(m.culverts, m.culvert_state(), say)
+    stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
+    if trk is not None:
+        stats.update(trk.finish(root))
+    say("Boann NIT ({}, {}): r = {}, {} coarse cells ({}x fewer), {} steps, {:.2f} h in {:.1f} min; "
+        "volume error {:.3g} m3 of {:.4g} m3 in.".format(
+            bk.kind, bk.device, r, nyc * nxc, r * r, st["steps"], t / 3600.0, wall / 60.0,
+            stats["mass_error_m3"], tot["vin"]))
+    return stats
+
+
+def _main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="boann.engine_nit")
+    ap.add_argument("par")
+    ap.add_argument("-backend", default="auto", choices=["auto", "metal", "cpu", "opencl"])
+    ap.add_argument("-v", action="store_true")
+    ns = ap.parse_args(argv)
+    stats = run_par(ns.par, backend=ns.backend, log=(print if ns.v else None))
+    for k, v in stats.items():
+        print("  {:16s} {}".format(k, v))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_main(sys.argv[1:]))

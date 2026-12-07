@@ -1,0 +1,432 @@
+"""Boann's command line: run a .par deck with any Boann solver, no QGIS needed.
+
+    boann run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend auto|metal|cpu|opencl]
+                       [--no-limiter] [--progress] [--quiet] [--stats-json PATH] [--profile]
+                       [--outputs tif,csv,geojson,nc|all|none] [--restart FILE]
+    boann ensemble CASE.par --vary nscale=0.8,1,1.2 [--vary qscale=...] [--members CSV]
+                       [--solver ...] [--out DIR] [--depths 0.001,0.3,0.6]
+    boann check          which device a run would use here (Apple GPU, shipped CPU build, compiler)
+    boann solvers        the solvers and the Runner engine words that pick each
+    boann version        Boann's version and each solver's
+"""
+import argparse
+import importlib
+import json
+import os
+import re
+import sys
+import time
+
+from .version import BOANN_VERSION
+
+SOLVERS = (
+    ("acc", "engine_acc9", "local inertial (Bates et al. 2010 with de Almeida et al. 2012 "
+     "weighting); the default. The step's inflow counts as the cell's water, series are sampled "
+     "at mid-step, float64 on the CPU", ("gpu", "metal", "metalflood", "acc9", "gpu-acc9",
+                                         "boann9-acc")),
+    ("fv", "engine_fv", "shock-capturing HLLC finite volume, 1st order",
+     ("gpu-fv", "shock", "fv1")),
+    ("fv2", "engine_fv2", "shock-capturing HLLC finite volume, 2nd order (MUSCL + SSP-RK2)",
+     ("gpu-fv2", "fv2")),
+    ("dg2", "engine_dg2", "discontinuous Galerkin, 2nd order (RKDG2; slope limiter on by default)",
+     ("gpu-dg2", "dg2")),
+    ("subfv", "engine_subfv", "sub-grid finite volume (coarse HLLC with fine sub-cells; "
+     "'subgrid <r>' in the .par, default 4)", ("gpu-subfv", "subfv")),
+    ("nit", "engine_nit", "NIT sub-grid local inertial (coarse local inertial with fine "
+     "sub-cells, after Nithila Devi & Kuiry 2024, with the barrier scan and channel sinuosity; "
+     "'subgrid <r>' in the .par, default 4)", ("gpu-nit", "gpu-subli", "subli")),
+)
+# Boann 9.0.0: the old sub-grid local-inertial solver is gone; its words run NIT
+DEPRECATED = {"subli": "nit", "gpu-subli": "nit"}
+_KEYS = {k: k for k, _m, _d, _w in SOLVERS}
+for _k, _m, _d, _words in SOLVERS:
+    for _w in _words:
+        _KEYS[_w] = _k
+COMMANDS = ("run", "convert", "ensemble", "check", "solvers", "version")
+OUTPUTS = ((".max", "maximum depth (Depth)"), (".maxVc", "maximum velocity (Velocity)"),
+           (".maxDV", "maximum depth x velocity, m2/s, at the same step "
+            "(total water depth, not above the arrival depth)"),
+           (".inittm", "arrival time (Arrival Time)"), (".mxe", "maximum water surface (WSE)"),
+           (".maxtm", "time of maximum depth"), (".mass", "mass balance"),
+           (".discharge", "gauge discharge"),
+           (".bed", "final bed after an in-terrain breach, m (only when a breach file is set)"),
+           (".pool", "reservoir volume and outflow through an in-terrain breach "
+            "(only when a breach file gives a pool mask)"))
+
+
+class CliError(RuntimeError):
+    pass
+
+
+# Boann 8.8.0: the sub-grid-channel solver (sgc) is retired. Its words stay known so an old deck,
+# script or saved Runner setting gets this pointer instead of "unknown solver".
+SGC_WORDS = ("sgc", "gpu-sgc", "boann-sgc", "metal-sgc")
+SGC_RETIRED_MSG = ("the sgc (sub-grid channels) solver was retired in Boann 8.8.0. Run the deck "
+                   "with the sub-grid local-inertial solver instead (--solver nit, or its alias "
+                   "subli), which keeps a coarse cell's fine terrain, or "
+                   "with acc / fv on a cell fine enough to resolve the channel.")
+
+
+def solver_key(word):
+    w = str(word or "").strip().lower()
+    if w in SGC_WORDS:
+        raise CliError(SGC_RETIRED_MSG)
+    k = _KEYS.get(w)
+    if not k:
+        raise CliError("unknown solver {!r}; one of: {}".format(
+            word, ", ".join(k for k, _m, _d, _w in SOLVERS)))
+    return k
+
+
+def solver_module(key):
+    mod = dict((k, m) for k, m, _d, _w in SOLVERS)[solver_key(key)]
+    try:
+        return importlib.import_module("." + mod, __package__)
+    except ImportError as e:
+        raise CliError("solver {!r} is not in this copy of Boann ({}); the Runner's copy carries "
+                       "every solver".format(key, e))
+
+
+def solver_versions():
+    out = {}
+    for k, _m, _d, _w in SOLVERS:
+        try:
+            m = solver_module(k)
+        except CliError:
+            continue
+        out[k] = (m.NAME, m.VERSION)
+    return out
+
+
+def deckio_par(par_path):
+    from . import deckio
+    return deckio.read_par(par_path)
+
+
+def result_root(par_path):
+    from . import deckio
+    par = deckio.read_par(par_path)
+    wd = os.path.dirname(os.path.abspath(par_path))
+    return os.path.join(wd, str(par.get("dirroot", "results")), str(par.get("resroot", "run")))
+
+
+def profile_lines(stats):
+    pr = (stats or {}).get("profile") or {}
+    if not pr:
+        return []
+    wall = float(stats.get("wall_s") or 0.0)
+    steps = int(stats.get("steps") or 0)
+    cells = int(stats.get("cells") or stats.get("coarse_cells") or pr.get("grid_cells") or 0)
+    lines = ["profile ({}): {} steps in {} batches; {:,} window cell updates dispatched".format(
+        pr.get("mode"), steps, pr.get("batches"), int(pr.get("window_cell_steps") or 0))]
+    if wall > 0 and steps and cells:
+        lines.append("  whole grid: {:.1f} million cell updates a second of wall time".format(
+            cells * steps / wall / 1e6))
+    host = pr.get("host") or {}
+    if "encode_s" in host:
+        lines.append("  Python encoding the GPU's commands: {:.2f} s ({:.1f} us a step); waiting "
+                     "for the GPU: {:.2f} s; encoding is {:.1f}% of the two".format(
+                         host["encode_s"], host.get("encode_us_per_step", 0.0), host["wait_s"],
+                         100.0 * host.get("encode_share", 0.0)))
+        if wall > 0:
+            lines.append("  the rest of the host's time (reading the deck, looking in between "
+                         "batches, writing results): {:.2f} s".format(
+                             max(wall - host["encode_s"] - host["wait_s"]
+                                 - (pr.get("split") or {}).get("host_s", 0.0)
+                                 - (pr.get("wet") or {}).get("host_s", 0.0), 0.0)))
+        if host.get("run_share_of_window", 1.0) < 1.0:
+            lines.append("  the GPU's dry-tile skip ran about {:.1f}% of the window's cell "
+                         "updates".format(100.0 * host["run_share_of_window"]))
+    elif "run_s" in host:
+        lines.append("  in the CPU kernels: {:.2f} s{}".format(
+            host["run_s"], " ({:.1f} million window cell updates a second)".format(
+                host["mcups_window"]) if "mcups_window" in host else ""))
+        if host.get("run_share_of_window", 1.0) < 1.0:
+            lines.append("  the dry-cell skip ran {:.1f}% of the window's cell updates".format(
+                100.0 * host["run_share_of_window"]))
+    gpu = pr.get("gpu") or {}
+    if gpu.get("steps"):
+        lines.append("  GPU's own time: {:.2f} s ({:.1f} us a step{})".format(
+            gpu["gpu_s"], gpu.get("gpu_us_per_step", 0.0),
+            ", {:.1f} million window cell updates a second".format(gpu["mcups_window"])
+            if "mcups_window" in gpu else ""))
+    kern = pr.get("kernels") or []
+    if kern:
+        lines.append("  GPU time by kernel (timed on the first {} steps of each batch; shares "
+                     "{}):".format((pr.get("split") or {}).get("steps_per_batch", 0),
+                                   "weighted by each kernel's calls over the whole run"
+                                   if pr.get("kernel_shares") == "runs" else "as sampled"))
+        lines.append("    {:<18s} {:>10s} {:>8s}   {:>10s} {:>6s} {:>12s}".format(
+            "", "us a call", "share", "net us", "share", "threads"))
+        for k in kern:
+            lines.append("    {:<18s} {:10.1f} {:7.1f}%   {:10.1f} {:5.1f}% {:>12,}".format(
+                k["name"], 1e6 * k["gpu_s"] / max(k["calls"], 1), 100.0 * k["share"],
+                k.get("net_us_per_call", 0.0), 100.0 * k.get("net_share", 0.0),
+                k["threads_per_call"]))
+        lines.append("    net: above the {:.1f} us a command buffer costs the GPU whatever it "
+                     "holds (the cheapest one-thread kernel); its share is among the grid "
+                     "kernels, the nearer guide to their shares of a real step".format(
+                         pr.get("kernel_floor_us", 0.0)))
+    wet = pr.get("wet") or {}
+    if "wet" in wet:
+        lines.append("  the window is {:.1f}% of the grid; of the window's cells, on average:"
+                     .format(100.0 * wet.get("window_share_of_grid", 0.0)))
+        lines.append("    wet {:.1f}%   in wet 16/32/64-cell tiles and their neighbours "
+                     "{:.1f}% / {:.1f}% / {:.1f}%   in the CPU dry skip's row ranges {:.1f}%"
+                     .format(100.0 * wet["wet"], 100.0 * wet.get("tiles_16", 0.0),
+                             100.0 * wet.get("tiles_32", 0.0), 100.0 * wet.get("tiles_64", 0.0),
+                             100.0 * wet.get("row_ranges", 0.0)))
+    return lines
+
+
+def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet=False,
+        stats_json=None, out=print, profile=False, products=None, command=None,
+        restart_from=None):
+    """Run a .par deck, or a TOML case (tomldeck.py: written to <dirroot>/<resroot>.par first).
+    solver / backend None: the TOML's [solver] name / backend, else acc / auto."""
+    if str(par_path).lower().endswith(".toml"):
+        from . import tomldeck
+        if not os.path.isfile(par_path):
+            raise CliError("no such TOML case: {}".format(par_path))
+        try:
+            par_path, t_solver, t_backend, notes = tomldeck.par_for_run(par_path)
+        except tomldeck.TomlError as e:
+            raise CliError(str(e))
+        solver = solver or t_solver
+        backend = backend or t_backend
+        if not quiet:
+            for n in notes:
+                out("note: " + n)
+            out("TOML case -> {}".format(par_path))
+    solver = solver or "acc"
+    backend = backend or "auto"
+    key = solver_key(solver)
+    if str(solver or "").strip().lower() in DEPRECATED and not quiet:
+        out("note: '{}' is deprecated since Boann 9.0.0 and runs NIT (the clean-room sub-grid local "
+            "inertial solver that replaced it); use --solver nit".format(solver))
+    mod = solver_module(key)
+    if not os.path.isfile(par_path):
+        raise CliError("no such .par file: {}".format(par_path))
+    kw = {"backend": backend, "log": None if quiet else out}
+    if progress:
+        kw["progress"] = lambda t, s: out("t = {:.2f} h of {:.2f} h".format(t / 3600.0,
+                                                                         s / 3600.0))
+    if key == "dg2" and limiter is not None:
+        kw["limiter"] = limiter
+    if not quiet:
+        out("Boann {} - {} {}".format(BOANN_VERSION, mod.NAME, mod.VERSION))
+    from . import outputs
+    try:
+        outputs.products_wanted(deckio_par(par_path), products)    # a bad outputs word stops here
+    except ValueError as e:
+        raise CliError(str(e))
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    from . import backends
+    was = os.environ.get(backends.PROFILE_ENV)
+    if profile:
+        os.environ[backends.PROFILE_ENV] = "1"
+    outputs.ACTIVE = outputs.products_wanted(deckio_par(par_path), products)
+    from . import restart
+    if restart_from:
+        if key not in ("acc", "fv", "fv2", "dg2", "nit"):
+            raise CliError("--restart works with acc, fv, fv2, dg2 and nit, not {}".format(key))
+        restart.RESUME = os.path.abspath(restart_from)
+    try:
+        stats = mod.run_par(par_path, **kw)
+    except restart.RestartError as e:
+        raise CliError(str(e))
+    finally:
+        outputs.ACTIVE = None
+        restart.RESUME = None
+        if profile:
+            if was is None:
+                os.environ.pop(backends.PROFILE_ENV, None)
+            else:
+                os.environ[backends.PROFILE_ENV] = was
+    stats = dict(stats or {})
+    stats["boann_version"] = BOANN_VERSION
+    stats["solver"] = key
+    if stats_json:
+        with open(stats_json, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2, default=str)
+    # Boann 10.2.0: the standalone products (GeoTIFF, CSV, GeoJSON, run.json) from the result grids
+    manifest = outputs.post_run(par_path, stats, solver=key, products=products,
+                                command=command, started=started,
+                                log=None if quiet else out)
+    stats["run_json"] = manifest.get("_path")
+    if not quiet:
+        root = result_root(par_path)
+        for ext, what in OUTPUTS:
+            if os.path.isfile(root + ext):
+                out("  {:<40s} {}".format(os.path.relpath(root + ext), what))
+        for e in manifest.get("outputs", ()):
+            p = e["path"]
+            if not any(p == root + ext for ext, _w in OUTPUTS):
+                out("  {}".format(os.path.relpath(p)))
+        if "mass_error_m3" in stats:
+            out("wall {:.1f} s; volume error {:.3g} m3".format(float(stats.get("wall_s") or 0.0),
+                                                              float(stats["mass_error_m3"])))
+        if profile:
+            for line in profile_lines(stats):
+                out(line)
+    return stats
+
+
+def _parser():
+    p = argparse.ArgumentParser(
+        prog="boann", description="Boann flood engine {} (BoannHydro): runs a .par "
+        "deck on the Apple GPU (Metal), OpenCL or the CPU build of the same kernels."
+        .format(BOANN_VERSION))
+    p.add_argument("--version", action="version", version="boann " + BOANN_VERSION)
+    sub = p.add_subparsers(dest="cmd")
+    r = sub.add_parser("run", help="run a .par deck or a .toml case")
+    r.add_argument("par", help="the .par deck (paths in it are relative to its folder) or a .toml "
+                               "case (tomldeck.py)")
+    r.add_argument("--solver", "-s", default=None,
+                   help="acc (default, or the TOML's [solver] name), fv, fv2, dg2, subfv or nit; "
+                        "the Runner's words "
+                        "(gpu, gpu-fv, gpu-fv2, gpu-dg2, gpu-subfv, gpu-subli) work too; "
+                        "subli is a deprecated alias of nit")
+    r.add_argument("--backend", "-b", default=os.environ.get("DAMSAFETY_MF_BACKEND") or None,
+                   choices=("auto", "metal", "cpu", "opencl"),
+                   help="auto (Apple GPU when there is one, else the CPU build), metal, cpu, or opencl")
+    r.add_argument("--no-limiter", action="store_true",
+                   help="dg2 only: the raw, unlimited scheme (same as 'nolimitslopes' in the .par)")
+    r.add_argument("--progress", "-v", action="store_true", help="print the simulated time")
+    r.add_argument("--quiet", "-q", action="store_true", help="print nothing but errors")
+    r.add_argument("--stats-json", metavar="PATH", help="write the run's statistics as JSON")
+    r.add_argument("--outputs", metavar="KINDS",
+                   help="products beside the result grids, comma-separated: tif, csv, geojson, "
+                        "nc, all or none (default: the case's outputs key, else tif,csv,geojson); "
+                        "run.json is always written")
+    r.add_argument("--restart", metavar="FILE",
+                   help="pick up a run from its restart file (written every restartint s of "
+                        "simulated time as <resroot>.restart.npz); acc, fv, fv2, dg2, nit")
+    r.add_argument("--profile", action="store_true",
+                   help="report where the time went (changes no result)")
+    c = sub.add_parser("convert", help="write the .par deck of a .toml case")
+    c.add_argument("toml", help="the .toml case")
+    c.add_argument("--out", "-o", help="the .par to write (default: beside the .toml, same name)")
+    e = sub.add_parser("ensemble", help="run a case many times with inputs changed; map the spread")
+    e.add_argument("par", help="the case: a .par deck or a .toml case")
+    e.add_argument("--vary", action="append", metavar="KEY=V1,V2,...",
+                   help="a case key, nscale (Manning n factor) or qscale (inflow factor) and "
+                        "its values; several --vary make every combination")
+    e.add_argument("--members", metavar="CSV",
+                   help="members as rows of a CSV (a header of keys, optional name column)")
+    e.add_argument("--solver", "-s", default=None,
+                   help="as for run (default: a TOML case's [solver] name, else acc)")
+    e.add_argument("--backend", "-b", default=os.environ.get("DAMSAFETY_MF_BACKEND"),
+                   choices=("auto", "metal", "cpu", "opencl"))
+    e.add_argument("--out", metavar="DIR", help="where the members and maps go "
+                   "(default: ensemble/ beside the case)")
+    e.add_argument("--depths", metavar="D1,D2,...",
+                   help="depths for the probability maps in m (default 0.001,0.3,0.6)")
+    e.add_argument("--quiet", "-q", action="store_true", help="print nothing but errors")
+    sub.add_parser("check", help="which device a run would use here")
+    sub.add_parser("solvers", help="list the solvers")
+    sub.add_parser("version", help="Boann's version and each solver's")
+    return p
+
+
+def _legacy(argv):
+    """The old form `boann.py run.par [-backend metal|cpu|opencl] [-v]`: the ACC solver."""
+    rest = argv[1:]
+    backend = "auto"
+    pars = [a for a in rest if a.lower().endswith(".par")]
+    for k, a in enumerate(rest):
+        if a in ("-backend", "--backend") and k + 1 < len(rest):
+            backend = rest[k + 1]
+    if len(pars) != 1:
+        print("usage: boann run DECK.par [--solver ...] [--backend ...]", file=sys.stderr)
+        return 2
+    try:
+        run(pars[0], "acc", backend, quiet="-v" not in rest)
+    except Exception as e:  # noqa: BLE001  (the old form printed the error and returned 1)
+        print("error: {}".format(e), file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv if argv is None else argv)
+    rest = argv[1:]
+    if rest and rest[0] not in COMMANDS and rest[0] not in ("-h", "--help", "--version"):
+        return _legacy(argv)
+    args = _parser().parse_args(rest)
+    if args.cmd in (None, "version"):
+        print("boann " + BOANN_VERSION)
+        for k, (name, ver) in solver_versions().items():
+            print("  {:<6s} {} {}".format(k, name, ver))
+        return 0
+    if args.cmd == "solvers":
+        have = solver_versions()
+        for k, _m, desc, words in SOLVERS:
+            print("{:<6s} {}{}\n       Runner words: {}".format(
+                k, desc, "" if k in have else " [not in this copy]", ", ".join(words)))
+        return 0
+    if args.cmd == "check":
+        from . import available
+        ok, why = available()
+        print(("ready: " if ok else "cannot run here: ") + why)
+        from . import opencl_backend as ob
+        try:
+            ds = ob.devices()
+        except Exception as e:
+            ds = None
+            print("OpenCL: none ({})".format(e))
+        if ds == []:
+            print("OpenCL: no device")
+        for i, d in enumerate(ds or []):
+            print("OpenCL device {}: {} ({}, {}, {:.1f} GB, {} compute units{})".format(
+                i, d[2], d[0], d[3], d[5] / 2.0 ** 30, d[6], ", GPU" if d[4] else ""))
+        return 0 if ok else 1
+    if args.cmd == "convert":
+        from . import tomldeck
+        par = args.out or os.path.splitext(args.toml)[0] + ".par"
+        try:
+            name, backend, notes = tomldeck.write_par(args.toml, par)
+        except (tomldeck.TomlError, OSError) as e:
+            print("ERROR: {}".format(e), file=sys.stderr)
+            return 1
+        for n in notes:
+            print("note: " + n)
+        print("wrote {}{}".format(par, " (solver {})".format(name) if name else ""))
+        return 0
+    from .deckio import EngineError, Cancelled
+    from .backends import BackendError
+    if args.cmd == "ensemble":
+        from . import ensemble
+        try:
+            depths = None
+            if args.depths:
+                depths = [float(x) for x in re.split(r"[,;\s]+", args.depths.strip()) if x]
+            ensemble.run(args.par, vary=args.vary or (), members_csv=args.members,
+                         solver=args.solver, backend=args.backend, out_dir=args.out,
+                         depths=depths, quiet=args.quiet)
+        except (ensemble.EnsembleError, CliError, EngineError, BackendError, OSError,
+                ValueError) as e:
+            print("ERROR: {}".format(e), file=sys.stderr)
+            return 1
+        except (Cancelled, KeyboardInterrupt):
+            print("cancelled", file=sys.stderr)
+            return 130
+        return 0
+    try:
+        run(args.par, solver=args.solver, backend=args.backend,
+            limiter=False if args.no_limiter else None, progress=args.progress,
+            quiet=args.quiet, stats_json=args.stats_json, profile=args.profile,
+            products=args.outputs, command=" ".join(["boann"] + rest),
+            restart_from=args.restart)
+    except (CliError, EngineError, BackendError, OSError, ValueError) as e:
+        print("ERROR: {}".format(e), file=sys.stderr)
+        return 1
+    except (Cancelled, KeyboardInterrupt):
+        print("cancelled", file=sys.stderr)
+        return 130
+    return 0
+
+
+def main_entry():
+    """The installed `boann` command (pyproject.toml [project.scripts])."""
+    sys.exit(main(["boann"] + sys.argv[1:]))

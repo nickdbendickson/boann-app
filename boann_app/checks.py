@@ -1,0 +1,233 @@
+"""Checks before a run, in plain words. Each finding is (level, text): "stop" blocks the run,
+"warn" lets it go after the person has seen it, "ok" says what was checked and passed.
+
+The run-time estimate is rough on purpose: steps from the time-step limit at a guessed flood
+depth and speed, times the cells, over the cell updates a second this computer managed on its
+last runs (perf.json in the app's folder), or a cautious guess before the first run.
+"""
+import json
+import math
+import os
+import shutil
+
+import numpy as np
+
+from . import raster
+from .study import PRESETS, StudyError
+
+G = 9.81
+BYTES_PER_CELL = {"acc": 160, "fv": 220, "fv2": 300, "dg2": 520, "nit": 400}
+# cell updates a second before this computer has been timed (a cautious CPU guess)
+GUESS_RATE = {"acc": 60e6, "fv": 25e6, "fv2": 12e6, "dg2": 5e6, "nit": 15e6}
+MAX_CELLS = 60_000_000
+BIG_CELLS = 8_000_000
+
+
+def perf_path():
+    return os.path.join(os.path.expanduser("~"), ".boann-app", "perf.json")
+
+
+def known_rate(solver):
+    try:
+        with open(perf_path(), encoding="utf-8") as f:
+            r = json.load(f).get(solver)
+        return float(r) if r else None
+    except (OSError, ValueError):
+        return None
+
+
+def record_rate(solver, cells, steps, wall_s):
+    if not (cells and steps and wall_s and wall_s > 1.0):
+        return
+    p = perf_path()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        d = {}
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+        rate = cells * steps / wall_s
+        old = d.get(solver)
+        d[solver] = rate if not old else 0.5 * (old + rate)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+    except (OSError, ValueError):
+        pass
+
+
+def _fmt_time(s):
+    if s < 90:
+        return "under 2 minutes"
+    if s < 3600:
+        return "about {:.0f} minutes".format(s / 60.0)
+    return "about {:.1f} hours".format(s / 3600.0)
+
+
+def run_checks(study):
+    """[(level, text)] and a summary dict (cells, estimate_s, memory_mb) for the study."""
+    out = []
+    c = study.cfg
+    summary = {}
+    try:
+        src = study.source_dem()
+    except (StudyError, raster.RasterError, OSError) as e:
+        return [("stop", str(e))], summary
+    # the DEM's coordinate system
+    if src.geographic or src.units == "deg":
+        out.append(("stop", "The DEM is in latitude/longitude degrees. Boann needs a projected "
+                    "DEM in metres (for example UTM). Reproject it first, e.g. in QGIS: "
+                    "Raster > Projections > Warp."))
+    elif raster.is_feet(src.units):
+        out.append(("ok", "DEM coordinate system {} in {}: the app runs Boann in metres and puts "
+                    "the results back on the DEM's grid. Heights are taken as {} (change this "
+                    "under Advanced). Depths, levels and speeds are reported in metres.".format(
+                        "EPSG:{}".format(src.epsg) if src.epsg else "(no EPSG code)",
+                        "US survey feet" if src.units == "ftUS" else "feet",
+                        "metres" if study.zk == 1.0 else "feet")))
+    elif src.epsg is None:
+        out.append(("warn", "The DEM does not say its coordinate system. Results will have no "
+                    "coordinate system; check the DEM is in metres."))
+    else:
+        out.append(("ok", "DEM coordinate system EPSG:{} ({}).".format(
+            src.epsg, {"m": "metres"}.get(src.units, "units not known; check they are metres"))))
+    try:
+        g = study.area_dem()
+    except raster.RasterError as e:
+        out.append(("stop", "Study area: {}".format(e)))
+        return out, summary
+    fin = np.isfinite(g.z)
+    if not fin.any():
+        out.append(("stop", "The study area holds no ground heights (all no-data)."))
+        return out, summary
+    nd = 1.0 - fin.mean()
+    if nd > 0.25:
+        out.append(("warn", "{:.0f}% of the study area has no ground height; water cannot enter "
+                    "those cells.".format(100 * nd)))
+    zk = study.zk
+    zr = (float(np.nanmin(g.z)) * zk, float(np.nanmax(g.z)) * zk)
+    if zr[1] - zr[0] > 3000 or zr[0] < -500 or zr[1] > 9000:
+        out.append(("warn", "Ground heights run from {:.0f} to {:.0f} m: check the DEM's height "
+                    "units (Advanced).".format(*zr)))
+    # cells, memory, time
+    cell = study.cell
+    want = c["cell"] or PRESETS[c["preset"]]["cell"]
+    k = study.k
+    if cell > want:
+        out.append(("warn", "The DEM's cells are {:.2f} m, coarser than the {:.2f} m the "
+                    "{} setting asks for; the model uses {:.2f} m.".format(
+                        src.dx * k, want, PRESETS[c["preset"]]["label"], cell)))
+    if cell > 30:
+        out.append(("warn", "Cells of {:.0f} m are coarse: small channels, roads and embankments "
+                    "will be smoothed away.".format(cell)))
+    w = g.nx * g.dx * k
+    h = g.ny * g.dx * k
+    nx, ny = int(w / cell + 1e-4), int(h / cell + 1e-4)
+    cells = nx * ny
+    summary["cells"] = cells
+    summary["grid"] = [ny, nx]
+    summary["cell"] = cell
+    mem = cells * BYTES_PER_CELL.get(study.solver, 300) / 1e6
+    summary["memory_mb"] = round(mem)
+    if cells > MAX_CELLS:
+        out.append(("stop", "{:,} cells is more than this app runs ({:,}). Use larger cells or a "
+                    "smaller study area.".format(cells, MAX_CELLS)))
+    elif cells > BIG_CELLS:
+        out.append(("warn", "{:,} cells is a big model (about {:,.0f} MB of memory).".format(
+            cells, mem)))
+    else:
+        out.append(("ok", "{:,} cells of {:g} m ({} x {}), about {:,.0f} MB of memory.".format(
+            cells, cell, nx, ny, mem)))
+    # sources
+    sim_h = c["hours"]
+    if sim_h <= 0:
+        out.append(("stop", "The run length must be more than 0 hours."))
+    elif sim_h > 240:
+        out.append(("warn", "A {:g}-hour run is long; most dam-break studies need 12-48 hours."
+                    .format(sim_h)))
+    if not c["inflows"] and not c["rain"]:
+        out.append(("stop", "Add an inflow (a breach or a flow hydrograph) or rain: nothing puts "
+                    "water in the model yet."))
+    peak_q = 0.0
+    xmin, ymin, xmax, ymax = g.bounds
+    for q in c["inflows"]:
+        name = q["name"]
+        if not (xmin < q["x"] < xmax and ymin < q["y"] < ymax):
+            out.append(("stop", "Inflow {} is outside the study area.".format(name)))
+            continue
+        z = g.value_at(q["x"], q["y"])
+        if z is None or not math.isfinite(z):
+            out.append(("stop", "Inflow {} sits on a cell with no ground height.".format(name)))
+            continue
+        ts = [t for t, _v in q["series"]]
+        vs = [v for _t, v in q["series"]]
+        if any(b < a for a, b in zip(ts, ts[1:])):
+            out.append(("stop", "Inflow {}: the hours must go up.".format(name)))
+        if min(vs) < 0:
+            out.append(("stop", "Inflow {}: a flow below zero.".format(name)))
+        peak_q = max(peak_q, max(vs))
+        if ts[0] > 0:
+            out.append(("warn", "Inflow {} starts at hour {:g}; before that it is {:g} m3/s."
+                        .format(name, ts[0], vs[0])))
+        if ts[-1] > sim_h:
+            out.append(("warn", "Inflow {} runs to hour {:g} but the run stops at hour {:g}."
+                        .format(name, ts[-1], sim_h)))
+        r, cc = g.cell_of(q["x"], q["y"])
+        edge = min(r, cc, g.ny - 1 - r, g.nx - 1 - cc) * g.dx * k
+        if edge < 5 * cell and c["edges"]:
+            out.append(("warn", "Inflow {} is within {:.0f} m of the model's edge, where water "
+                        "can leave.".format(name, edge)))
+    if c["rain"]:
+        vs = [v for _t, v in c["rain"]]
+        if min(vs) < 0:
+            out.append(("stop", "Rain below zero."))
+        elif max(vs) > 300:
+            out.append(("warn", "Rain of {:g} mm/h is extreme; check the units are mm per hour."
+                        .format(max(vs))))
+    for p in c["gauges"]:
+        if not (xmin < p["x"] < xmax and ymin < p["y"] < ymax):
+            out.append(("warn", "Gauge {} is outside the study area and will be left out."
+                        .format(p["name"])))
+    # roughness, edges, solver
+    n = c["roughness"]
+    if not 0.01 <= n <= 0.25:
+        out.append(("stop", "Manning's n of {:g} is outside 0.01-0.25.".format(n)))
+    elif not 0.02 <= n <= 0.15:
+        out.append(("warn", "Manning's n of {:g} is unusual for floodplains (0.03-0.10 is "
+                    "typical).".format(n)))
+    if not c["edges"]:
+        out.append(("warn", "No edge lets water out: the model is a closed box and water will "
+                    "pond at the edges."))
+    if c["solver"] and c["solver"] != PRESETS[c["preset"]]["solver"]:
+        out.append(("warn", "Advanced: the solver is set to {} instead of the {} setting's {}."
+                    .format(c["solver"], PRESETS[c["preset"]]["label"],
+                            PRESETS[c["preset"]]["solver"])))
+    if study.solver in ("dg2", "fv2"):
+        out.append(("warn", "{} is for second opinions; it is slow and the Final setting (fv) "
+                    "is the record run.".format(study.solver)))
+    # time estimate: the step at a guessed depth and speed
+    hguess = 3.0 if peak_q > 0 else 0.5
+    ug = 3.0 if peak_q > 0 else 1.0
+    dt = 0.7 * cell / (math.sqrt(G * hguess) + ug)
+    steps = sim_h * 3600.0 / dt
+    rate = known_rate(study.solver)
+    est = cells * steps / (rate or GUESS_RATE.get(study.solver, 20e6))
+    summary["estimate_s"] = est
+    out.append(("ok" if est < 4 * 3600 else "warn",
+                "Run time {}{}. Wet cells run faster than this guess; dry ones are skipped."
+                .format(_fmt_time(est), "" if rate else " (a first guess; the app times this "
+                        "computer on each run)")))
+    # disk
+    try:
+        free = shutil.disk_usage(study.folder if os.path.isdir(study.folder)
+                                 else os.path.dirname(study.folder)).free
+        need = cells * 4 * 40
+        if free < need:
+            out.append(("stop", "Not enough disk space for the results ({:,.0f} MB free, about "
+                        "{:,.0f} MB needed).".format(free / 1e6, need / 1e6)))
+    except OSError:
+        pass
+    return out, summary
+
+
+def blocking(findings):
+    return [t for lv, t in findings if lv == "stop"]

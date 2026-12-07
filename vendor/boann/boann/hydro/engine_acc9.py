@@ -1,0 +1,671 @@
+"""Boann 9 local-inertial engine (ACC), written clean-room from the Boann 9.0 clean-engine spec
+(signed off 2026-12-04) and the papers it cites: Bates, Horritt & Fewtrell 2010 [B10]; de Almeida,
+Bates, Freer & Souvignet 2012 [A12]. The step itself is kernels_acc9.metal; this file is the host:
+the deck, the event clock, the batches, the outputs.
+
+    stats = run_par("run.par", backend="auto")     # cpu (float64), metal, opencl, cpu32, auto
+
+Deck files are an interface: the .par keywords the Runner writes, the .bci/.bdy/.rain/.gauge/
+.breach.json read by bc9 (the Boann 9 boundary loader), and the result files of the 8.x engines
+(.max .maxVc .maxDV .inittm .maxtm .mxe .mass .discharge -NNNN.wd .bed .pool), so the Runner reads
+them unchanged.
+
+What changes from the 8.x ACC engine, by spec decision (each is listed in the release notes):
+- a cell's available water in the positivity limiter counts this step's point inflow and rain, so a
+  breach inflow cell settles where outflow balances inflow, the same at any cfl;
+- every series (inflow, level, rain) is sampled at the step midpoint and every step lands on the
+  next knot, snapshot, bed update and sim_time;
+- the time step counts the flow speed (sqrt(g h) + |u|) [B10]; default cfl 0.7, capped at 0.7;
+- no advection option (an 'advection' deck runs plain ACC and logs it); 'sourcecfl' is not needed
+  (the limiter rule above replaces it) and is ignored with a note.
+"""
+import math
+import os
+import time
+
+import numpy as np
+
+from . import acc9_backend as ab
+from . import bc9
+from . import bridge as br
+from . import culvert as cv
+from . import restart
+from . import tracker
+from . import deckio as dio
+from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
+
+NAME = "Boann ACC (local inertial)"
+VERSION = "10.8.0"
+
+G = 9.81                 # spec constant g
+H_DRY = 1.0e-3
+H_VEL = 0.01
+H_MAX = 10.0
+CFL_MAX = 0.7
+CFL_DEFAULT = 0.7        # spec decision 6
+# Spec gap, raised with the spec owner: the spec's constant table gave THETA 0.7, but the Runner
+# writes a 'theta' line only when it wants theta < 1 (its deck writer: no line means 1), so a deck
+# without the keyword is read as theta = 1 here, which keeps every Runner result where 8.x has it.
+# The spec owner confirmed this reading on 2026-12-04 and corrected the spec.
+THETA_DEFAULT = 1.0
+NODATA = -9999.0
+BATCH_STEPS = 64
+MASS_HEADER = ("Time         Tstep      MinTstep   NumTsteps    Area         Vol         Qin   "
+               "      Hds        Qout          Qerror         Verror       Rain-Inf+Evap")
+
+
+class _Series:
+    """A kernel series: either a bc9.Series or a constant."""
+
+    def __init__(self, series=None, const=0.0):
+        self.series = series
+        self.const = float(const)
+
+    def at(self, t):
+        return self.const if self.series is None else self.series.sample(t)
+
+
+class Deck:
+    """The .par and the files it names, read onto the grid."""
+
+    def __init__(self, par_path):
+        self.par_path = os.path.abspath(par_path)
+        self.wd = os.path.dirname(self.par_path)
+        try:
+            par = dio.read_par(self.par_path)
+        except OSError as e:
+            raise EngineError("cannot read {}: {}".format(par_path, e))
+        self.par = par
+        notes = []
+
+        def path(key):
+            v = par.get(key)
+            if v is None or v is True:
+                return None
+            return os.path.join(self.wd, str(v))
+
+        def num(key, default):
+            v = par.get(key)
+            if v is None or v is True:
+                return default
+            try:
+                return float(v)
+            except ValueError:
+                raise EngineError("the .par value of {} ({!r}) is not a number".format(key, v))
+
+        dem = path("demfile")
+        if not dem:
+            raise EngineError("the .par names no DEMfile")
+        if "sim_time" not in par:
+            raise EngineError("the .par gives no sim_time")
+        z, self.xll, self.yll, self.dx, nod = dio._load("DEM", dio._read_asc, dem)
+        z = np.asarray(z, np.float64)
+        self.valid = np.isfinite(z) & (z != nod)
+        self.z = np.where(self.valid, z, 0.0)
+        self.ny, self.nx = self.z.shape
+        self.sim_time = num("sim_time", 0.0)
+        if not self.sim_time > 0.0:
+            raise EngineError("sim_time must be positive")
+        self.dt_max = num("initial_tstep", 10.0)
+        self.massint = num("massint", 300.0)
+        self.saveint = num("saveint", self.sim_time + 10.0)
+        cfl = num("cfl", CFL_DEFAULT)
+        self.alpha = min(cfl, CFL_MAX)
+        if not self.alpha > 0.0:
+            raise EngineError("cfl must be positive")
+        self.theta = num("theta", THETA_DEFAULT)
+        if not 0.0 <= self.theta <= 1.0:
+            raise EngineError("theta must be in [0, 1] (the .par gives {})".format(self.theta))
+        self.arr_depth = num("inittm_depth", H_DRY)
+        self.fric2d = "1dfriction" not in par
+        self.depthoff = "depthoff" in par
+        if "advection" in par:
+            notes.append("'advection' is not part of the 9.0 ACC engine (spec decision 4): this "
+                         "deck runs plain ACC.")
+        if "sourcecfl" in par:
+            notes.append("'sourcecfl' is not needed: the 9.0 limiter counts the step's inflow as "
+                         "the cell's water, so the breach cell no longer depends on the time step.")
+        self.notes = notes
+        self.resroot = str(par.get("resroot", "run"))
+        self.dirroot = os.path.join(self.wd, str(par.get("dirroot", "results")))
+        # Manning n per cell
+        n_def = num("fpfric", 0.05)
+        n = np.full(self.z.shape, n_def)
+        mf = path("manningfile")
+        if mf:
+            a, *_rest = dio._load("Manning file", dio._read_asc, mf, self.z.shape)
+            nodn = _rest[-1]
+            a = np.asarray(a, np.float64)
+            n = np.where(np.isfinite(a) & (a != nodn) & (a >= 0.0), a, n_def)
+        self.n = np.where(self.valid, n, 0.0)
+        # start depth
+        self.h0 = np.zeros(self.z.shape)
+        sf = path("startfile")
+        if sf:
+            a, *_rest = dio._load("start file", dio._read_asc, sf, self.z.shape)
+            nods = _rest[-1]
+            a = np.asarray(a, np.float64)
+            a = np.where(np.isfinite(a) & (a != nods), a, 0.0)
+            self.h0 = np.where(self.valid & (a > 0.0), a, 0.0)
+        # boundaries, rain, gauges, breach (bc9)
+        self.grid = bc9.Grid(self.nx, self.ny, self.dx, self.xll, self.yll, self.valid)
+        try:
+            self.bounds = bc9.load_boundaries(path("bcifile"), path("bdyfile"), self.grid)
+            self.rain = bc9.read_rain(path("rainfall")) if path("rainfall") else None
+            self.gauges = bc9.load_gauges(path("gaugefile"), self.grid) if path("gaugefile") \
+                else []
+            self.breach = bc9.load_breach(path("breachfile"), self.grid, "acc") \
+                if path("breachfile") else None
+        except bc9.DeckError as e:
+            raise EngineError(str(e))
+        except OSError as e:
+            raise EngineError("cannot read a deck file: {}".format(e))
+        # culverts (culvert.py): links between an inlet and an outlet patch of cells
+        self.culverts = []
+        self.culvert_settings = None
+        cf = path("culvertfile")
+        if cf:
+            try:
+                self.culvert_settings, self.culverts = cv.load(cf, self.grid, self.z, par)
+            except cv.CulvertError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the culvert file: {}".format(e))
+        # bridges (bridge.py): rules on the faces under a bridge deck
+        self.bridges = []
+        self.bridge_settings = None
+        bf = path("bridgefile")
+        if bf:
+            try:
+                self.bridge_settings, self.bridges = br.load(bf, self.grid, self.z, par)
+            except br.BridgeError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the bridge file: {}".format(e))
+
+    def snapshot_times(self):
+        if not (0.0 < self.saveint <= self.sim_time):
+            return np.zeros(0)
+        k = np.arange(1, int(math.floor(self.sim_time / self.saveint + 1e-9)) + 1)
+        return k * self.saveint
+
+
+def _kernel_tables(d):
+    """Kernel series list, point sources and edge arrays from the deck's boundaries."""
+    b = d.bounds
+    series = [_Series(s) for s in b.series_list]
+    consts = {}
+
+    def const(v):
+        v = float(v)
+        if v not in consts:
+            consts[v] = len(series)
+            series.append(_Series(None, v))
+        return consts[v]
+
+    s_cell, s_kind, s_ser = [], [], []
+    for pt in b.points:
+        s_cell.append(pt.j * d.nx + pt.i)
+        s_kind.append(ab.QVAR if pt.kind == "QVAR" else ab.PLEVEL)
+        s_ser.append(pt.series_index if pt.series is not None else const(pt.value))
+    cblock = np.zeros(0)
+    if d.culverts:
+        kind_code = {"in": ab.CULV, "out": ab.CULV, "sense": ab.CSTATE, "state": ab.CSTATE}
+        cells, kinds, cidx, cblock = cv.kernel_pack(d.culverts, d.grid, d.culvert_settings,
+                                                    len(s_cell))
+        s_cell += cells
+        s_kind += [kind_code[k] for k in kinds]
+        s_ser += cidx
+    nx, ny = d.nx, d.ny
+    ekind = np.zeros(2 * (nx + ny), np.uint32)
+    eser = np.zeros(2 * (nx + ny), np.uint32)
+    offs = {"N": 0, "S": nx, "W": 2 * nx, "E": 2 * nx + ny}
+    for side, off in offs.items():
+        k = b.edge_kind[side]
+        for idx in np.nonzero(k)[0]:
+            code = int(k[idx])
+            if code == bc9.FREE:
+                ekind[off + idx] = ab.FREE
+            else:
+                ekind[off + idx] = ab.LEVEL
+                si = int(b.edge_series[side][idx])
+                eser[off + idx] = si if si >= 0 else const(b.edge_level[side][idx])
+    rain = 0
+    if d.rain is not None:
+        series.append(_Series(d.rain))
+        rain = len(series)
+    return series, (np.asarray(s_cell, np.uint32), np.asarray(s_kind, np.uint32),
+                    np.asarray(s_ser, np.uint32)), ekind, eser, rain, cblock
+
+
+def _always_cells(d, s_cell, ekind):
+    """(rows, cols) that must stay inside the window: point sources and level-edge cells."""
+    nx, ny = d.nx, d.ny
+    r = [int(c) // nx for c in s_cell]
+    c = [int(c) % nx for c in s_cell]
+    lev = ekind == ab.LEVEL
+    for k in np.nonzero(lev)[0]:
+        k = int(k)
+        if k < nx:
+            r.append(0), c.append(k)
+        elif k < 2 * nx:
+            r.append(ny - 1), c.append(k - nx)
+        elif k < 2 * nx + ny:
+            r.append(k - 2 * nx), c.append(0)
+        else:
+            r.append(k - 2 * nx - ny), c.append(nx - 1)
+    return np.asarray(r, np.int64), np.asarray(c, np.int64)
+
+
+class Engine:
+    def __init__(self, deck, backend, log=None):
+        self.d = d = deck
+        self.bk = backend
+        self.real = backend.real
+        series, (s_cell, s_kind, s_ser), ekind, eser, rain, cblock = _kernel_tables(d)
+        self.series = series
+        self.n_src = len(s_cell)
+        self.rain = rain
+        bblock, bbits = (br.kernel_pack(d.bridges, d.bridge_settings) if d.bridges
+                         else (np.zeros(0), []))
+        lay = ab.layout(d.ny, d.nx, len(s_cell), len(series), self.real,
+                        n_cblock=cblock.size + bblock.size)
+        a = backend.allocate(lay)
+        self.a = a
+        cells = d.ny * d.nx
+        a["z"][:cells] = d.z.ravel()
+        a["nm"][:cells] = d.n.ravel()
+        ok = d.valid.ravel().astype(np.uint8) * np.uint8(ab.OK_VALID)
+        for c, k in zip(s_cell, s_kind):          # cells k_update runs point sources in
+            if k == ab.CSTATE:
+                continue
+            ok[int(c)] |= ab.OK_QVAR if k in (ab.QVAR, ab.CULV) else ab.OK_LEVEL
+        for c, bit in bbits:                       # bridge faces, on the cell west / north
+            ok[int(c)] |= np.uint8(bit)
+        a["ok"][:cells] = ok
+        a["h"][:cells] = d.h0.ravel()
+        a["fac"][:] = 1.0
+        a["tmax"][:] = -1.0
+        a["arr"][:] = -1.0
+        a["emax"][:] = -1.0e30 if self.real == np.float64 else -3.0e38
+        if len(s_cell):
+            a["s_cell"][:len(s_cell)] = s_cell
+            a["s_kind"][:len(s_cell)] = s_kind
+            a["s_ser"][:len(s_cell)] = s_ser
+        a["ekind"][:] = ekind
+        a["eser"][:] = eser
+        self.n_culv = len(d.culverts)
+        self.c_state = []
+        if self.n_culv:
+            base = 2 * len(series)
+            a["ser_ab"][base:base + cblock.size] = cblock
+            st0 = [int(round(cblock[k * cv.BLOCK + 13])) for k in range(self.n_culv)]
+            sdh = a["sdh"]
+            for s0 in st0:
+                sdh[s0:s0 + cv.N_STATE] = 0.0
+                sdh[s0 + 4] = sdh[s0 + 5] = -1.0e30 if self.real == np.float64 else -3.0e38
+            self.c_state = st0
+        self.n_bface = bblock.size // br.BLOCK
+        self.bbase = 2 * len(series) + cblock.size
+        if self.n_bface:
+            a["ser_ab"][self.bbase:self.bbase + bblock.size] = bblock
+        self.always = _always_cells(d, s_cell, ekind)
+        # dry-tile skip (kernels_acc9.metal): the step counter starts at 2 so a never-wet tile's
+        # stamp 0 is always old; tiles with a point source or a level edge run every step, and
+        # DAMSAFETY_ACC9_SKIP=0 runs every tile (same result, slower)
+        a["ust"][ab.U_NSTEP] = 2
+        ntc = (d.nx >> ab.TSH) + 1
+        if os.environ.get("DAMSAFETY_ACC9_SKIP", "1").strip() == "0":
+            a["tile"][:ab.n_tiles(d.ny, d.nx)] = ab.TILE_ALWAYS
+        else:
+            ar, ac = self.always
+            a["tile"][(ar >> ab.TSH) * ntc + (ac >> ab.TSH)] = ab.TILE_ALWAYS
+        self.p = backend.params()
+        p = self.p
+        p.nx, p.ny = d.nx, d.ny
+        p.n_src, p.n_series = len(s_cell), len(series)
+        p.n_culv = self.n_culv
+        p.n_bface, p.bbase = self.n_bface, self.bbase
+        p.fric2d = 1 if d.fric2d else 0
+        p.rain = rain
+        p.dx, p.dt_max, p.alpha, p.g = d.dx, d.dt_max, d.alpha, G
+        p.h_dry, p.h_vel, p.h_max, p.theta = H_DRY, H_VEL, H_MAX, d.theta
+        p.arr_depth = d.arr_depth
+        self.win = None              # (r0, r1, c0, c1), grows only
+
+    def grid(self, name):
+        n = self.d.ny * self.d.nx
+        return self.bk.arrays[name][:n].reshape(self.d.ny, self.d.nx)
+
+    def culvert_state(self):
+        """[(Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max)] per culvert, as k_head left
+        them (the last step's)."""
+        sdh = self.bk.arrays["sdh"]
+        return [tuple(float(v) for v in sdh[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
+
+    def faces(self):
+        d = self.d
+        ax = self.bk.arrays
+        qx = ax["qx"][:d.ny * (d.nx + 1)].reshape(d.ny, d.nx + 1)
+        qy = ax["qy"][:(d.ny + 1) * d.nx].reshape(d.ny + 1, d.nx)
+        return qx, qy
+
+    def set_window(self, margin):
+        d = self.d
+        if self.rain:
+            self.win = (0, d.ny, 0, d.nx)
+        else:
+            h = self.grid("h")
+            # cells outside the window are dry, so only the window is searched
+            if self.win is None:
+                wet = np.nonzero(h > H_DRY)
+                off = (0, 0)
+            else:
+                r0, r1, c0, c1 = self.win
+                wet = np.nonzero(h[r0:r1, c0:c1] > H_DRY)
+                off = (r0, c0)
+            rr = np.concatenate([wet[0] + off[0], self.always[0]])
+            cc = np.concatenate([wet[1] + off[1], self.always[1]])
+            if rr.size == 0:
+                if self.win is None:
+                    return False
+                rr = np.asarray([self.win[0]])
+                cc = np.asarray([self.win[2]])
+            r0 = max(int(rr.min()) - margin, 0)
+            r1 = min(int(rr.max()) + 1 + margin, d.ny)
+            c0 = max(int(cc.min()) - margin, 0)
+            c1 = min(int(cc.max()) + 1 + margin, d.nx)
+            if self.win is not None:
+                o = self.win
+                r0, r1, c0, c1 = min(r0, o[0]), max(r1, o[1]), min(c0, o[2]), max(c1, o[3])
+            self.win = (r0, r1, c0, c1)
+        r0, r1, c0, c1 = self.win
+        self.p.r0, self.p.c0, self.p.wr, self.p.wc = r0, c0, r1 - r0, c1 - c0
+        return True
+
+    def observe0(self):
+        """The t = 0 sample over the whole grid: maxima, arrival, the first step's wave speed."""
+        p = self.p
+        p.r0, p.c0, p.wr, p.wc = 0, 0, self.d.ny, self.d.nx
+        p.mode = 1
+        p.t_base = 0.0
+        self.bk.run_batch(p, 1)
+        p.mode = 0
+
+    def set_series(self, t0, t1):
+        ab_ = self.bk.arrays["ser_ab"]
+        span = t1 - t0
+        for k, s in enumerate(self.series):
+            a = s.at(t0)
+            b = (s.at(t1) - a) / span if (s.series is not None and span > 0.0) else 0.0
+            ab_[2 * k] = a
+            ab_[2 * k + 1] = b
+
+    def batch(self, t0, t_end, t_soft, nsteps):
+        """Steps from t0 until t_end (landing on it) or until a step would start at or after
+        t_soft, at most nsteps. Returns (time reached, landed on t_end, batch totals)."""
+        p = self.p
+        st = self.bk.arrays["st"]
+        keep = st[ab.S_SMAX]
+        st[:] = 0.0
+        st[ab.S_SMAX] = keep
+        p.t_base = t0
+        p.t_end = t_end - t0
+        p.t_soft = (t_soft - t0) if t_soft < t_end else (t_end - t0) * 2.0 + 1.0
+        self.set_series(t0, t_end)
+        self.bk.run_batch(p, nsteps)
+        st = self.bk.arrays["st"]
+        tr = float(st[ab.S_T])
+        steps = int(round(float(st[ab.S_STEPS])))
+        landed = steps > 0 and float(st[ab.S_LAST]) != 0.0
+        tot = {k: float(st[i]) for k, i in (("vin", ab.S_VIN), ("vout", ab.S_VOUT),
+                                            ("clip", ab.S_CLIP), ("rain", ab.S_RAIN),
+                                            ("mindt", ab.S_MINDT), ("lastdt", ab.S_LASTDT),
+                                            ("qin", ab.S_QIN), ("qout", ab.S_QOUT))}
+        tot["steps"] = steps
+        return (t_end if landed else t0 + tr), landed, tot
+
+
+def _wd_name(root, k):
+    return "{}-{:04d}.wd".format(root, k)
+
+
+def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
+    """Run a deck with the Boann 9 ACC engine; returns the stats dict."""
+    def say(msg):
+        if log:
+            log(msg)
+    d = Deck(par_path)
+    for n in d.notes:
+        say(n)
+    bk = ab.make(backend, log=say)
+    try:
+        return _run(d, bk, progress, cancel, say)
+    finally:
+        bk.close()
+
+
+def _run(d, bk, progress, cancel, say):
+    t_wall = time.time()
+    eng = Engine(d, bk, log=say)
+    os.makedirs(d.dirroot, exist_ok=True)
+    root = os.path.join(d.dirroot, d.resroot)
+    say("{} {} on {}: {} x {} cells of {:g} m, sim {:g} s, cfl {:g}, theta {:g}, {} friction".format(
+        NAME, VERSION, bk.device, d.ny, d.nx, d.dx, d.sim_time, d.alpha, d.theta,
+        "2-D" if d.fric2d else "1-D"))
+    dx2 = d.dx * d.dx
+    nvalid = int(d.valid.sum())
+
+    def h_now():
+        return np.asarray(eng.grid("h"), np.float64)
+
+    def volume():
+        return float(np.sum(h_now(), dtype=np.float64)) * dx2
+
+    # events a step lands on
+    snaps = d.snapshot_times()
+    ev = [bc9.event_times(d.bounds, d.rain, d.breach, d.sim_time), snaps, [d.sim_time]]
+    events = np.unique(np.concatenate([np.asarray(e, np.float64) for e in ev]))
+    events = events[(events > 0.0) & (events <= d.sim_time)]
+    bed_times = set(np.round(d.breach.update_times(d.sim_time), 9)) if d.breach else set()
+    snap_k = {round(float(t), 9): int(round(t / d.saveint)) for t in snaps}
+    pool = bc9.PoolLog(d.breach.pool_mask, d.dx) if (d.breach is not None and
+                                                    d.breach.pool_mask.any()) else None
+
+    def apply_bed(t):
+        z = eng.grid("z")
+        zz = np.array(z, np.float64)
+        n = d.breach.apply(zz, t)
+        if n:
+            z[...] = zz
+        if pool is not None:
+            qx, qy = eng.faces()
+            pool.record(t, h_now(), np.asarray(qx, np.float64), np.asarray(qy, np.float64))
+
+    if d.breach is not None and 0.0 in bed_times:
+        apply_bed(0.0)
+    eng.observe0()
+    trk = tracker.for_run(d.par_path, d.ny, d.nx, d.xll, d.yll, d.dx, d.z, d.valid, d.sim_time,
+                          d.saveint)
+
+    def track(t):
+        h = h_now()
+        qx, qy = eng.faces()
+        u, v = tracker.cell_velocity(qx, qy, h)
+        trk.sample(t, h, u, v, faces=(qx, qy))
+
+    if trk is not None:
+        track(0.0)
+    if snaps.size and not d.depthoff:
+        dio._write_asc(_wd_name(root, 0), np.where(d.valid, h_now(), NODATA), d.xll, d.yll, d.dx)
+    v_start = volume()
+    tot = dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0, steps=0)
+    mass_rows = []
+    gauge_rows = []
+    culvert_rows = []
+    last_row = dict(t=0.0, v=v_start, vin=0.0, vout=0.0, rain=0.0, mindt=None)
+    mindt_int = [math.inf]
+
+    def write_row(t, qin, qout, lastdt):
+        v = volume()
+        dvin = tot["vin"] - last_row["vin"]
+        dvout = tot["vout"] - last_row["vout"]
+        drain = tot["rain"] - last_row["rain"]
+        verr = (v - last_row["v"]) - (dvin + drain) + dvout
+        wet = float(np.count_nonzero(h_now() > H_DRY)) * dx2
+        mass_rows.append((t, lastdt, mindt_int[0] if math.isfinite(mindt_int[0]) else lastdt,
+                          tot["steps"], wet, v, qin, 0.0, qout, 0.0, verr, tot["rain"]))
+        if d.gauges:
+            qx, qy = eng.faces()
+            qx = np.asarray(qx, np.float64)
+            qy = np.asarray(qy, np.float64)
+            gauge_rows.append([t] + [g.discharge(qx, qy, d.dx) for g in d.gauges])
+        if d.culverts:
+            culvert_rows.append([t] + [v for c in eng.culvert_state() for v in c[:3]])
+        last_row.update(t=t, v=v, vin=tot["vin"], vout=tot["vout"], rain=tot["rain"])
+        mindt_int[0] = math.inf
+
+    t = 0.0
+    next_mass = d.massint if d.massint > 0 else math.inf
+    ei = 0
+    qin = qout = lastdt = 0.0
+    ck = restart.for_run(d.par_path, root, "acc9", (d.ny, d.nx), eng.real,
+                         breach=d.breach is not None)
+    if ck is not None and ck.resume_path:
+        t, saved, rs, _logs, tstate = ck.load()
+        restart.restore_arrays(bk.arrays, saved)
+        eng.win = tuple(rs["win"]) if rs["win"] is not None else None
+        next_mass, qin, qout, lastdt = rs["next_mass"], rs["qin"], rs["qout"], rs["lastdt"]
+        v_start = rs["v_start"]
+        tot.update(rs["tot"])
+        mass_rows[:] = [tuple(r) for r in rs["mass_rows"]]
+        gauge_rows[:] = [list(r) for r in rs["gauge_rows"]]
+        last_row.update(rs["last_row"])
+        mindt_int[0] = rs["mindt_int"]
+        if trk is not None and tstate:
+            trk.restore(tstate)
+        say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
+
+    def checkpoint(t):
+        ck.save(t, bk.arrays, {
+            "win": eng.win, "next_mass": next_mass, "qin": qin, "qout": qout, "lastdt": lastdt,
+            "v_start": v_start, "tot": tot, "mass_rows": mass_rows, "gauge_rows": gauge_rows,
+            "last_row": last_row, "mindt_int": mindt_int[0]}, tracker=trk)
+
+    while t < d.sim_time - 1e-9 * d.sim_time:
+        if cancel is not None and cancel():
+            raise Cancelled("cancelled")
+        while ei < len(events) and events[ei] <= t + 1e-9 * max(1.0, t):
+            ei += 1
+        t_end = float(events[ei]) if ei < len(events) else d.sim_time
+        # a front moves at most one cell a step, so a window grown by the batch's step count
+        # (+2) holds every cell the batch can wet; the batch's steps are capped to that count
+        # steps to the batch's end or the next mass row, whichever is first (a step past either
+        # is a wasted launch on a GPU); a short guess only costs another batch
+        smax = float(bk.arrays["st"][ab.S_SMAX])
+        stop = min(t_end, next_mass) if next_mass > t else t_end
+        est = (stop - t) / min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 1.0
+        nst = int(min(BATCH_STEPS, math.ceil(est) + 2))
+        if not eng.set_window(nst + 2):
+            # nothing wet and nothing that can wet: jump to the next event
+            t_new, landed, bt = t_end, True, dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0,
+                                                  steps=0, mindt=0.0, lastdt=0.0, qin=0.0,
+                                                  qout=0.0)
+        else:
+            t_new, landed, bt = eng.batch(t, t_end, next_mass, nst)
+        for k in ("vin", "vout", "clip"):
+            tot[k] += bt[k]
+        tot["rain"] += bt["rain"] * dx2 * nvalid
+        tot["steps"] += bt["steps"]
+        if bt["steps"]:
+            mindt_int[0] = min(mindt_int[0], bt["mindt"])
+            lastdt, qin, qout = bt["lastdt"], bt["qin"], bt["qout"]
+        t = t_new
+        if landed:
+            key = round(t, 9)
+            if d.breach is not None and key in bed_times:
+                apply_bed(t)
+            if key in snap_k and not d.depthoff:
+                dio._write_asc(_wd_name(root, snap_k[key]), np.where(d.valid, h_now(), NODATA),
+                               d.xll, d.yll, d.dx)
+        while t >= next_mass - 1e-9 * max(1.0, next_mass):
+            write_row(t, qin, qout, lastdt)
+            next_mass += d.massint
+        if trk is not None and trk.due(t):
+            track(t)
+        if ck is not None and ck.interval > 0 and ck.due(t) and t < d.sim_time - 1e-9 * d.sim_time:
+            checkpoint(t)
+        if progress:
+            progress(t, d.sim_time)
+    # results
+    hmax = np.asarray(eng.grid("hmax"), np.float64)
+    vmax = np.asarray(eng.grid("vmax"), np.float64)
+    dvmax = np.asarray(eng.grid("dvmax"), np.float64)
+    tmax = np.asarray(eng.grid("tmax"), np.float64)
+    arr = np.asarray(eng.grid("arr"), np.float64)
+    emax = np.asarray(eng.grid("emax"), np.float64)
+    ok = d.valid
+    wet_ever = ok & (tmax >= 0.0) & (hmax > H_DRY)     # spec: NODATA if never wet (h > H_DRY)
+    out = {
+        ".max": (np.where(ok, hmax, NODATA), "%.3f"),
+        ".maxVc": (np.where(ok, vmax, NODATA), "%.3f"),
+        ".maxDV": (np.where(ok, dvmax, NODATA), "%.3f"),
+        ".inittm": (np.where(ok & (arr >= 0.0), arr / 3600.0, NODATA), "%.4f"),
+        ".maxtm": (np.where(wet_ever, tmax / 3600.0, NODATA), "%.4f"),
+        ".mxe": (np.where(ok & (emax > -1.0e29), emax, NODATA), "%.3f"),
+    }
+    for ext, (a, fmt) in out.items():
+        dio._write_asc(root + ext, a, d.xll, d.yll, d.dx, fmt=fmt)
+    with open(root + ".mass", "w", encoding="utf-8") as f:
+        f.write(MASS_HEADER + "\n")
+        for r in mass_rows:
+            f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<11.3f} {:<11.4f} "
+                    "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(*r))
+    if d.gauges:
+        with open(root + ".discharge", "w", encoding="utf-8") as f:
+            f.write("Time  " + "  ".join("gauge{}".format(k + 1)
+                                         for k in range(len(d.gauges))) + "\n")
+            for r in gauge_rows:
+                f.write("{:.3f} ".format(r[0]) + " ".join("{:.4f}".format(v) for v in r[1:])
+                        + "\n")
+    culverts_out = []
+    if d.culverts:
+        names = [lk.c.name for lk in d.culverts]
+        with open(root + ".culvert", "w", encoding="utf-8") as f:
+            f.write("Time " + " ".join("{0}_Q {0}_eta_in {0}_eta_out".format(n) for n in names)
+                    + "\n")
+            for r in culvert_rows:
+                f.write("{:.3f} ".format(r[0]) + " ".join("{:.4f}".format(v) for v in r[1:])
+                        + "\n")
+        for lk, stt in zip(d.culverts, eng.culvert_state()):
+            culverts_out.append({"name": lk.c.name, "peak_q_m3s": stt[3], "peak_eta_in_m": stt[4],
+                                 "peak_eta_out_m": stt[5], "inlet_cells": len(lk.pin),
+                                 "outlet_cells": len(lk.pout)})
+            say("culvert {}: peak Q {:.3f} m3/s, peak level {:.3f} m at the inlet, {:.3f} m at "
+                "the outlet ({} + {} cells)".format(lk.c.name, stt[3], stt[4], stt[5],
+                                                    len(lk.pin), len(lk.pout)))
+    if d.breach is not None:
+        d.breach.write_bed(root + ".bed", np.asarray(eng.grid("z"), np.float64))
+        if pool is not None:
+            pool.write(root + ".pool")
+    v_end = volume()
+    stats = {
+        "engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+        "cells": d.ny * d.nx, "steps": tot["steps"], "sim_time_s": d.sim_time,
+        "wall_s": round(time.time() - t_wall, 3), "cfl": d.alpha, "theta": d.theta,
+        "initial_volume_m3": v_start, "final_volume_m3": v_end, "injected_m3": tot["vin"] + tot["rain"],   # point inflow + rain, as the FV family reports it
+        "inflow_m3": tot["vin"],
+        "outflow_m3": tot["vout"], "rain_m3": tot["rain"], "clipped_m3": tot["clip"],
+        "mass_error_m3": v_end - v_start - (tot["vin"] + tot["rain"]) + tot["vout"],
+        "window": list(eng.win) if eng.win else None,
+    }
+    if culverts_out:
+        stats["culverts"] = culverts_out
+    if d.bridges:
+        stats["bridges"] = br.summary(d.bridges, d.bridge_settings, say)
+    stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
+    if trk is not None:
+        stats.update(trk.finish(root))
+    say("finished: {} steps in {:.1f} s; volume error {:.3g} m3 (clamped {:.3g} m3)".format(
+        tot["steps"], stats["wall_s"], stats["mass_error_m3"], tot["clip"]))
+    return stats

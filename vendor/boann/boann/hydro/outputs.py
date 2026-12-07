@@ -1,0 +1,947 @@
+"""Boann's standalone result products, written beside the engine's own result grids.
+
+Pure numpy and the standard library (struct, zlib, json, hashlib): no GIS library is needed to
+write any of them.
+
+* GeoTIFF: tiled, deflate-compressed float32 grids that carry their coordinate system
+  (``write_geotiff``), BigTIFF when a grid is past 4 GB.
+* NetCDF (classic, 64-bit offset): ``NetcdfFrames`` streams time frames (depth, water surface,
+  velocity) into one CF-1.8 file, plus fixed grids written at the end.
+* Mass balance as CSV with headers and the cumulative error in per cent (``mass_csv``).
+* Polygons of the wet extent by depth class and of arrival-time bands as GeoJSON
+  (``polygonize``, ``class_polygons``, ``write_geojson``).
+* ``run.json``: what ran, on which inputs (with SHA-256), what it wrote, and the checks a reviewer
+  asks for first (``manifest``).
+* ``post_run``: all of the above from a finished run's result grids, for any solver.
+
+The coordinate system comes from the case's ``crs`` key (``EPSG:26914``, ``26914``, a WKT string
+or a path to a .prj / .wkt file), or else from a .prj file beside the DEM.
+"""
+import datetime
+import hashlib
+import json
+import math
+import os
+import re
+import struct
+import zlib
+
+import numpy as np
+
+NODATA = -9999.0
+DRY = 0.001          # m: a cell holds water above this depth
+TILE = 256
+
+# the products `boann run` asked for, while it runs (None otherwise): the engines' samplers
+# (tracker.py) only run when this is set, so a run from a plugin does no extra work
+ACTIVE = None
+
+# what each engine result grid becomes: (extension, product name, units, description)
+GRIDS = (
+    (".max", "peak_depth", "m", "peak water depth"),
+    (".maxVc", "peak_speed", "m/s", "peak flow speed"),
+    (".maxDV", "peak_depth_x_velocity", "m2/s", "peak depth x velocity at the same step"),
+    (".inittm", "arrival_time", "h", "time water first arrives (deeper than 1 mm)"),
+    (".maxtm", "time_of_peak", "h", "time of peak depth"),
+    (".mxe", "peak_wse", "m", "peak water surface elevation"),
+    (".bed", "final_bed", "m", "bed elevation after an in-terrain breach"),
+    (".coarse.max", "coarse_peak_depth", "m", "peak water depth on the coarse solver grid"),
+    (".coarse.inittm", "coarse_arrival_time", "h", "arrival time on the coarse solver grid"),
+)
+
+ALL_PRODUCTS = ("tif", "nc", "csv", "geojson")
+DEFAULT_PRODUCTS = ("tif", "csv", "geojson")
+DEFAULT_EXTENT_DEPTHS = (0.001, 0.3, 0.6, 1.0, 2.0, 3.0)                     # m
+DEFAULT_ARRIVAL_BANDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 48.0)     # h
+
+# the input-file keys of a case whose files are hashed into run.json
+INPUT_KEYS = ("demfile", "startfile", "manningfile", "bcifile", "bdyfile", "gaugefile",
+              "rainfall", "breachfile", "pointfile", "flowlines", "restartfile", "crs")
+
+
+# -- coordinate system -----------------------------------------------------------------------
+
+class Crs(object):
+    """A coordinate system as far as the writers need it: an EPSG code and / or WKT text."""
+
+    def __init__(self, epsg=None, wkt=None, source=None):
+        self.epsg = int(epsg) if epsg else None
+        self.wkt = wkt or None
+        self.source = source
+
+    def __bool__(self):
+        return bool(self.epsg or self.wkt)
+
+    __nonzero__ = __bool__
+
+    @property
+    def geographic(self):
+        if self.wkt:
+            w = self.wkt.lstrip().upper()
+            return w.startswith(("GEOGCS", "GEOGCRS", "GEODCRS"))
+        return self.epsg is not None and 4000 <= self.epsg < 5000
+
+    def label(self):
+        if self.epsg:
+            return "EPSG:{}".format(self.epsg)
+        return "WKT" if self.wkt else "none"
+
+    def as_dict(self):
+        return {"epsg": self.epsg, "wkt": self.wkt, "source": self.source}
+
+
+_EPSG_RE = re.compile(r"^\s*(?:EPSG\s*:\s*)?(\d{4,6})\s*$", re.I)
+_WKT_EPSG_RE = re.compile(r'(?:AUTHORITY\["EPSG",\s*"?|ID\["EPSG",\s*)(\d{4,6})', re.I)
+
+
+def _wkt_epsg(wkt):
+    """The EPSG code of the whole CRS in a WKT (its last authority), or None."""
+    found = _WKT_EPSG_RE.findall(wkt or "")
+    return int(found[-1]) if found else None
+
+
+_DATUMS = {   # geographic EPSG: (name, datum, spheroid, a, 1/f, datum EPSG, spheroid EPSG)
+    4326: ("WGS 84", "WGS_1984", "WGS 84", 6378137.0, 298.257223563, 6326, 7030),
+    4269: ("NAD83", "North_American_Datum_1983", "GRS 1980", 6378137.0, 298.257222101, 6269,
+           7019),
+}
+
+
+def _geog_wkt(code):
+    n, d, s, a, rf, de, se = _DATUMS[code]
+    return ('GEOGCS["{n}",DATUM["{d}",SPHEROID["{s}",{a!r},{rf!r},AUTHORITY["EPSG","{se}"]],'
+            'AUTHORITY["EPSG","{de}"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+            'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+            'AUTHORITY["EPSG","{c}"]]').format(n=n, d=d, s=s, a=a, rf=rf, se=se, de=de, c=code)
+
+
+def builtin_wkt(epsg):
+    """WKT for the coordinate systems the NetCDF writer can describe without a projection
+    database: WGS 84 / NAD83 geographic and their UTM zones (EPSG 326zz, 327zz, 269zz).
+    None for any other code (then give crs as a .prj path to carry its WKT)."""
+    if epsg in _DATUMS:
+        return _geog_wkt(epsg)
+    if epsg is None:
+        return None
+    if 32601 <= epsg <= 32660 or 32701 <= epsg <= 32760:
+        geog, zone, south, name = 4326, epsg % 100, epsg >= 32701, "WGS 84"
+    elif 26901 <= epsg <= 26923:
+        geog, zone, south, name = 4269, epsg - 26900, False, "NAD83"
+    else:
+        return None
+    return ('PROJCS["{nm} / UTM zone {z}{h}",{g},PROJECTION["Transverse_Mercator"],'
+            'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",{cm}],'
+            'PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
+            'PARAMETER["false_northing",{fn}],UNIT["metre",1,AUTHORITY["EPSG","9001"]],'
+            'AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","{c}"]]').format(
+                nm=name, z=zone, h="S" if south else "N", g=_geog_wkt(geog),
+                cm=6 * zone - 183, fn=10000000 if south else 0, c=epsg)
+
+
+def parse_crs(value, base_dir="."):
+    """Crs from a case's crs value: 'EPSG:26914', '26914', WKT text or a path to a WKT file."""
+    if value is None or value is True:
+        return Crs()
+    s = str(value).strip()
+    if not s:
+        return Crs()
+    m = _EPSG_RE.match(s)
+    if m:
+        return Crs(epsg=int(m.group(1)), source="crs key")
+    path = s if os.path.isabs(s) else os.path.join(base_dir, s)
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            wkt = f.read().strip()
+        return Crs(epsg=_wkt_epsg(wkt), wkt=wkt, source=path)
+    if "[" in s:
+        return Crs(epsg=_wkt_epsg(s), wkt=s, source="crs key")
+    raise ValueError("crs '{}' is not an EPSG code, WKT or a file".format(s))
+
+
+def case_crs(par, par_dir):
+    """The case's Crs: its crs key, else a .prj beside the DEM, else an empty Crs."""
+    if par.get("crs") not in (None, True, ""):
+        return parse_crs(par.get("crs"), par_dir)
+    dem = par.get("demfile")
+    if dem:
+        dem = dem if os.path.isabs(dem) else os.path.join(par_dir, dem)
+        for prj in (os.path.splitext(dem)[0] + ".prj", dem + ".prj"):
+            if os.path.isfile(prj):
+                return parse_crs(prj, par_dir)
+    return Crs()
+
+
+# -- GeoTIFF ---------------------------------------------------------------------------------
+
+_SHORT, _ASCII, _LONG, _DOUBLE, _LONG8 = 3, 2, 4, 12, 16
+_TYPE_FMT = {_SHORT: "H", _LONG: "I", _DOUBLE: "d", _LONG8: "Q", _ASCII: "s"}
+_TYPE_SIZE = {_SHORT: 2, _LONG: 4, _DOUBLE: 8, _LONG8: 8, _ASCII: 1}
+
+
+def _geokeys(crs):
+    """GeoKeyDirectory (list of shorts) and GeoAsciiParams text for a Crs."""
+    keys = [(1025, 0, 1, 1)]                                   # raster is pixel-is-area
+    ascii_params = ""
+    if crs and crs.epsg:
+        if crs.geographic:
+            keys += [(1024, 0, 1, 2), (2048, 0, 1, crs.epsg)]
+        else:
+            keys += [(1024, 0, 1, 1), (3072, 0, 1, crs.epsg)]
+    elif crs and crs.wkt:
+        # a CRS with no EPSG code: user-defined, its WKT carried as the citation GIS readers
+        # take an ESRI-style WKT from
+        cit = "ESRI PE String = " + " ".join(crs.wkt.split()) + "|"
+        if crs.geographic:
+            keys += [(1024, 0, 1, 2), (2048, 0, 1, 32767), (2049, 34737, len(cit), 0)]
+        else:
+            keys += [(1024, 0, 1, 1), (3072, 0, 1, 32767), (3073, 34737, len(cit), 0)]
+        ascii_params = cit
+    keys.sort()
+    head = [1, 1, 0, len(keys)]
+    flat = head + [v for k in keys for v in k]
+    return flat, ascii_params
+
+
+def _gdal_metadata(units=None, description=None, extra=None):
+    items = []
+    if units:
+        items.append('<Item name="units" sample="0" role="unittype">{}</Item>'.format(units))
+    if description:
+        items.append('<Item name="DESCRIPTION" sample="0" role="description">{}</Item>'
+                     .format(_xml(description)))
+    for k, v in sorted((extra or {}).items()):
+        items.append('<Item name="{}">{}</Item>'.format(_xml(k), _xml(v)))
+    return "<GDALMetadata>" + "".join(items) + "</GDALMetadata>" if items else ""
+
+
+def _xml(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def write_geotiff(path, a, xll, yll, dx, crs=None, nodata=NODATA, units=None, description=None,
+                  metadata=None, level=6):
+    """Write grid `a` (row 0 = north) as a tiled, deflate-compressed float32 GeoTIFF whose lower
+    left corner is (xll, yll) and cell size dx. Values that are not finite become `nodata`."""
+    a = np.asarray(a, np.float64)
+    ny, nx = a.shape
+    a = np.where(np.isfinite(a), a, nodata).astype("<f4")
+    tx, ty = -(-nx // TILE), -(-ny // TILE)
+    tiles = []
+    pad = np.full((TILE, TILE), nodata, "<f4")
+    for r in range(ty):
+        for c in range(tx):
+            block = a[r * TILE:(r + 1) * TILE, c * TILE:(c + 1) * TILE]
+            if block.shape != (TILE, TILE):
+                p = pad.copy()
+                p[:block.shape[0], :block.shape[1]] = block
+                block = p
+            tiles.append(zlib.compress(np.ascontiguousarray(block).tobytes(), level))
+    keys, geo_ascii = _geokeys(crs)
+    ytop = yll + ny * dx
+    tags = [
+        (256, _LONG, [nx]), (257, _LONG, [ny]), (258, _SHORT, [32]), (259, _SHORT, [8]),
+        (262, _SHORT, [1]), (277, _SHORT, [1]), (284, _SHORT, [1]),
+        (322, _SHORT, [TILE]), (323, _SHORT, [TILE]),
+        (324, None, None), (325, None, None), (339, _SHORT, [3]),
+        (33550, _DOUBLE, [float(dx), float(dx), 0.0]),
+        (33922, _DOUBLE, [0.0, 0.0, 0.0, float(xll), float(ytop), 0.0]),
+        (34735, _SHORT, keys),
+    ]
+    if geo_ascii:
+        tags.append((34737, _ASCII, geo_ascii))
+    md = _gdal_metadata(units, description, metadata)
+    if md:
+        tags.append((42112, _ASCII, md))
+    tags.append((42113, _ASCII, "{:g}".format(nodata)))
+    total = sum(len(t) for t in tiles)
+    big = total + 65536 + 16 * len(tiles) > 0xFFFFFF00
+    _write_tiff(path, tags, tiles, big)
+    return path
+
+
+def _write_tiff(path, tags, tiles, big):
+    end = "<"
+    if big:
+        hdr_len, cnt_fmt, ent_len, off_fmt, off_type = 16, "Q", 20, "Q", _LONG8
+    else:
+        hdr_len, cnt_fmt, ent_len, off_fmt, off_type = 8, "H", 12, "I", _LONG
+    inline = 8 if big else 4
+    n = len(tags)
+    ifd_len = struct.calcsize(end + cnt_fmt) + n * ent_len + struct.calcsize(end + off_fmt)
+    # out-of-line values follow the IFD, then the tiles
+    entries = []
+    for tag, typ, val in tags:
+        if tag in (324, 325):
+            typ, val = off_type, [0] * len(tiles)
+        if typ == _ASCII:
+            raw = val.encode("latin-1", "replace") + b"\0"
+            count = len(raw)
+        else:
+            raw = struct.pack(end + _TYPE_FMT[typ] * len(val), *val)
+            count = len(val)
+        entries.append([tag, typ, count, raw])
+    pos = hdr_len + ifd_len
+    extra = []
+    for e in entries:
+        if len(e[3]) > inline:
+            if pos % 2:
+                pos += 1
+                extra.append(b"\0")
+            e.append(pos)
+            extra.append(e[3])
+            pos += len(e[3])
+        else:
+            e.append(None)
+    if pos % 2:
+        pos += 1
+        extra.append(b"\0")
+    offsets, counts = [], []
+    for t in tiles:
+        offsets.append(pos)
+        counts.append(len(t))
+        pos += len(t)
+    # fill the tile offset / count arrays now their positions are known
+    out_extra = []
+    for e in entries:
+        if e[0] in (324, 325):
+            vals = offsets if e[0] == 324 else counts
+            e[3] = struct.pack(end + _TYPE_FMT[e[1]] * len(vals), *vals)
+    for e in entries:
+        if e[4] is not None:
+            out_extra.append((e[4], e[3]))
+    with open(path, "wb") as f:
+        if big:
+            f.write(struct.pack(end + "2sHHHQ", b"II", 43, 8, 0, hdr_len))
+        else:
+            f.write(struct.pack(end + "2sHI", b"II", 42, hdr_len))
+        f.write(struct.pack(end + cnt_fmt, n))
+        for tag, typ, count, raw, off in entries:
+            if off is None:
+                val = raw + b"\0" * (inline - len(raw))
+            else:
+                val = struct.pack(end + off_fmt, off)
+            f.write(struct.pack(end + "HH" + ("Q" if big else "I"), tag, typ, count) + val)
+        f.write(struct.pack(end + off_fmt, 0))
+        for off, raw in out_extra:
+            if f.tell() < off:
+                f.write(b"\0" * (off - f.tell()))
+            f.write(raw)
+        if offsets and f.tell() < offsets[0]:
+            f.write(b"\0" * (offsets[0] - f.tell()))
+        for t in tiles:
+            f.write(t)
+
+
+# -- NetCDF ----------------------------------------------------------------------------------
+
+_NC_CHAR, _NC_INT, _NC_FLOAT, _NC_DOUBLE = 2, 4, 5, 6
+_NC_DIM, _NC_VAR, _NC_ATT = 10, 11, 12
+_NC_NP = {_NC_INT: ">i4", _NC_FLOAT: ">f4", _NC_DOUBLE: ">f8"}
+
+
+def _pad4(b):
+    return b + b"\0" * (-len(b) % 4)
+
+
+def _nc_name(s):
+    b = s.encode("utf-8")
+    return struct.pack(">i", len(b)) + _pad4(b)
+
+
+def _nc_atts(atts):
+    if not atts:
+        return struct.pack(">ii", 0, 0)
+    out = struct.pack(">ii", _NC_ATT, len(atts))
+    for name, val in atts:
+        out += _nc_name(name)
+        if isinstance(val, str):
+            b = val.encode("utf-8")
+            out += struct.pack(">ii", _NC_CHAR, len(b)) + _pad4(b)
+        else:
+            typ, vals = val
+            arr = np.asarray(vals, _NC_NP[typ]).ravel()
+            out += struct.pack(">ii", typ, arr.size) + _pad4(arr.tobytes())
+    return out
+
+
+class NetcdfFrames(object):
+    """A CF-1.8 NetCDF (classic format, 64-bit offsets) on the grid (ny, nx) written as the run
+    goes: ``add(t, {name: grid})`` appends a time frame of every frame variable, ``close(fixed)``
+    writes the fixed grids (peak depth and the like) and the frame count.
+
+    frame_vars / fixed_vars: [(name, units, long_name, standard_name or None)]."""
+
+    def __init__(self, path, nx, ny, xll, yll, dx, crs=None, frame_vars=(), fixed_vars=(),
+                 title="Boann results", history=None, resume=False):
+        self.path = path
+        self.nx, self.ny = int(nx), int(ny)
+        self.frame_vars = [v[0] for v in frame_vars]
+        self.fixed_vars = [v[0] for v in fixed_vars]
+        self.nrec = 0
+        crs = crs or Crs()
+        x = xll + (np.arange(nx) + 0.5) * dx
+        y = yll + ny * dx - (np.arange(ny) + 0.5) * dx
+        gm = []
+        wkt = crs.wkt or builtin_wkt(crs.epsg)
+        self.has_wkt = bool(wkt)
+        if wkt:
+            gm += [("crs_wkt", wkt), ("spatial_ref", wkt)]
+        if crs.epsg:
+            gm += [("epsg_code", "EPSG:{}".format(crs.epsg))]
+        gm += [("GeoTransform", "{!r} {!r} 0 {!r} 0 {!r}".format(
+            float(xll), float(dx), float(yll + ny * dx), -float(dx)))]
+        grid_atts = [("_FillValue", (_NC_FLOAT, [NODATA])), ("grid_mapping", "crs")]
+        dims = [("time", 0), ("y", self.ny), ("x", self.nx)]
+        # (name, dimids, atts, type, data for fixed 1-D vars)
+        vars_ = [
+            ("x", [2], [("standard_name", "projection_x_coordinate" if not crs.geographic
+                         else "longitude"), ("long_name", "x of the cell centre"),
+                        ("units", "degrees_east" if crs.geographic else "m")], _NC_DOUBLE, x),
+            ("y", [1], [("standard_name", "projection_y_coordinate" if not crs.geographic
+                         else "latitude"), ("long_name", "y of the cell centre"),
+                        ("units", "degrees_north" if crs.geographic else "m")], _NC_DOUBLE, y),
+            ("crs", [], gm, _NC_INT, np.zeros(1)),
+        ]
+        for name, units, long_name, std in fixed_vars:
+            atts = [("long_name", long_name), ("units", units)]
+            if std:
+                atts.append(("standard_name", std))
+            vars_.append((name, [1, 2], atts + grid_atts, _NC_FLOAT, None))
+        rec = [("time", [0], [("standard_name", "time"), ("long_name", "time since the start "
+                               "of the run"), ("units", "seconds since 1970-01-01 00:00:00"),
+                              ("calendar", "standard"), ("axis", "T")], _NC_DOUBLE, None)]
+        for name, units, long_name, std in frame_vars:
+            atts = [("long_name", long_name), ("units", units)]
+            if std:
+                atts.append(("standard_name", std))
+            rec.append((name, [0, 1, 2], atts + grid_atts, _NC_FLOAT, None))
+        gatts = [("Conventions", "CF-1.8"), ("title", title), ("source", "Boann"),
+                 ("history", history or datetime.datetime.utcnow().strftime(
+                     "%Y-%m-%dT%H:%M:%SZ created"))]
+        cell = self.ny * self.nx
+        sizes = {}
+        for v in vars_:
+            n = {(): 1, (2,): self.nx, (1,): self.ny, (1, 2): cell}[tuple(v[1])]
+            sizes[v[0]] = len(_pad4(b"\0" * (n * (8 if v[3] == _NC_DOUBLE else 4))))
+        for v in rec:
+            n = 1 if v[0] == "time" else cell
+            sizes[v[0]] = len(_pad4(b"\0" * (n * (8 if v[3] == _NC_DOUBLE else 4))))
+        for name, s in sizes.items():
+            if s > 0xFFFFFFFC:
+                raise ValueError("grid too large for one NetCDF variable ({} bytes)".format(s))
+        self.recsize = sum(sizes[v[0]] for v in rec)
+
+        def header(begins):
+            h = b"CDF\x02" + struct.pack(">i", 0)
+            h += struct.pack(">ii", _NC_DIM, len(dims))
+            for name, n in dims:
+                h += _nc_name(name) + struct.pack(">i", n)
+            h += _nc_atts(gatts)
+            allv = vars_ + rec
+            h += struct.pack(">ii", _NC_VAR, len(allv))
+            for v in allv:
+                h += _nc_name(v[0]) + struct.pack(">i", len(v[1]))
+                h += b"".join(struct.pack(">i", d) for d in v[1])
+                h += _nc_atts(v[2]) + struct.pack(">iiq", v[3], sizes[v[0]], begins.get(v[0], 0))
+            return h
+
+        hlen = len(header({}))
+        begins, pos = {}, hlen
+        for v in vars_:
+            begins[v[0]] = pos
+            pos += sizes[v[0]]
+        rec_start = pos
+        for v in rec:
+            begins[v[0]] = pos
+            pos += sizes[v[0]]
+        self.begins = begins
+        self.rec_start = rec_start
+        self.rec_vars = [v[0] for v in rec]
+        if resume and os.path.isfile(path) and os.path.getsize(path) >= rec_start:
+            # a run resumed from a restart file: keep the frames written so far (the restart
+            # sets nrec back to the checkpoint's count; later frames are overwritten)
+            self.f = open(path, "r+b")
+            self.f.seek(rec_start)
+            return
+        self.f = open(path, "wb")
+        self.f.write(header(begins))
+        for v in vars_:
+            if v[4] is not None:
+                self.f.write(_pad4(np.asarray(v[4], _NC_NP[v[3]]).tobytes()))
+            else:
+                self.f.seek(begins[v[0]] + sizes[v[0]])
+        self.f.truncate(rec_start)
+        self.f.seek(rec_start)
+
+    def add(self, t, grids):
+        """Append one time frame; `grids` maps each frame variable to an (ny, nx) grid."""
+        self.f.seek(self.rec_start + self.nrec * self.recsize)
+        self.f.write(np.asarray([t], ">f8").tobytes())
+        for name in self.frame_vars:
+            a = np.asarray(grids[name], np.float64)
+            a = np.where(np.isfinite(a), a, NODATA).astype(">f4")
+            self.f.write(a.tobytes())
+        self.nrec += 1
+
+    def close(self, fixed=None):
+        if self.f is None:
+            return
+        for name in self.fixed_vars:
+            a = (fixed or {}).get(name)
+            if a is None:
+                a = np.full((self.ny, self.nx), NODATA)
+            a = np.asarray(a, np.float64)
+            self.f.seek(self.begins[name])
+            self.f.write(np.where(np.isfinite(a), a, NODATA).astype(">f4").tobytes())
+        self.f.truncate(self.rec_start + self.nrec * self.recsize)
+        self.f.seek(4)
+        self.f.write(struct.pack(">i", self.nrec))
+        self.f.close()
+        self.f = None
+
+
+# -- mass balance as CSV ---------------------------------------------------------------------
+
+MASS_CSV_HEADER = ("time_s,time_step_s,min_time_step_s,steps,wet_area_m2,volume_m3,"
+                   "inflow_m3s,outflow_m3s,volume_error_m3,rain_m3s,inflow_total_m3,"
+                   "outflow_total_m3,rain_total_m3,cumulative_error_m3,cumulative_error_pct")
+
+
+def read_mass(path):
+    """Rows of an engine .mass file as float arrays (header line skipped)."""
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        next(f, None)
+        for line in f:
+            p = line.split()
+            if len(p) >= 12:
+                try:
+                    rows.append([float(v) for v in p[:12]])
+                except ValueError:
+                    continue
+    return np.asarray(rows, np.float64).reshape(-1, 12)
+
+
+def mass_csv(mass_path, csv_path, initial_volume=None):
+    """Write the .mass file as CSV with headers, running totals and the cumulative volume error
+    as a per cent of the water the run has held (initial volume + inflow + rain). Returns
+    the final cumulative error in per cent (None for an empty file)."""
+    m = read_mass(mass_path)
+    t = m[:, 0]
+    vol = m[:, 5]
+    qin, qout, verr, rain = m[:, 6], m[:, 8], m[:, 10], m[:, 11]
+    tp = np.concatenate([[0.0], t[:-1]])
+    span = np.maximum(t - tp, 0.0)
+    vin = np.cumsum(qin * span)
+    vout = np.cumsum(qout * span)
+    vrain = np.cumsum(rain * span)
+    cum = np.cumsum(verr)
+    v0 = float(initial_volume) if initial_volume is not None else (
+        float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0])) if len(vol) else 0.0)
+    held = np.maximum(v0 + vin + vrain, 1e-9)
+    pct = 100.0 * cum / held
+    with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(MASS_CSV_HEADER + "\n")
+        for k in range(len(t)):
+            f.write("{:.3f},{:.6g},{:.6g},{:d},{:.1f},{:.3f},{:.6g},{:.6g},{:.6g},{:.6g},"
+                    "{:.3f},{:.3f},{:.3f},{:.6g},{:.5f}\n".format(
+                        t[k], m[k, 1], m[k, 2], int(m[k, 3]), m[k, 4], vol[k], qin[k], qout[k],
+                        verr[k], rain[k], vin[k], vout[k], vrain[k], cum[k], pct[k]))
+    return float(pct[-1]) if len(pct) else None
+
+
+# -- polygons --------------------------------------------------------------------------------
+
+def _ring_area(r):
+    x, y = r[:, 0], r[:, 1]
+    return 0.5 * float(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]))
+
+
+def _simplify(ring):
+    """Drop vertices on a straight run (the ring is closed: first == last)."""
+    p = ring[:-1]
+    prv = np.roll(p, 1, axis=0)
+    nxt = np.roll(p, -1, axis=0)
+    keep = ~(((prv[:, 0] == p[:, 0]) & (p[:, 0] == nxt[:, 0])) |
+             ((prv[:, 1] == p[:, 1]) & (p[:, 1] == nxt[:, 1])))
+    q = p[keep]
+    return np.vstack([q, q[:1]])
+
+
+def _inside(px, py, ring):
+    x, y = ring[:-1, 0], ring[:-1, 1]
+    x2, y2 = ring[1:, 0], ring[1:, 1]
+    c = ((y > py) != (y2 > py)) & (px < (x2 - x) * (py - y) / np.where(y2 != y, y2 - y, 1.0) + x)
+    return bool(np.count_nonzero(c) % 2)
+
+
+def _split_loops(ring):
+    """Closed vertex list (first == last) -> closed loops that each visit a vertex once."""
+    loops, path, where = [], [], {}
+    for v in ring[:-1] + [ring[0]] if ring[0] == ring[-1] else ring:
+        if v in where:
+            i = where[v]
+            loop = path[i:] + [v]
+            for u in path[i + 1:]:
+                where.pop(u, None)
+            del path[i + 1:]
+            if len(loop) > 3:
+                loops.append(loop)
+        else:
+            where[v] = len(path)
+            path.append(v)
+    return loops
+
+
+def polygonize(mask, xll, yll, dx):
+    """Polygons covering the True cells of `mask` (row 0 = north), each a list of closed rings
+    [outer (counter-clockwise), holes (clockwise)...] of (x, y) map coordinates. Cells that
+    touch only at a corner are separate polygons."""
+    m = np.pad(np.asarray(mask, bool), 1)
+    ny, nx = m.shape[0] - 2, m.shape[1] - 2
+    inner = m[1:-1, 1:-1]
+    # boundary edges in corner-index space (i = column line 0..nx, j = row line 0..ny, j down),
+    # directed so the inside is on the left in map (y-up) coordinates
+    edges = []
+    r, c = np.nonzero(inner & ~m[:-2, 1:-1])        # top side open
+    edges.append(np.stack([c + 1, r, c, r], 1))
+    r, c = np.nonzero(inner & ~m[2:, 1:-1])         # bottom
+    edges.append(np.stack([c, r + 1, c + 1, r + 1], 1))
+    r, c = np.nonzero(inner & ~m[1:-1, :-2])        # left
+    edges.append(np.stack([c, r, c, r + 1], 1))
+    r, c = np.nonzero(inner & ~m[1:-1, 2:])         # right
+    edges.append(np.stack([c + 1, r + 1, c + 1, r], 1))
+    e = np.concatenate(edges).astype(np.int64)
+    if not len(e):
+        return []
+    w = nx + 1
+    start = e[:, 1] * w + e[:, 0]
+    stop = e[:, 3] * w + e[:, 2]
+    order = np.argsort(start, kind="stable")
+    s_sorted = start[order]
+    used = np.zeros(len(e), bool)
+
+    def out_edges(v):
+        lo = np.searchsorted(s_sorted, v, "left")
+        hi = np.searchsorted(s_sorted, v, "right")
+        return [k for k in order[lo:hi] if not used[k]]
+
+    rings = []
+    for k0 in range(len(e)):
+        if used[k0]:
+            continue
+        ring = [start[k0]]
+        k = k0
+        while True:
+            used[k] = True
+            v = stop[k]
+            ring.append(v)
+            if v == start[k0]:
+                break
+            cand = out_edges(v)
+            if not cand:
+                break
+            if len(cand) > 1:
+                # a corner where two regions touch: turn right, so each region keeps its own ring
+                din = (e[k, 2] - e[k, 0], e[k, 3] - e[k, 1])
+                best = None
+                for kk in cand:
+                    dout = (e[kk, 2] - e[kk, 0], e[kk, 3] - e[kk, 1])
+                    # corner space has j down: a right turn in map space is a left turn here
+                    cross = din[0] * dout[1] - din[1] * dout[0]
+                    if best is None or cross < best[0]:
+                        best = (cross, kk)
+                k = best[1]
+            else:
+                k = cand[0]
+        # a ring that passes a corner twice (two cells touching only at that corner) is split
+        # there into simple loops: an outer ring and a hole, or two holes, that touch at a point
+        for loop in _split_loops(ring):
+            lp = np.asarray(loop, np.int64)
+            xy = np.stack([xll + (lp % w) * dx, yll + (ny - lp // w) * dx], 1).astype(np.float64)
+            rings.append(_simplify(xy))
+    outers, holes = [], []
+    for rg in rings:
+        (outers if _ring_area(rg) > 0 else holes).append(rg)
+    polys = [[o] for o in outers]
+    areas = [_ring_area(o) for o in outers]
+    boxes = [(o[:, 0].min(), o[:, 0].max(), o[:, 1].min(), o[:, 1].max()) for o in outers]
+    for h in holes:
+        # a point a quarter cell to the left of the hole's first edge lies in a True cell
+        (x0, y0), (x1, y1) = h[0], h[1]
+        L = math.hypot(x1 - x0, y1 - y0) or 1.0
+        px = 0.5 * (x0 + x1) - 0.25 * dx * (y1 - y0) / L
+        py = 0.5 * (y0 + y1) + 0.25 * dx * (x1 - x0) / L
+        best = None
+        for i, o in enumerate(outers):
+            b = boxes[i]
+            if not (b[0] <= px <= b[1] and b[2] <= py <= b[3]):
+                continue
+            if (best is None or areas[i] < areas[best]) and _inside(px, py, o):
+                best = i
+        if best is not None:
+            polys[best].append(h)
+    return polys
+
+
+def class_polygons(grid, edges, valid=None, open_top=True):
+    """[(lo, hi, mask)] for each class lo <= value < hi of `edges` (the last class open-ended
+    when open_top)."""
+    g = np.asarray(grid, np.float64)
+    ok = np.isfinite(g) & (g != NODATA)
+    if valid is not None:
+        ok &= valid
+    out = []
+    edges = list(edges)
+    for i, lo in enumerate(edges):
+        hi = edges[i + 1] if i + 1 < len(edges) else (math.inf if open_top else None)
+        if hi is None:
+            break
+        out.append((lo, hi, ok & (g >= lo) & (g < hi)))
+    return out
+
+
+def write_geojson(path, features, crs=None, name=None, ndigits=3):
+    """features: [(properties dict, polygons from polygonize)]. Coordinates are in the case's
+    own coordinate system, named in the file's crs member."""
+    fc = {"type": "FeatureCollection"}
+    if name:
+        fc["name"] = name
+    if crs and crs.epsg:
+        fc["crs"] = {"type": "name",
+                     "properties": {"name": "urn:ogc:def:crs:EPSG::{}".format(crs.epsg)}}
+    feats = []
+    for props, polys in features:
+        if not polys:
+            continue
+        coords = [[np.round(r, ndigits).tolist() for r in p] for p in polys]
+        feats.append({"type": "Feature", "properties": props,
+                      "geometry": {"type": "MultiPolygon", "coordinates": coords}})
+    fc["features"] = feats
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(fc, f, separators=(",", ":"))
+    return len(feats)
+
+
+# -- run manifest ----------------------------------------------------------------------------
+
+def sha256(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _file_entry(path, key=None):
+    e = {"path": path, "bytes": os.path.getsize(path), "sha256": sha256(path)}
+    if key:
+        e = dict({"key": key}, **e)
+    return e
+
+
+def input_files(par_path, par):
+    """[{key, path, bytes, sha256}] of the case file and every input file it names."""
+    base = os.path.dirname(os.path.abspath(par_path))
+    out = [_file_entry(os.path.abspath(par_path), "case")]
+    for k in INPUT_KEYS:
+        v = par.get(k)
+        if not v or v is True:
+            continue
+        p = v if os.path.isabs(v) else os.path.join(base, v)
+        if os.path.isfile(p):
+            out.append(_file_entry(p, k))
+    return out
+
+
+def manifest_warnings(stats, mass_pct, crs):
+    w = []
+    if mass_pct is not None and abs(mass_pct) > 1.0:
+        w.append("cumulative volume error {:.2f}% is over 1%".format(mass_pct))
+    held = float(stats.get("injected_m3") or 0.0) + float(stats.get("rain_m3") or 0.0) + float(
+        stats.get("initial_volume_m3") or 0.0)
+    clip = float(stats.get("clipped_m3") or 0.0)
+    if held > 0 and clip > 0.001 * held:
+        w.append("{:.3g} m3 of negative depth was clipped ({:.2f}% of the water)".format(
+            clip, 100.0 * clip / held))
+    if not crs:
+        w.append("no coordinate system: set crs in the case (e.g. crs EPSG:26914) or put a .prj "
+                 "beside the DEM; outputs carry map coordinates only")
+    return w
+
+
+# -- the post-run pass -----------------------------------------------------------------------
+
+def read_grid(path):
+    """(grid, xll, yll, dx) of an ASCII result grid, NODATA as NaN (fast text parse)."""
+    hdr = {}
+    with open(path, "rb") as f:
+        for _ in range(6):
+            pos = f.tell()
+            parts = f.readline().split()
+            if len(parts) != 2 or parts[0][:1].isdigit() or parts[0][:1] in (b"-", b"."):
+                f.seek(pos)
+                break
+            hdr[parts[0].decode().lower()] = float(parts[1])
+        body = f.read()
+    ny, nx = int(hdr["nrows"]), int(hdr["ncols"])
+    dx = hdr["cellsize"]
+    a = np.array(body.split(), np.float64)
+    if a.size != ny * nx:
+        raise ValueError("{}: {} values for {} x {}".format(path, a.size, ny, nx))
+    a = a.reshape(ny, nx)
+    nd = hdr.get("nodata_value", NODATA)
+    a[a == nd] = np.nan
+    xll = hdr.get("xllcorner", hdr.get("xllcenter", 0.0) - 0.5 * dx)
+    yll = hdr.get("yllcorner", hdr.get("yllcenter", 0.0) - 0.5 * dx)
+    return a, xll, yll, dx
+
+
+def parse_list(value, default):
+    if value in (None, True, ""):
+        return tuple(default)
+    return tuple(float(v) for v in re.split(r"[\s,;]+", str(value).strip()) if v)
+
+
+def products_wanted(par, override=None):
+    v = override if override is not None else par.get("outputs")
+    if v in (None, True, ""):
+        return set(DEFAULT_PRODUCTS)
+    words = {w.lower() for w in re.split(r"[\s,;]+", str(v).strip()) if w}
+    if "all" in words:
+        return set(ALL_PRODUCTS)
+    if "none" in words:
+        return set()
+    bad = words - set(ALL_PRODUCTS) - {"asc"}
+    if bad:
+        raise ValueError("unknown output kind(s): {} (choose from {}, all, none)".format(
+            ", ".join(sorted(bad)), ", ".join(ALL_PRODUCTS)))
+    return words & set(ALL_PRODUCTS)
+
+
+def post_run(par_path, stats, solver=None, products=None, command=None, started=None,
+             log=None):
+    """Write the standalone products of a finished run beside its result grids and return
+    run.json's dict. `products` overrides the case's outputs key."""
+    from .deckio import read_par
+    say = log or (lambda m: None)
+    par = read_par(par_path)
+    base = os.path.dirname(os.path.abspath(par_path))
+    rdir = os.path.join(base, str(par.get("dirroot", "results")))
+    root = os.path.join(rdir, str(par.get("resroot", "run")))
+    crs = case_crs(par, base)
+    want = products_wanted(par, products)
+    written = []
+    grids = {}
+    for ext, name, units, desc in GRIDS:
+        p = root + ext
+        if os.path.isfile(p):
+            grids[ext] = read_grid(p)
+            if "tif" in want:
+                a, xll, yll, dx = grids[ext]
+                out = "{}_{}.tif".format(root, name)
+                write_geotiff(out, a, xll, yll, dx, crs, units=units, description=desc)
+                written.append(out)
+    if "nc" in want and grids and not stats.get("netcdf_path"):
+        # the peak grids in one NetCDF (an engine that streams time frames writes its own)
+        first = next(iter(grids.values()))
+        shape = first[0].shape
+        fixed = [(ext, name, units, desc) for ext, name, units, desc in GRIDS
+                 if ext in grids and grids[ext][0].shape == shape]
+        a0, xll, yll, dx = first
+        out = root + "_results.nc"
+        nc = NetcdfFrames(out, shape[1], shape[0], xll, yll, dx, crs,
+                          fixed_vars=[(n, u, d, None) for _e, n, u, d in fixed])
+        nc.close({n: grids[e][0] for e, n, _u, _d in fixed})
+        written.append(out)
+    mass_pct = None
+    if os.path.isfile(root + ".mass"):
+        if "csv" in want:
+            mass_pct = mass_csv(root + ".mass", root + "_mass.csv",
+                                stats.get("initial_volume_m3"))
+            written.append(root + "_mass.csv")
+        else:
+            mass_pct = None
+    if mass_pct is None:
+        held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "injected_m3",
+                                                         "rain_m3"))
+        if held > 0 and stats.get("mass_error_m3") is not None:
+            mass_pct = 100.0 * float(stats["mass_error_m3"]) / held
+    if "geojson" in want and ".max" in grids:
+        a, xll, yll, dx = grids[".max"]
+        depths = parse_list(par.get("extent_depths"), DEFAULT_EXTENT_DEPTHS)
+        feats = []
+        for lo, hi, m in class_polygons(a, depths):
+            feats.append(({"depth_from_m": lo, "depth_to_m": None if math.isinf(hi) else hi,
+                           "area_m2": float(m.sum()) * dx * dx}, polygonize(m, xll, yll, dx)))
+        out = root + "_extent.geojson"
+        write_geojson(out, feats, crs, "peak_depth_classes")
+        written.append(out)
+        if ".inittm" in grids:
+            a, xll, yll, dx = grids[".inittm"]
+            bands = (0.0,) + parse_list(par.get("arrival_bands"), DEFAULT_ARRIVAL_BANDS)
+            feats = []
+            for lo, hi, m in class_polygons(a, bands):
+                feats.append(({"arrival_from_h": lo, "arrival_to_h": None if math.isinf(hi)
+                               else hi, "area_m2": float(m.sum()) * dx * dx},
+                              polygonize(m, xll, yll, dx)))
+            out = root + "_arrival.geojson"
+            write_geojson(out, feats, crs, "arrival_time_bands")
+            written.append(out)
+    for extra in stats.get("outputs_written") or ():
+        if os.path.isfile(extra) and extra not in written:
+            written.append(extra)
+    now = datetime.datetime.utcnow().replace(microsecond=0)
+    held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "injected_m3",
+                                                     "rain_m3"))
+    run = {
+        "boann_version": stats.get("boann_version"),
+        "solver": solver or stats.get("solver"),
+        "engine": stats.get("engine"), "engine_version": stats.get("version"),
+        "backend": stats.get("backend"), "device": stats.get("device"),
+        "command": command,
+        "started_utc": started, "finished_utc": now.isoformat() + "Z",
+        "wall_s": stats.get("wall_s"), "sim_time_s": stats.get("sim_time_s"),
+        "steps": stats.get("steps"), "cells": stats.get("cells"),
+        "crs": crs.as_dict(),
+        "case": os.path.abspath(par_path),
+        "settings": {k: (v if v is not True else True) for k, v in sorted(par.items())},
+        "inputs": input_files(par_path, par),
+        "mass_balance": {
+            "initial_volume_m3": stats.get("initial_volume_m3"),
+            "final_volume_m3": stats.get("final_volume_m3"),
+            "inflow_m3": stats.get("injected_m3"), "outflow_m3": stats.get("outflow_m3"),
+            "rain_m3": stats.get("rain_m3"), "clipped_m3": stats.get("clipped_m3"),
+            "error_m3": stats.get("mass_error_m3"),
+            "error_pct": (100.0 * float(stats["mass_error_m3"]) / held
+                          if held > 0 and stats.get("mass_error_m3") is not None else None),
+            "cumulative_error_pct_mass_log": mass_pct,
+        },
+        "warnings": manifest_warnings(stats, mass_pct, crs),
+    }
+    if stats.get("samples"):
+        run["sampling"] = {"sampleint_s": stats.get("sample_interval_s"),
+                           "samples": stats.get("samples"),
+                           "largest_gap_s": stats.get("sample_gap_max_s")}
+    if os.path.isfile(root + ".mass"):
+        m = read_mass(root + ".mass")
+        if len(m):
+            k = int(np.argmin(m[:, 2]))
+            run["min_time_step_s"] = float(m[k, 2])
+            run["min_time_step_at_s"] = float(m[k, 0])
+    engine_files = [root + ext for ext in (".max", ".maxVc", ".maxDV", ".inittm", ".maxtm",
+                                           ".mxe", ".mass", ".discharge", ".bed", ".pool",
+                                           ".coarse.max", ".coarse.inittm")
+                    if os.path.isfile(root + ext)]
+    run["outputs"] = [_file_entry(p) for p in engine_files + written]
+    out = root + "_run.json"
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(run, f, indent=1, default=str)
+    for wmsg in run["warnings"]:
+        say("warning: " + wmsg)
+    run["_path"] = out
+    return run

@@ -1,0 +1,546 @@
+"use strict";
+// Boann app page: plain JavaScript, no libraries. The map is a canvas in the DEM's own
+// projected coordinates (metres), drawn over a hillshade of the DEM.
+
+const $ = (id) => document.getElementById(id);
+const S = { info: null, studies: [], cur: null, step: "terrain", tool: null, results: null,
+            layer: "depth", poll: null, terrainImg: null, layerImg: null, layerKey: null,
+            view: null, drag: null, findings: null,
+            base: { src: localStorage.getItem("boann.basemap") ?? "topo", tiles: [], imgs: new Map(), key: "", note: "" } };
+
+async function api(method, path, body, raw) {
+  const opt = { method, credentials: "same-origin", headers: {} };
+  if (raw) { opt.body = raw.body; opt.headers["Content-Type"] = "application/octet-stream";
+             opt.headers["X-Filename"] = encodeURIComponent(raw.name); }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch("/api/" + path, opt);
+  const ct = r.headers.get("Content-Type") || "";
+  const data = ct.startsWith("application/json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
+  return data;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function fmt(v, d = 2) { return v == null || !isFinite(v) ? "-" : Number(v).toLocaleString(undefined, { maximumFractionDigits: d }); }
+function toast(msg) { $("saveState").textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => ($("saveState").textContent = ""), 4000); }
+function fail(e) { alert(e.message || e); }
+
+// ------------------------------------------------------------------ start
+async function start() {
+  try {
+    S.info = await api("GET", "info");
+    $("appver").textContent = "app " + S.info.app + (S.info.boann ? " · engine " + S.info.boann : "");
+    $("device").textContent = S.info.error ? "Boann engine not found: " + S.info.error :
+      (S.info.device || "") + (S.info.pin_note ? " · " + S.info.pin_note : "");
+    $("workspace").textContent = "Studies folder: " + S.info.workspace;
+  } catch (e) { $("device").textContent = e.message; }
+  await loadStudies();
+  if (S.studies.length) openStudy(S.studies[0].id);
+}
+
+async function loadStudies() {
+  S.studies = await api("GET", "studies");
+  $("studies").innerHTML = S.studies.map((s) => `<li data-id="${esc(s.id)}" class="${S.cur && S.cur.id === s.id ? "on" : ""}">${esc(s.name)}${s.results ? '<span class="tag">results</span>' : ""}</li>`).join("");
+}
+$("studies").onclick = (ev) => { const li = ev.target.closest("li"); if (li) openStudy(li.dataset.id); };
+$("newStudy").onclick = async () => {
+  const name = prompt("Name of the new study", "New study");
+  if (!name) return;
+  try { const r = await api("POST", "studies", { name }); await loadStudies(); openStudy(r.id, "terrain"); } catch (e) { fail(e); }
+};
+
+async function openStudy(id, step) {
+  stopPoll();
+  S.cur = await api("GET", "study/" + id);
+  S.results = null; S.layerImg = null; S.layerKey = null; S.terrainImg = null; S.view = null; S.findings = null;
+  $("empty").hidden = true; $("studyView").hidden = false;
+  $("studyName").value = S.cur.cfg.name;
+  await loadTerrain();
+  fillForms();
+  await loadStudies();
+  const st = await api("GET", "study/" + id + "/run");
+  if (["running", "starting", "cancelling"].includes(st.state)) { showStep("run"); startPoll(); }
+  else showStep(step || (S.studies.find((s) => s.id === id)?.results ? "results" : (S.cur.dem ? "area" : "terrain")));
+}
+
+async function loadTerrain() {
+  if (!S.cur.dem || S.cur.dem.error) { draw(); return; }
+  const img = new Image();
+  img.src = "/api/study/" + S.cur.id + "/terrain.png?" + Date.now();
+  await img.decode().catch(() => {});
+  S.terrainImg = img;
+  fit();
+}
+
+// ------------------------------------------------------------------ saving
+let saveTimer = null, pending = {};
+function change(obj, now) {
+  Object.assign(pending, obj);
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, now ? 0 : 400);
+}
+async function flush() {
+  const body = pending; pending = {};
+  if (!Object.keys(body).length) return;
+  try {
+    S.cur = await api("POST", "study/" + S.cur.id, body);
+    toast("Saved");
+    S.findings = null;
+    refreshNotes(); markSteps(); draw();
+    if (body.name) loadStudies();
+  } catch (e) { toast(""); fail(e); }
+}
+$("studyName").onchange = () => change({ name: $("studyName").value }, true);
+
+// ------------------------------------------------------------------ steps
+function showStep(step) {
+  S.step = step;
+  document.querySelectorAll("#steps button").forEach((b) => b.classList.toggle("on", b.dataset.step === step));
+  document.querySelectorAll(".step").forEach((d) => d.classList.toggle("on", d.dataset.step === step));
+  setTool(null);
+  if (step === "run") runChecks();
+  if (step === "results") loadResults();
+  markSteps();
+  draw();
+}
+$("steps").onclick = (ev) => { const b = ev.target.closest("button"); if (b) showStep(b.dataset.step); };
+function markSteps() {
+  const c = S.cur && S.cur.cfg; if (!c) return;
+  const done = { terrain: !!(S.cur.dem && !S.cur.dem.error), area: !!(S.cur.dem && !S.cur.dem.error),
+                 water: c.inflows.length > 0 || !!c.rain, gauges: c.gauges.length > 0,
+                 run: !!(S.studies.find((s) => s.id === S.cur.id)?.results), results: false };
+  document.querySelectorAll("#steps button").forEach((b) => b.classList.toggle("done", !!done[b.dataset.step]));
+}
+
+function fillForms() {
+  const c = S.cur.cfg;
+  // terrain
+  const d = S.cur.dem;
+  $("demInfo").innerHTML = !d ? "" : d.error ? `<b>Cannot read the DEM:</b> ${esc(d.error)}` :
+    `<b>${esc(d.file)}</b><br>${fmt(d.cols, 0)} x ${fmt(d.rows, 0)} cells of ${fmt(d.dx, 3)} ${esc(d.units || "?")}` +
+    `<br>Coordinate system: ${d.epsg ? "EPSG:" + d.epsg : "not given"}` +
+    `<br>Area: ${fmt((d.bounds[2] - d.bounds[0]) * unitM() / 1000, 2)} x ${fmt((d.bounds[3] - d.bounds[1]) * unitM() / 1000, 2)} km` +
+    (d.units === "ft" || d.units === "ftUS" ? "<br>In feet: the app runs Boann in metres and puts the results back on this grid." : "");
+  // area
+  $("presets").innerHTML = Object.entries(S.cur.presets).map(([k, p]) =>
+    `<div class="preset ${c.preset === k ? "on" : ""}" data-k="${k}"><b>${esc(p.label)}</b><span class="small muted">${esc(p.about)}</span></div>`).join("");
+  $("hours").value = c.hours; $("roughness").value = c.roughness;
+  $("cell").value = c.cell ?? ""; $("solver").value = c.solver ?? ""; $("zUnits").value = c.z_units || "auto";
+  document.querySelectorAll("[data-edge]").forEach((cb) => (cb.checked = c.edges.includes(cb.dataset.edge)));
+  // water
+  renderInflows();
+  $("rainOn").checked = !!c.rain; $("rainBox").hidden = !c.rain;
+  if (c.rain) $("rainSeries").value = c.rain.map((r) => r.join(", ")).join("\n");
+  renderGauges();
+  refreshNotes();
+}
+function refreshNotes() {
+  const c = S.cur.cfg;
+  document.querySelectorAll(".preset").forEach((p) => p.classList.toggle("on", p.dataset.k === c.preset));
+  $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> cells` +
+    (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") : "";
+}
+function unitM() { const u = S.cur && S.cur.dem && S.cur.dem.units; return u === "ftUS" ? 1200 / 3937 : u === "ft" ? 0.3048 : 1; }
+
+// terrain inputs
+$("demFile").onchange = async () => {
+  const files = [...$("demFile").files]; if (!files.length) return;
+  // a .prj first, so the grid that follows finds it beside itself
+  files.sort((a, b) => (b.name.toLowerCase().endsWith(".prj") ? 1 : 0) - (a.name.toLowerCase().endsWith(".prj") ? 1 : 0));
+  const grid = files.find((f) => !f.name.toLowerCase().endsWith(".prj"));
+  if (!grid) { fail(new Error("Pick the DEM (.tif or .asc), with its .prj for an .asc")); return; }
+  try {
+    for (const f of files) {
+      toast("Uploading " + f.name + " ...");
+      const r = await api("POST", "study/" + S.cur.id + "/dem", undefined, { body: f, name: f.name });
+      if (f === grid) S.cur = r;
+    }
+    await afterDem();
+  } catch (e) { fail(e); }
+  $("demFile").value = "";
+};
+$("demPathBtn").onclick = async () => {
+  try { S.cur = await api("POST", "study/" + S.cur.id + "/dem", { path: $("demPath").value }); await afterDem(); } catch (e) { fail(e); }
+};
+async function afterDem() { toast("DEM read"); await loadTerrain(); fillForms(); markSteps(); }
+
+// area inputs
+$("presets").onclick = (ev) => { const p = ev.target.closest(".preset"); if (p) { S.cur.cfg.preset = p.dataset.k; change({ preset: p.dataset.k }, true); } };
+$("hours").onchange = () => change({ hours: $("hours").value });
+$("roughness").onchange = () => change({ roughness: $("roughness").value });
+$("cell").onchange = () => change({ cell: $("cell").value || null });
+$("solver").onchange = () => change({ solver: $("solver").value || null });
+$("zUnits").onchange = () => change({ z_units: $("zUnits").value });
+document.querySelectorAll("[data-edge]").forEach((cb) => (cb.onchange = () =>
+  change({ edges: [...document.querySelectorAll("[data-edge]")].filter((x) => x.checked).map((x) => x.dataset.edge).join("") })));
+$("drawArea").onclick = () => setTool("area", "Drag a box over the area to model");
+$("clearArea").onclick = () => change({ area: null }, true);
+
+// ------------------------------------------------------------------ water
+function seriesText(s) { return s.map((r) => r.join(", ")).join("\n"); }
+function parseSeries(txt) {
+  const out = [];
+  for (const line of txt.split(/\n/)) {
+    const p = line.split(/[,\s;]+/).filter(Boolean);
+    if (!p.length) continue;
+    if (p.length < 2 || !isFinite(+p[0]) || !isFinite(+p[1])) throw new Error("each line needs: hour, value (" + line + ")");
+    out.push([+p[0], +p[1]]);
+  }
+  return out;
+}
+function renderInflows() {
+  const c = S.cur.cfg;
+  $("inflows").innerHTML = c.inflows.map((q, i) => {
+    const b = q.breach || {};
+    const peak = Math.max(...q.series.map((r) => r[1]));
+    return `<div class="card" data-i="${i}">
+      <div class="head"><b>${esc(q.name)}</b><span><button class="small" data-act="move">Place on map</button> <button class="small" data-act="del">Remove</button></span></div>
+      <div class="small muted">At ${fmt(q.x, 1)}, ${fmt(q.y, 1)} · peak ${fmt(peak, 1)} m3/s</div>
+      ${q.kind === "breach" ? `<div class="grid2">
+        <label>Peak flow (m3/s)<input data-b="peak" type="number" value="${b.peak ?? ""}"></label>
+        <label>Time to peak (h)<input data-b="tp" type="number" step="any" value="${b.tp ?? ""}"></label>
+        <label>Duration (h)<input data-b="duration" type="number" step="any" value="${b.duration ?? ""}"></label>
+        <label>Base flow (m3/s)<input data-b="base" type="number" step="any" value="${b.base ?? 0}"></label></div>` : ""}
+      <details ${q.kind === "breach" ? "" : "open"}><summary class="small">Hydrograph (hour, m3/s per line)</summary>
+        <textarea data-act="series" rows="6">${esc(seriesText(q.series))}</textarea></details>
+      <div class="chart" data-chart="${i}"></div></div>`;
+  }).join("");
+  c.inflows.forEach((q, i) => lineChart(document.querySelector(`[data-chart="${i}"]`), [{ x: q.series.map((r) => r[0]), y: q.series.map((r) => r[1]), label: "m3/s" }], "hour", "m3/s", 110));
+}
+$("inflows").onclick = (ev) => {
+  const card = ev.target.closest(".card"); const act = ev.target.dataset.act; if (!card || !act) return;
+  const i = +card.dataset.i;
+  if (act === "del") { const inf = S.cur.cfg.inflows.slice(); inf.splice(i, 1); S.cur.cfg.inflows = inf; change({ inflows: inf }, true); renderInflows(); }
+  if (act === "move") setTool("inflow:" + i, "Click where the water enters");
+};
+$("inflows").onchange = async (ev) => {
+  const card = ev.target.closest(".card"); if (!card) return;
+  const i = +card.dataset.i; const inf = S.cur.cfg.inflows.slice(); const q = { ...inf[i] };
+  try {
+    if (ev.target.dataset.act === "series") { q.series = parseSeries(ev.target.value); q.kind = "hydrograph"; q.breach = null; }
+    else if (ev.target.dataset.b) {
+      const b = { ...(q.breach || {}) };
+      card.querySelectorAll("[data-b]").forEach((x) => (b[x.dataset.b] = x.value === "" ? null : +x.value));
+      q.breach = b;
+      if (b.peak && b.tp && b.duration) q.series = (await api("POST", "breach", b)).series;
+    }
+    inf[i] = q; S.cur.cfg.inflows = inf; change({ inflows: inf }, true); renderInflows();
+  } catch (e) { fail(e); }
+};
+function centreOfArea() {
+  const c = S.cur.cfg; const b = c.area || (S.cur.dem && S.cur.dem.bounds);
+  return b ? [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2] : [0, 0];
+}
+$("addBreach").onclick = async () => {
+  const b = { peak: 500, tp: 0.5, duration: 6, base: 0 };
+  const series = (await api("POST", "breach", b)).series;
+  const [x, y] = centreOfArea();
+  const inf = S.cur.cfg.inflows.concat([{ name: "breach" + (S.cur.cfg.inflows.length + 1), x, y, series, kind: "breach", breach: b }]);
+  S.cur.cfg.inflows = inf; change({ inflows: inf }, true); renderInflows();
+  setTool("inflow:" + (inf.length - 1), "Click where the breach water enters (just below the dam)");
+};
+$("addHydro").onclick = () => {
+  const [x, y] = centreOfArea();
+  const inf = S.cur.cfg.inflows.concat([{ name: "inflow" + (S.cur.cfg.inflows.length + 1), x, y, kind: "hydrograph",
+    series: [[0, 0], [1, 100], [3, 100], [6, 0]] }]);
+  S.cur.cfg.inflows = inf; change({ inflows: inf }, true); renderInflows();
+  setTool("inflow:" + (inf.length - 1), "Click where the water enters");
+};
+function rainFromForm() {
+  if (!$("rainOn").checked) return null;
+  const d = +$("rainDepth").value, h = +$("rainHours").value;
+  if (d > 0 && h > 0) return [[0, d / h], [h, d / h], [h + 0.001, 0]];
+  return parseSeries($("rainSeries").value || "0, 0");
+}
+$("rainOn").onchange = () => { $("rainBox").hidden = !$("rainOn").checked; if (!$("rainOn").checked) change({ rain: null }, true); };
+["rainDepth", "rainHours"].forEach((id) => ($(id).onchange = () => { try { const r = rainFromForm(); if (r) { $("rainSeries").value = seriesText(r); change({ rain: r }, true); } } catch (e) { fail(e); } }));
+$("rainSeries").onchange = () => { try { $("rainDepth").value = ""; change({ rain: parseSeries($("rainSeries").value) }, true); } catch (e) { fail(e); } };
+
+// ------------------------------------------------------------------ gauges
+function renderGauges() {
+  $("gaugeList").innerHTML = S.cur.cfg.gauges.map((g, i) =>
+    `<div class="card" data-i="${i}"><div class="head"><input value="${esc(g.name)}" data-act="name"><button class="small" data-act="del">Remove</button></div>
+     <div class="small muted">At ${fmt(g.x, 1)}, ${fmt(g.y, 1)}</div></div>`).join("");
+}
+$("placeGauge").onclick = () => setTool("gauge", "Click to place a gauge");
+$("gaugeList").onclick = (ev) => {
+  const card = ev.target.closest(".card"); if (!card || ev.target.dataset.act !== "del") return;
+  const g = S.cur.cfg.gauges.slice(); g.splice(+card.dataset.i, 1); S.cur.cfg.gauges = g; change({ gauges: g }, true); renderGauges();
+};
+$("gaugeList").onchange = (ev) => {
+  const card = ev.target.closest(".card"); if (!card || ev.target.dataset.act !== "name") return;
+  const g = S.cur.cfg.gauges.slice(); g[+card.dataset.i] = { ...g[+card.dataset.i], name: ev.target.value };
+  S.cur.cfg.gauges = g; change({ gauges: g }, true);
+};
+
+// ------------------------------------------------------------------ check and run
+async function runChecks() {
+  await flush();
+  $("findings").innerHTML = '<li class="ok">Checking...</li>';
+  try {
+    const r = await api("GET", "study/" + S.cur.id + "/checks");
+    S.findings = r;
+    $("findings").innerHTML = r.findings.map((f) => `<li class="${f.level}">${esc(f.text)}</li>`).join("");
+    const stop = r.findings.some((f) => f.level === "stop");
+    $("runBtn").disabled = stop || S.cur.running;
+    $("runBtn").title = stop ? "Fix the items marked in red first" : "";
+    $("caseLink").href = "/api/study/" + S.cur.id + "/case.toml";
+  } catch (e) { $("findings").innerHTML = `<li class="stop">${esc(e.message)}</li>`; }
+}
+$("recheck").onclick = runChecks;
+$("runBtn").onclick = async () => {
+  try { await api("POST", "study/" + S.cur.id + "/run"); S.cur.running = true; $("runBtn").disabled = true; startPoll(); }
+  catch (e) { fail(e); }
+};
+$("cancelBtn").onclick = async () => { if (confirm("Cancel the run?")) await api("POST", "study/" + S.cur.id + "/cancel"); };
+function stopPoll() { clearInterval(S.poll); S.poll = null; }
+function startPoll() {
+  stopPoll(); $("progress").hidden = false; $("cancelBtn").hidden = false;
+  const id = S.cur.id;
+  const tick = async () => {
+    if (!S.cur || S.cur.id !== id) return stopPoll();
+    let st; try { st = await api("GET", "study/" + id + "/run"); } catch (e) { return; }
+    const frac = st.sim_h ? Math.min(1, st.t_h / st.sim_h) : 0;
+    $("barFill").style.width = (100 * frac).toFixed(1) + "%";
+    const el = st.elapsed_s || 0;
+    const left = frac > 0.02 ? el * (1 - frac) / frac : null;
+    $("progText").textContent = ({ running: "Running", starting: "Starting", cancelling: "Cancelling", done: "Done", failed: "Failed", cancelled: "Cancelled" }[st.state] || st.state) +
+      (st.sim_h ? ` · ${fmt(st.t_h, 2)} of ${fmt(st.sim_h, 1)} h simulated` : "") +
+      ` · ${fmtDur(el)} so far` + (left != null && st.state === "running" ? ` · about ${fmtDur(left)} left` : "") +
+      (st.error ? " · " + st.error : "");
+    $("log").textContent = (st.log || []).join("\n");
+    if (st.mass) lineChart($("liveChart"), [{ x: st.mass.time_h, y: st.mass.area_m2.map((a) => a / 1e6), label: "wet area km2" }], "hour", "wet km2", 150);
+    if (!["running", "starting", "cancelling"].includes(st.state)) {
+      stopPoll(); $("cancelBtn").hidden = true; S.cur.running = false; $("runBtn").disabled = false;
+      await loadStudies(); markSteps();
+      if (st.state === "done") showStep("results");
+    }
+  };
+  tick(); S.poll = setInterval(tick, 1500);
+}
+function fmtDur(s) { s = Math.round(s); if (s < 60) return s + " s"; if (s < 3600) return Math.round(s / 60) + " min"; return (s / 3600).toFixed(1) + " h"; }
+
+// ------------------------------------------------------------------ results
+const RAMPS = { depth: ["#c6e9fa", "#6baed6", "#3182bd", "#08306b"], speed: ["#fff5b4", "#feb24c", "#f03b20", "#800026"],
+                arrival: ["#a50026", "#f46d43", "#fee090", "#e0f3f8"] };
+async function loadResults() {
+  let r;
+  try { r = await api("GET", "study/" + S.cur.id + "/results"); } catch (e) { return fail(e); }
+  S.results = r;
+  const has = r.layers.length > 0;
+  $("noResults").hidden = has; $("resBox").hidden = !has;
+  if (!has) { S.layerImg = null; draw(); return; }
+  $("layerBtns").innerHTML = r.layers.map((l) => `<button data-k="${l.key}">${esc(l.title)}</button>`).join("") + '<button data-k="">None</button>';
+  if (!r.layers.find((l) => l.key === S.layer)) S.layer = r.layers[0].key;
+  await showLayer(S.layer);
+  const m = r.mass;
+  $("massBox").innerHTML = m ? `In: ${fmt(m.inflow_total_m3 + m.rain_total_m3, 0)} m3 · out at the edges: ${fmt(m.outflow_total_m3, 0)} m3 · volume error ${fmt(m.error_pct, 4)} %` +
+    (Math.abs(m.error_pct) > 1 ? ' <b style="color:var(--stop)">(over 1%: check the run)</b>' : "") : "";
+  if (m) lineChart($("massChart"), [{ x: m.time_h, y: m.area_km2, label: "wet area km2" }], "hour", "wet km2", 140);
+  $("gaugeCharts").innerHTML = "";
+  if (r.gauges) for (const [name, s] of Object.entries(r.gauges.series)) {
+    const div = document.createElement("div");
+    div.innerHTML = `<h4>Gauge ${esc(name)}</h4><div class="chart"></div>`;
+    $("gaugeCharts").appendChild(div);
+    lineChart(div.querySelector(".chart"), [{ x: r.gauges.time_h, y: s.depth || [], label: "depth m" }, { x: r.gauges.time_h, y: s.speed || [], label: "speed m/s", color: "#f03b20" }], "hour", "", 150);
+  }
+  const rec = r.record || {};
+  $("recordBox").innerHTML = Object.entries(rec).filter(([k]) => k !== "outputs").map(([k, v]) =>
+    `<div><b>${esc(k)}</b>: ${esc(typeof v === "object" ? JSON.stringify(v) : v)}</div>`).join("");
+  $("reportLink").href = "/api/study/" + S.cur.id + "/report.pdf?" + Date.now();
+  $("resFolder").textContent = r.folder + "/model/results";
+  $("files").innerHTML = r.files.map((f, i) => (i && f.kind !== r.files[i - 1].kind ? '<li class="muted small">The engine\'s own grids and logs (ASCII):</li>' : "") +
+    `<li><a href="/api/study/${S.cur.id}/file/${encodeURIComponent(f.name)}">${esc(f.name)}</a><span class="muted">${fmt(f.bytes / 1e6, 2)} MB</span></li>`).join("");
+}
+$("layerBtns").onclick = (ev) => { const b = ev.target.closest("button"); if (b) showLayer(b.dataset.k); };
+async function showLayer(key) {
+  S.layer = key;
+  document.querySelectorAll("#layerBtns button").forEach((b) => b.classList.toggle("on", b.dataset.k === key));
+  const l = S.results && S.results.layers.find((x) => x.key === key);
+  if (!l) { S.layerImg = null; S.layerKey = null; $("legend").innerHTML = ""; draw(); return; }
+  const img = new Image();
+  img.src = `/api/study/${S.cur.id}/layer/${key}.png?` + Date.now();
+  await img.decode().catch(() => {});
+  S.layerImg = img; S.layerKey = l;
+  $("legend").innerHTML = `<b>${esc(l.title)}</b> (${esc(l.units)}) · highest ${fmt(l.peak, 2)}
+    <div class="ramp" style="background:linear-gradient(90deg,${RAMPS[l.ramp].join(",")})"></div>
+    <div class="ends"><span>${fmt(l.min, 2)}</span><span>${fmt(l.max, 2)}${key === "arrival" ? " h" : "+"}</span></div>`;
+  draw();
+}
+
+// ------------------------------------------------------------------ charts (SVG)
+function lineChart(el, series, xlab, ylab, h) {
+  if (!el) return;
+  const W = 360, H = h || 150, L = 44, B = 22, T = 8, R = 8;
+  const xs = series.flatMap((s) => s.x), ys = series.flatMap((s) => s.y).filter((v) => v != null && isFinite(v));
+  if (!xs.length || !ys.length) { el.innerHTML = ""; return; }
+  const x0 = Math.min(...xs), x1 = Math.max(...xs) || 1, y0 = 0, y1 = Math.max(...ys) * 1.05 || 1;
+  const sx = (x) => L + (x - x0) / ((x1 - x0) || 1) * (W - L - R), sy = (y) => H - B - (y - y0) / (y1 - y0) * (H - B - T);
+  const cols = ["#1f5f99", "#f03b20", "#2e7d32"];
+  let svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  for (let k = 0; k <= 4; k++) { const y = y0 + (y1 - y0) * k / 4;
+    svg += `<line x1="${L}" x2="${W - R}" y1="${sy(y)}" y2="${sy(y)}" stroke="#e3e8ee"/><text x="${L - 4}" y="${sy(y) + 3}" font-size="9" text-anchor="end" fill="#66717e">${fmt(y, y1 < 10 ? 2 : 0)}</text>`; }
+  for (let k = 0; k <= 4; k++) { const x = x0 + (x1 - x0) * k / 4;
+    svg += `<text x="${sx(x)}" y="${H - 8}" font-size="9" text-anchor="middle" fill="#66717e">${fmt(x, 1)}</text>`; }
+  svg += `<text x="${W - R}" y="${H - 1}" font-size="9" text-anchor="end" fill="#66717e">${esc(xlab)}</text>`;
+  series.forEach((s, i) => {
+    let d = ""; let pen = false;
+    s.x.forEach((x, j) => { const y = s.y[j]; if (y == null || !isFinite(y)) { pen = false; return; }
+      d += (pen ? "L" : "M") + sx(x).toFixed(1) + "," + sy(y).toFixed(1); pen = true; });
+    svg += `<path d="${d}" fill="none" stroke="${s.color || cols[i % 3]}" stroke-width="1.6"/>`;
+    svg += `<text x="${L + 6 + i * 90}" y="${T + 9}" font-size="9.5" fill="${s.color || cols[i % 3]}">${esc(s.label)}</text>`;
+  });
+  el.innerHTML = svg + "</svg>";
+}
+
+// ------------------------------------------------------------------ map
+const cv = $("map"), cx = cv.getContext("2d");
+function bounds() { return S.cur && S.cur.dem && !S.cur.dem.error ? S.cur.dem.bounds : null; }
+function resize() { const r = cv.getBoundingClientRect(); const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.max(1, r.width * dpr); cv.height = Math.max(1, r.height * dpr); cx.setTransform(dpr, 0, 0, dpr, 0, 0); draw(); }
+window.addEventListener("resize", resize);
+function fit() { const b = bounds(); if (!b) return; const r = cv.getBoundingClientRect();
+  const s = Math.min(r.width / (b[2] - b[0]), r.height / (b[3] - b[1])) * 0.95;
+  S.view = { s, x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2 }; S.base.key = ""; resize(); }
+function w2s(x, y) { const r = cv.getBoundingClientRect(); return [(x - S.view.x) * S.view.s + r.width / 2, r.height / 2 - (y - S.view.y) * S.view.s]; }
+function s2w(px, py) { const r = cv.getBoundingClientRect(); return [S.view.x + (px - r.width / 2) / S.view.s, S.view.y - (py - r.height / 2) / S.view.s]; }
+function drawImg(img, b) { if (!img || !img.complete || !img.naturalWidth) return;
+  const [x0, y0] = w2s(b[0], b[3]), [x1, y1] = w2s(b[2], b[1]); cx.imageSmoothingEnabled = false; cx.drawImage(img, x0, y0, x1 - x0, y1 - y0); }
+function draw() {
+  const r = cv.getBoundingClientRect(); cx.clearRect(0, 0, r.width, r.height);
+  const b = bounds();
+  if (!b || !S.view) { cx.fillStyle = "#66717e"; cx.font = "14px system-ui"; cx.fillText(S.cur ? "Pick a DEM to see the map" : "", 20, 30); return; }
+  const baseOn = drawBasemap();
+  cx.save(); cx.globalAlpha = baseOn ? 0.35 : 1; drawImg(S.terrainImg, b); cx.restore();
+  if (S.layerImg && S.step === "results" && S.layerKey) drawImg(S.layerImg, S.layerKey.bounds);
+  const c = S.cur.cfg;
+  if (c.area) { const [x0, y0] = w2s(c.area[0], c.area[3]), [x1, y1] = w2s(c.area[2], c.area[1]);
+    cx.save(); cx.fillStyle = "rgba(20,30,45,.35)"; cx.beginPath(); cx.rect(0, 0, r.width, r.height); cx.rect(x0, y0, x1 - x0, y1 - y0); cx.fill("evenodd");
+    cx.strokeStyle = "#ffd54f"; cx.lineWidth = 2; cx.strokeRect(x0, y0, x1 - x0, y1 - y0); cx.restore(); }
+  if (S.drag && S.drag.area) { const [a, bb] = [S.drag.a, S.drag.b]; cx.strokeStyle = "#ffd54f"; cx.setLineDash([6, 4]); cx.lineWidth = 2;
+    cx.strokeRect(Math.min(a[0], bb[0]), Math.min(a[1], bb[1]), Math.abs(bb[0] - a[0]), Math.abs(bb[1] - a[1])); cx.setLineDash([]); }
+  c.inflows.forEach((q) => marker(q.x, q.y, "#d32f2f", q.name, "tri"));
+  c.gauges.forEach((g) => marker(g.x, g.y, "#1f5f99", g.name, "dot"));
+  if (S.probe) marker(S.probe[0], S.probe[1], "#000", "", "cross");
+  // scale bar
+  const um = unitM(); const m = niceLen(120 / S.view.s * um); const px = m / um * S.view.s;
+  cx.fillStyle = "rgba(255,255,255,.85)"; cx.fillRect(r.width - px - 30, r.height - 30, px + 20, 22);
+  cx.fillStyle = "#1d2733"; cx.fillRect(r.width - px - 20, r.height - 14, px, 3); cx.font = "11px system-ui";
+  cx.fillText(m >= 1000 ? m / 1000 + " km" : m + " m", r.width - px - 20, r.height - 18);
+}
+function niceLen(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const k of [1, 2, 5, 10]) if (k * p >= v) return k * p; return 10 * p; }
+function marker(x, y, col, label, kind) {
+  const [px, py] = w2s(x, y); cx.save(); cx.fillStyle = col; cx.strokeStyle = "#fff"; cx.lineWidth = 2; cx.beginPath();
+  if (kind === "tri") { cx.moveTo(px, py - 9); cx.lineTo(px + 8, py + 6); cx.lineTo(px - 8, py + 6); cx.closePath(); }
+  else if (kind === "cross") { cx.strokeStyle = col; cx.moveTo(px - 7, py); cx.lineTo(px + 7, py); cx.moveTo(px, py - 7); cx.lineTo(px, py + 7); cx.stroke(); cx.restore(); return; }
+  else cx.arc(px, py, 6, 0, 7);
+  cx.fill(); cx.stroke();
+  if (label) { cx.font = "12px system-ui"; cx.lineWidth = 3; cx.strokeText(label, px + 10, py + 4); cx.fillStyle = "#1d2733"; cx.fillText(label, px + 10, py + 4); }
+  cx.restore();
+}
+function setTool(t, hint) { S.tool = t; cv.classList.toggle("tool", !!t); $("mapHint").textContent = t ? hint + " (Esc to stop)" : ""; }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { setTool(null); S.drag = null; draw(); } });
+function evPos(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cv.addEventListener("mousedown", (e) => {
+  if (!S.view) return; const p = evPos(e);
+  if (S.tool === "area") S.drag = { area: true, a: p, b: p };
+  else S.drag = { pan: true, last: p, moved: false };
+});
+cv.addEventListener("mousemove", (e) => {
+  if (!S.view) return; const p = evPos(e); const w = s2w(...p);
+  $("coords").textContent = `${fmt(w[0], 1)}, ${fmt(w[1], 1)}`;
+  if (!S.drag) return;
+  if (S.drag.area) { S.drag.b = p; draw(); }
+  else { const dx = p[0] - S.drag.last[0], dy = p[1] - S.drag.last[1];
+    if (Math.abs(dx) + Math.abs(dy) > 2) S.drag.moved = true;
+    S.view.x -= dx / S.view.s; S.view.y += dy / S.view.s; S.drag.last = p; draw(); }
+});
+cv.addEventListener("mouseup", async (e) => {
+  if (!S.drag) return; const d = S.drag; S.drag = null; const p = evPos(e);
+  if (d.area) {
+    const a = s2w(...d.a), b = s2w(...p);
+    if (Math.abs(d.a[0] - p[0]) < 8 || Math.abs(d.a[1] - p[1]) < 8) { draw(); return; }
+    const box = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+    setTool(null); S.cur.cfg.area = box; change({ area: box }, true); return;
+  }
+  if (d.pan && d.moved) return;
+  const w = s2w(...p);
+  if (S.tool && S.tool.startsWith("inflow:")) {
+    const i = +S.tool.split(":")[1]; const inf = S.cur.cfg.inflows.slice(); inf[i] = { ...inf[i], x: w[0], y: w[1] };
+    S.cur.cfg.inflows = inf; setTool(null); change({ inflows: inf }, true); renderInflows(); draw(); return;
+  }
+  if (S.tool === "gauge") {
+    const g = S.cur.cfg.gauges.concat([{ name: "gauge" + (S.cur.cfg.gauges.length + 1), x: w[0], y: w[1] }]);
+    S.cur.cfg.gauges = g; change({ gauges: g }, true); renderGauges(); draw(); return;
+  }
+  if (S.step === "results" && S.results && S.results.layers.length) {
+    S.probe = w; draw();
+    const v = await api("GET", `study/${S.cur.id}/value?x=${w[0]}&y=${w[1]}`);
+    $("pointVals").innerHTML = `<b>At ${fmt(w[0], 1)}, ${fmt(w[1], 1)}</b>` + Object.values(v).map((o) =>
+      `<div>${esc(o.title)}: ${o.value == null ? "dry" : fmt(o.value, 2) + " " + esc(o.units)}</div>`).join("");
+  }
+});
+cv.addEventListener("wheel", (e) => { if (!S.view) return; e.preventDefault(); zoomAt(evPos(e), e.deltaY < 0 ? 1.25 : 0.8); }, { passive: false });
+function zoomAt(p, f) { const w = s2w(...p); S.view.s *= f; const w2 = s2w(...p); S.view.x += w[0] - w2[0]; S.view.y += w[1] - w2[1]; draw(); }
+$("zoomIn").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1.5); } };
+$("zoomOut").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1 / 1.5); } };
+$("zoomFit").onclick = fit;
+
+// ------------------------------------------------------------------ basemap
+$("basemapSel").value = S.base.src;
+$("basemapSel").onchange = () => { S.base.src = $("basemapSel").value; localStorage.setItem("boann.basemap", S.base.src);
+  S.base.key = ""; S.base.tiles = []; draw(); };
+let baseTimer = null;
+function wantTiles() {
+  // the tiles for the view, asked for a moment after the view stops moving
+  if (!S.base.src || !S.view || !bounds()) return;
+  const r = cv.getBoundingClientRect();
+  const [x0, y1] = s2w(0, 0), [x1, y0] = s2w(r.width, r.height);
+  const b = bounds();
+  const box = [Math.max(x0, b[0]), Math.max(y0, b[1]), Math.min(x1, b[2]), Math.min(y1, b[3])];
+  if (box[2] <= box[0] || box[3] <= box[1]) return;
+  const mpp = unitM() / S.view.s;
+  const key = [S.cur.id, S.base.src, ...box.map((v) => Math.round(v)), mpp.toFixed(2)].join("/");
+  if (key === S.base.key) return;
+  clearTimeout(baseTimer);
+  baseTimer = setTimeout(async () => {
+    S.base.key = key;
+    try {
+      const q = `src=${S.base.src}&x0=${box[0]}&y0=${box[1]}&x1=${box[2]}&y1=${box[3]}&mpp=${mpp}`;
+      const r = await api("GET", "study/" + S.cur.id + "/basemap?" + q);
+      S.base.tiles = r.tiles; S.base.note = r.error || r.attribution || "";
+      for (const t of r.tiles) {
+        const id = `${S.base.src}/${t.z}/${t.x}/${t.y}`;
+        if (!S.base.imgs.has(id)) {
+          const img = new Image(); img.onload = () => draw(); img.onerror = () => {};
+          img.src = "/api/tile/" + id; S.base.imgs.set(id, img);
+          if (S.base.imgs.size > 600) S.base.imgs.delete(S.base.imgs.keys().next().value);
+        }
+      }
+      draw();
+    } catch (e) { S.base.note = "Basemap: " + e.message; }
+  }, 250);
+}
+function drawBasemap() {
+  $("attrib").textContent = S.base.src ? S.base.note : "";
+  if (!S.base.src) return false;
+  wantTiles();
+  let any = false;
+  const dpr = window.devicePixelRatio || 1;
+  for (const t of S.base.tiles) {
+    const img = S.base.imgs.get(`${S.base.src}/${t.z}/${t.x}/${t.y}`);
+    if (!img || !img.complete || !img.naturalWidth) continue;
+    const p0 = w2s(...t.p0), p1 = w2s(...t.p1), p2 = w2s(...t.p2);
+    const n = img.naturalWidth, f = 1.004;      // a hair larger so tile seams do not show
+    cx.save();
+    cx.setTransform(dpr * (p1[0] - p0[0]) / n * f, dpr * (p1[1] - p0[1]) / n * f,
+                    dpr * (p2[0] - p0[0]) / n * f, dpr * (p2[1] - p0[1]) / n * f, dpr * p0[0], dpr * p0[1]);
+    cx.imageSmoothingEnabled = true;
+    cx.drawImage(img, 0, 0);
+    cx.restore();
+    any = true;
+  }
+  return any;
+}
+
+resize();
+start();
