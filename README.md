@@ -143,14 +143,21 @@ the app ships and was tested with, and the app's header says when the one runnin
 | `boann_app/basemap.py` | Projections (TM, LCC, Albers), basemap tile placement and the tile cache. |
 | `boann_app/report.py`, `pdf.py` | The PDF report and a small PDF writer (standard fonts, images). |
 | `boann_app/server.py` | The local server and its JSON API. |
-| `tools/` | `vendor_boann.py`, `prebuild_boann.py` (the CPU kernels for a bundle), `build_bundle.py`. |
+| `tools/` | `vendor_boann.py`, `prebuild_boann.py` (the CPU kernels for a bundle), `build_bundle.py`, `build_qgis_plugin.py`, `strip_dg2.py` (DG2 out of public builds). |
 | `boann_app/web/` | The page: plain HTML, CSS and JavaScript, with the map drawn on a canvas in the DEM's own coordinates. |
 
 All of the app's own code was written for this app. It has no third-party JavaScript and no
 Python dependency except numpy (pyproj optional), so the app's code carries no GPL code. The
 Boann copy in `vendor/boann` is a different matter: its DG2 solver still uses a reconstruction
 that is to be rewritten clean-room, so do not publish the bundles under an open licence until
-that is done (or DG2 is left out).
+that is done, or leave DG2 out (below).
+
+**Public builds leave DG2 out.** `build_bundle.py --no-dg2` and `build_qgis_plugin.py --no-dg2`
+run `tools/strip_dg2.py` on the build's copy of Boann (never on `vendor/boann`): the DG2 engine,
+its Metal and C++ kernels and any prebuilt DG2 library are removed, Boann's package import of
+DG2 is made optional, and `NO_DG2.txt` says why. The app sees DG2 is missing, drops it from the
+solver list and refuses it in a study. Builds from a `v*` tag, and hand runs with "public"
+ticked, use `--no-dg2`; pull-request builds keep DG2 so it stays tested.
 
 **Downloads.** Only the area's coordinates go to the USGS 3DEP and MRLC services (both public
 US government data), and only when you press Download, Find classes or Run with land cover on.

@@ -3,6 +3,11 @@ name: qgis-plugin
 # compiler anywhere, and a headless QGIS test of the Processing tools and the dock.
 on:
   workflow_dispatch:
+    inputs:
+      public:
+        description: "Public build: leave the DG2 solver out (tag builds always do)"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
   pull_request:
@@ -52,7 +57,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qgis python3-qgis g++ >/dev/null
       - name: Build the plugin zip
-        run: python3 tools/build_qgis_plugin.py --out dist --prebuilt kernels/*
+        # public builds (v* tags, or "public" ticked on a hand run) leave DG2 out until its
+        # clean-room rewrite lands; pull-request builds keep it so it stays tested
+        env:
+          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true }}
+        run: python3 tools/build_qgis_plugin.py --out dist --prebuilt kernels/* $([ "$PUBLIC" = "true" ] && echo --no-dg2)
       - name: Test it in QGIS
         run: |
           mkdir -p /tmp/plugin && cd /tmp/plugin && unzip -q "$GITHUB_WORKSPACE"/dist/boann_qgis-*.zip
