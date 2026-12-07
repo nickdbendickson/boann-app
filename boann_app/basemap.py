@@ -17,6 +17,8 @@ import re
 import threading
 import urllib.request
 
+import numpy as np
+
 from .version import APP_VERSION
 
 SOURCES = {
@@ -45,7 +47,7 @@ class TM(object):
     """Transverse Mercator (Snyder 1987, ch. 8, the USGS series)."""
 
     def __init__(self, lat0, lon0, k0, fe, fn, unit=1.0):
-        self.lat0, self.lon0, self.k0 = math.radians(lat0), math.radians(lon0), k0
+        self.lat0, self.lon0, self.k0 = np.radians(lat0), np.radians(lon0), k0
         self.fe, self.fn, self.unit = fe, fn, unit
         self.ep2 = E2 / (1 - E2)
         self.m0 = self._m(self.lat0)
@@ -54,20 +56,20 @@ class TM(object):
     def _m(phi):
         e4, e6 = E2 * E2, E2 * E2 * E2
         return A * ((1 - E2 / 4 - 3 * e4 / 64 - 5 * e6 / 256) * phi
-                    - (3 * E2 / 8 + 3 * e4 / 32 + 45 * e6 / 1024) * math.sin(2 * phi)
-                    + (15 * e4 / 256 + 45 * e6 / 1024) * math.sin(4 * phi)
-                    - (35 * e6 / 3072) * math.sin(6 * phi))
+                    - (3 * E2 / 8 + 3 * e4 / 32 + 45 * e6 / 1024) * np.sin(2 * phi)
+                    + (15 * e4 / 256 + 45 * e6 / 1024) * np.sin(4 * phi)
+                    - (35 * e6 / 3072) * np.sin(6 * phi))
 
     def forward(self, lon, lat):
-        phi, lam = math.radians(lat), math.radians(lon)
-        n = A / math.sqrt(1 - E2 * math.sin(phi) ** 2)
-        t = math.tan(phi) ** 2
-        c = self.ep2 * math.cos(phi) ** 2
-        a = (lam - self.lon0) * math.cos(phi)
+        phi, lam = np.radians(lat), np.radians(lon)
+        n = A / np.sqrt(1 - E2 * np.sin(phi) ** 2)
+        t = np.tan(phi) ** 2
+        c = self.ep2 * np.cos(phi) ** 2
+        a = (lam - self.lon0) * np.cos(phi)
         m = self._m(phi)
         x = self.k0 * n * (a + (1 - t + c) * a ** 3 / 6
                            + (5 - 18 * t + t * t + 72 * c - 58 * self.ep2) * a ** 5 / 120)
-        y = self.k0 * (m - self.m0 + n * math.tan(phi) * (
+        y = self.k0 * (m - self.m0 + n * np.tan(phi) * (
             a * a / 2 + (5 - t + 9 * c + 4 * c * c) * a ** 4 / 24
             + (61 - 58 * t + t * t + 600 * c - 330 * self.ep2) * a ** 6 / 720))
         return (x + self.fe) / self.unit, (y + self.fn) / self.unit
@@ -76,110 +78,110 @@ class TM(object):
         x, y = x * self.unit - self.fe, y * self.unit - self.fn
         m = self.m0 + y / self.k0
         mu = m / (A * (1 - E2 / 4 - 3 * E2 * E2 / 64 - 5 * E2 ** 3 / 256))
-        e1 = (1 - math.sqrt(1 - E2)) / (1 + math.sqrt(1 - E2))
-        phi1 = (mu + (3 * e1 / 2 - 27 * e1 ** 3 / 32) * math.sin(2 * mu)
-                + (21 * e1 ** 2 / 16 - 55 * e1 ** 4 / 32) * math.sin(4 * mu)
-                + (151 * e1 ** 3 / 96) * math.sin(6 * mu) + (1097 * e1 ** 4 / 512) * math.sin(8 * mu))
-        c1 = self.ep2 * math.cos(phi1) ** 2
-        t1 = math.tan(phi1) ** 2
-        n1 = A / math.sqrt(1 - E2 * math.sin(phi1) ** 2)
-        r1 = A * (1 - E2) / (1 - E2 * math.sin(phi1) ** 2) ** 1.5
+        e1 = (1 - np.sqrt(1 - E2)) / (1 + np.sqrt(1 - E2))
+        phi1 = (mu + (3 * e1 / 2 - 27 * e1 ** 3 / 32) * np.sin(2 * mu)
+                + (21 * e1 ** 2 / 16 - 55 * e1 ** 4 / 32) * np.sin(4 * mu)
+                + (151 * e1 ** 3 / 96) * np.sin(6 * mu) + (1097 * e1 ** 4 / 512) * np.sin(8 * mu))
+        c1 = self.ep2 * np.cos(phi1) ** 2
+        t1 = np.tan(phi1) ** 2
+        n1 = A / np.sqrt(1 - E2 * np.sin(phi1) ** 2)
+        r1 = A * (1 - E2) / (1 - E2 * np.sin(phi1) ** 2) ** 1.5
         d = x / (n1 * self.k0)
-        lat = phi1 - (n1 * math.tan(phi1) / r1) * (
+        lat = phi1 - (n1 * np.tan(phi1) / r1) * (
             d * d / 2 - (5 + 3 * t1 + 10 * c1 - 4 * c1 * c1 - 9 * self.ep2) * d ** 4 / 24
             + (61 + 90 * t1 + 298 * c1 + 45 * t1 * t1 - 252 * self.ep2 - 3 * c1 * c1) * d ** 6 / 720)
         lon = self.lon0 + (d - (1 + 2 * t1 + c1) * d ** 3 / 6
                            + (5 - 2 * c1 + 28 * t1 - 3 * c1 * c1 + 8 * self.ep2 + 24 * t1 * t1)
-                           * d ** 5 / 120) / math.cos(phi1)
-        return math.degrees(lon), math.degrees(lat)
+                           * d ** 5 / 120) / np.cos(phi1)
+        return np.degrees(lon), np.degrees(lat)
 
 
 def _tsfn(phi):
-    s = E * math.sin(phi)
-    return math.tan(math.pi / 4 - phi / 2) / ((1 - s) / (1 + s)) ** (E / 2)
+    s = E * np.sin(phi)
+    return np.tan(np.pi / 4 - phi / 2) / ((1 - s) / (1 + s)) ** (E / 2)
 
 
 def _msfn(phi):
-    return math.cos(phi) / math.sqrt(1 - E2 * math.sin(phi) ** 2)
+    return np.cos(phi) / np.sqrt(1 - E2 * np.sin(phi) ** 2)
 
 
 class LCC(object):
     """Lambert conformal conic, two standard parallels (Snyder 1987, ch. 15)."""
 
     def __init__(self, lat1, lat2, lat0, lon0, fe, fn, unit=1.0):
-        p1, p2, p0 = math.radians(lat1), math.radians(lat2), math.radians(lat0)
-        self.lon0 = math.radians(lon0)
+        p1, p2, p0 = np.radians(lat1), np.radians(lat2), np.radians(lat0)
+        self.lon0 = np.radians(lon0)
         m1, m2 = _msfn(p1), _msfn(p2)
         t1, t2, t0 = _tsfn(p1), _tsfn(p2), _tsfn(p0)
-        self.n = (math.log(m1) - math.log(m2)) / (math.log(t1) - math.log(t2)) if lat1 != lat2 \
-            else math.sin(p1)
+        self.n = (np.log(m1) - np.log(m2)) / (np.log(t1) - np.log(t2)) if lat1 != lat2 \
+            else np.sin(p1)
         self.f = m1 / (self.n * t1 ** self.n)
         self.r0 = A * self.f * t0 ** self.n
         self.fe, self.fn, self.unit = fe, fn, unit
 
     def forward(self, lon, lat):
-        r = A * self.f * _tsfn(math.radians(lat)) ** self.n
-        th = self.n * (math.radians(lon) - self.lon0)
-        return ((r * math.sin(th) + self.fe) / self.unit,
-                (self.r0 - r * math.cos(th) + self.fn) / self.unit)
+        r = A * self.f * _tsfn(np.radians(lat)) ** self.n
+        th = self.n * (np.radians(lon) - self.lon0)
+        return ((r * np.sin(th) + self.fe) / self.unit,
+                (self.r0 - r * np.cos(th) + self.fn) / self.unit)
 
     def inverse(self, x, y):
         x, y = x * self.unit - self.fe, self.r0 - (y * self.unit - self.fn)
-        r = math.copysign(math.hypot(x, y), self.n)
-        th = math.atan2(x * math.copysign(1, self.n), y * math.copysign(1, self.n))
+        r = np.copysign(np.hypot(x, y), self.n)
+        th = np.arctan2(x * np.copysign(1, self.n), y * np.copysign(1, self.n))
         t = (r / (A * self.f)) ** (1 / self.n)
-        phi = math.pi / 2 - 2 * math.atan(t)
+        phi = np.pi / 2 - 2 * np.arctan(t)
         for _ in range(15):
-            s = E * math.sin(phi)
-            phi = math.pi / 2 - 2 * math.atan(t * ((1 - s) / (1 + s)) ** (E / 2))
-        return math.degrees(th / self.n + self.lon0), math.degrees(phi)
+            s = E * np.sin(phi)
+            phi = np.pi / 2 - 2 * np.arctan(t * ((1 - s) / (1 + s)) ** (E / 2))
+        return np.degrees(th / self.n + self.lon0), np.degrees(phi)
 
 
 class Albers(object):
     """Albers equal-area conic (Snyder 1987, ch. 14)."""
 
     def __init__(self, lat1, lat2, lat0, lon0, fe, fn, unit=1.0):
-        p1, p2, p0 = map(math.radians, (lat1, lat2, lat0))
-        self.lon0 = math.radians(lon0)
+        p1, p2, p0 = map(np.radians, (lat1, lat2, lat0))
+        self.lon0 = np.radians(lon0)
         m1, m2 = _msfn(p1), _msfn(p2)
         q1, q2, q0 = self._q(p1), self._q(p2), self._q(p0)
         self.n = (m1 * m1 - m2 * m2) / (q2 - q1)
         self.c = m1 * m1 + self.n * q1
-        self.r0 = A * math.sqrt(self.c - self.n * q0) / self.n
+        self.r0 = A * np.sqrt(self.c - self.n * q0) / self.n
         self.fe, self.fn, self.unit = fe, fn, unit
 
     @staticmethod
     def _q(phi):
-        s = math.sin(phi)
-        return (1 - E2) * (s / (1 - E2 * s * s) - math.log((1 - E * s) / (1 + E * s)) / (2 * E))
+        s = np.sin(phi)
+        return (1 - E2) * (s / (1 - E2 * s * s) - np.log((1 - E * s) / (1 + E * s)) / (2 * E))
 
     def forward(self, lon, lat):
-        r = A * math.sqrt(self.c - self.n * self._q(math.radians(lat))) / self.n
-        th = self.n * (math.radians(lon) - self.lon0)
-        return ((r * math.sin(th) + self.fe) / self.unit,
-                (self.r0 - r * math.cos(th) + self.fn) / self.unit)
+        r = A * np.sqrt(self.c - self.n * self._q(np.radians(lat))) / self.n
+        th = self.n * (np.radians(lon) - self.lon0)
+        return ((r * np.sin(th) + self.fe) / self.unit,
+                (self.r0 - r * np.cos(th) + self.fn) / self.unit)
 
     def inverse(self, x, y):
         x, y = x * self.unit - self.fe, self.r0 - (y * self.unit - self.fn)
-        r = math.hypot(x, y)
-        th = math.atan2(x, y)
+        r = np.hypot(x, y)
+        th = np.arctan2(x, y)
         q = (self.c - (r * self.n / A) ** 2) / self.n
-        phi = math.asin(max(-1.0, min(1.0, q / 2)))
+        phi = np.arcsin(np.clip(q / 2, -1.0, 1.0))
         for _ in range(25):
-            s = math.sin(phi)
-            phi += ((1 - E2 * s * s) ** 2 / (2 * math.cos(phi))) * (
-                q / (1 - E2) - s / (1 - E2 * s * s) + math.log((1 - E * s) / (1 + E * s)) / (2 * E))
-        return math.degrees(th / self.n + self.lon0), math.degrees(phi)
+            s = np.sin(phi)
+            phi += ((1 - E2 * s * s) ** 2 / (2 * np.cos(phi))) * (
+                q / (1 - E2) - s / (1 - E2 * s * s) + np.log((1 - E * s) / (1 + E * s)) / (2 * E))
+        return np.degrees(th / self.n + self.lon0), np.degrees(phi)
 
 
 class WebMercator(object):
     def forward(self, lon, lat):
-        return (math.radians(lon) * 6378137.0,
-                math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) * 6378137.0)
+        return (np.radians(lon) * 6378137.0,
+                np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)) * 6378137.0)
 
     def inverse(self, x, y):
-        return (math.degrees(x / 6378137.0),
-                math.degrees(2 * math.atan(math.exp(y / 6378137.0)) - math.pi / 2))
+        return (np.degrees(x / 6378137.0),
+                np.degrees(2 * np.arctan(np.exp(y / 6378137.0)) - np.pi / 2))
 
 
 ND_NORTH = (48 + 44 / 60.0, 47 + 26 / 60.0, 47.0, -100.5, 600000.0, 0.0)

@@ -34,8 +34,12 @@ def picture(study, key, max_side=900):
     """(rgb uint8, (vmin, vmax), the layer's meta) of a result over the hillshade, markers on."""
     res = results.results_dir(study)
     meta = [m for m in results.available(study) if m["key"] == key][0]
-    fname = dict((k, f) for f, k, _t, _u, _r, _th in results.LAYERS)[key]
-    g = results.read_grid(res, fname)
+    classes = None
+    if key == "hclass":
+        g, classes = results._hazard(study)
+    else:
+        fname = dict((k, f) for f, k, _t, _u, _r, _th in results.LAYERS)[key]
+        g = results.read_grid(res, fname)
     depth = results.read_grid(res, "run.max").z
     hs = _terrain_like(study, g)
     step = max(1, int(math.ceil(max(g.ny, g.nx) / float(max_side))))
@@ -46,7 +50,13 @@ def picture(study, key, max_side=900):
     hs = hs[::step, ::step]
     base = 205 + 50 * (hs - 0.5)
     rgb = np.repeat(np.clip(base, 0, 255)[..., None], 3, axis=2)
-    col = raster.colourise(v, meta["ramp"], meta["min"], meta["max"]).astype(float)
+    if classes is not None:
+        cl = classes[::step, ::step]
+        col = np.zeros(cl.shape + (3,))
+        for k, _d, _v, _p, c, _t in results.HAZARD:
+            col[cl == k] = c
+    else:
+        col = raster.colourise(v, meta["ramp"], meta["min"], meta["max"]).astype(float)
     rgb = np.where(wet[..., None], 0.15 * rgb + 0.85 * col, rgb)
     rgb = np.clip(rgb, 0, 255).astype(np.uint8)
     dx = g.dx * step
@@ -167,6 +177,20 @@ def build(study, run_status=None):
         ("Inflows", inflow_txt),
         ("Rain", rain_txt),
     ]
+    if c.get("dem_source"):
+        items.insert(1, ("Source", c["dem_source"]))
+    if c.get("landcover"):
+        items.append(("Roughness", "Manning's n from NLCD 2021 land cover by class; {:g} where "
+                      "no class".format(c["roughness"])))
+    if c.get("culverts") or c.get("bridges"):
+        items.append(("Structures", "{} culvert(s): {}; {} bridge(s): {}".format(
+            len(c.get("culverts", [])), ", ".join(q["name"] for q in c.get("culverts", []))
+            or "-", len(c.get("bridges", [])), ", ".join(b["name"] for b in c.get("bridges", []))
+            or "-")))
+    ws = c.get("watershed")
+    if ws:
+        items.append(("Watershed", "{:.3g} km2 above the outlet picked{}".format(
+            ws["area_km2"], "; it reaches the DEM's edge" if ws.get("touches_edge") else "")))
     for k, v in items:
         p.text(L, y, k, 8.5, True, MUTED)
         y = p.para(L + 62, y, v, R - L - 62, 8.5, color=INK, leading=1.25) - 1
@@ -204,7 +228,7 @@ def build(study, run_status=None):
     if rec.get("warnings"):
         for wtxt in rec["warnings"]:
             y = p.para(L, y, "Warning: " + str(wtxt), R - L, 8.5, color=RED) - 1
-    p.text(W / 2, 20, "Page 1 of 2", 7.5, color=MUTED, align="center")
+    p.text(W / 2, 20, "Page 1 of 3", 7.5, color=MUTED, align="center")
 
     # page 2
     q = doc.page()
@@ -256,7 +280,43 @@ def build(study, run_status=None):
         y = q.para(L, y - 2, "The DEM is in feet: Boann ran it in metres and the app put the "
                    "outputs back on the DEM's grid. Depths, levels and speeds are in metres.",
                    R - L, 8, color=MUTED)
-    q.text(W / 2, 20, "Page 2 of 2", 7.5, color=MUTED, align="center")
+    q.text(W / 2, 20, "Page 2 of 3", 7.5, color=MUTED, align="center")
+
+    # page 3: hazard classes and the notes the app made writing the model
+    h = doc.page()
+    y = H - 50
+    hz = results.hazard_summary(study)
+    if hz:
+        try:
+            rgb, _meta, _g = picture(study, "hclass")
+            h.text(L, y, "Hazard class (Australian Rainfall and Runoff 2019, H1-H6)", 11, True, INK)
+            _map_box(h, rgb, L, y - 16 - 260, R - L, 260)
+            y = y - 16 - 260 - 22
+        except Exception:
+            h.text(L, y, "Hazard class (Australian Rainfall and Runoff 2019, H1-H6)", 11, True, INK)
+            y -= 18
+        for row in hz:
+            col = tuple(int(row["colour"][i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+            h.rect(L, y - 2, 12, 9, fill=col)
+            h.text(L + 18, y, row["class"], 8.5, True, INK)
+            h.text(L + 44, y, _f(row["area_km2"], 3, " km2"), 8.5, color=INK)
+            y = h.para(L + 120, y, row["meaning"], R - L - 120, 8.5, color=INK) - 2
+        y = h.para(L, y - 4, "Classes use each cell's peak depth, peak speed and peak depth x "
+                   "speed over the whole run. They describe the danger to people, vehicles and "
+                   "buildings; they are not a dam's hazard classification.", R - L, 8,
+                   color=MUTED) - 8
+    notes = []
+    p_notes = os.path.join(study.model, "app_notes.json")
+    if os.path.isfile(p_notes):
+        import json
+        with open(p_notes, encoding="utf-8") as f:
+            notes = json.load(f)
+    if notes:
+        h.text(L, y, "Model notes", 11, True, INK)
+        y -= 14
+        for n in notes[:30]:
+            y = h.para(L, y, "- " + str(n), R - L, 8.5, color=INK) - 1
+    h.text(W / 2, 20, "Page 3 of 3", 7.5, color=MUTED, align="center")
     del run_status
     return doc.bytes()
 

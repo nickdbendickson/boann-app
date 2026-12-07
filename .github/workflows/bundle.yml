@@ -30,6 +30,38 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ] && ! command -v g++ >/dev/null; then
             echo "C:\\mingw64\\bin" >> "$GITHUB_PATH"
           fi
+      - name: Signing certificate (Mac, when the repo has the secrets)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERT_P12" ] || [ -z "$SIGN_ID" ]; then
+            echo "No signing secrets: the Mac app is built unsigned."
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/sign.keychain-db"
+          KCPW="$(openssl rand -hex 16)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          echo "BOANN_SIGN_ID=$SIGN_ID" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER" ]; then
+            echo "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+            echo "BOANN_NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+            echo "BOANN_NOTARY_KEY_ID=$NOTARY_KEY_ID" >> "$GITHUB_ENV"
+            echo "BOANN_NOTARY_ISSUER=$NOTARY_ISSUER" >> "$GITHUB_ENV"
+          fi
       - name: Build
         shell: bash
         run: python tools/build_bundle.py --out dist

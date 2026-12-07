@@ -18,8 +18,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from boann_app import basemap, checks, engine, raster, report, results  # noqa: E402
-from boann_app.study import Study, StudyError, breach_series  # noqa: E402
+from boann_app import basemap, checks, engine, fetch, raster, report, results, watershed  # noqa: E402
+from boann_app.study import Study, StudyError, breach_series, rain_depth_m  # noqa: E402
 
 DATA = os.path.join(HERE, "data")
 
@@ -82,6 +82,41 @@ class RasterTests(unittest.TestCase):
         g = raster.Grid(np.zeros((10, 10)), 0, 0, 1.0)
         c = raster.clip(g, 2.5, 3.0, 6.2, 8.0)
         self.assertEqual((c.nx, c.ny, c.xll, c.yll), (5, 5, 2.0, 3.0))
+
+    def test_geotiff_writer_round_trip(self):
+        g = raster.read_dem(os.path.join(DATA, "small.asc"))
+        g.epsg = 26914
+        g.z[3, 4] = np.nan
+        out = os.path.join(tempfile.mkdtemp(), "w.tif")
+        raster.write_geotiff(out, g)
+        h = raster.read_dem(out)
+        self.assertEqual((h.epsg, h.units, h.dx, h.xll, h.yll), (26914, "m", g.dx, g.xll, g.yll))
+        self.assertTrue(np.isnan(h.z[3, 4]))
+        self.assertLess(np.nanmax(np.abs(h.z - g.z)), 1e-3)
+
+    def test_model_transformation_geotiff(self):
+        """A GeoTIFF placed by ModelTransformation (as the NLCD service sends) reads."""
+        g = raster.read_dem(os.path.join(DATA, "small.asc"))
+        g.epsg = 5070
+        out = os.path.join(tempfile.mkdtemp(), "w.tif")
+        raster.write_geotiff(out, g)
+        b = bytearray(open(out, "rb").read())
+        # turn the scale / tie point tags into a ModelTransformation tag in place
+        import struct
+        n = struct.unpack("<H", b[8:10])[0]
+        for i in range(n):
+            o = 10 + 12 * i
+            tag, typ, cnt, where = struct.unpack("<HHII", b[o:o + 12])
+            if tag == 33550:
+                b[o:o + 2] = struct.pack("<H", 1)          # hide it
+            if tag == 33922:
+                top = g.yll + g.ny * g.dx
+                m = [g.dx, 0, 0, g.xll, 0, -g.dx, 0, top, 0, 0, 0, 0, 0, 0, 0, 1]
+                b += struct.pack("<16d", *m)
+                b[o:o + 12] = struct.pack("<HHII", 34264, 12, 16, len(b) - 128)
+        open(out, "wb").write(bytes(b))
+        h = raster.read_dem(out)
+        self.assertEqual((h.dx, h.xll, h.yll), (g.dx, g.xll, g.yll))
 
     def test_png(self):
         b = raster.terrain_png(raster.read_dem(os.path.join(DATA, "small.asc")))
@@ -189,6 +224,84 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(float(bdy[4].split()[0]), 80 / 4.0)       # per unit width
         self.assertIn("a_b,", open(os.path.join(s.model, "points.csv")).read())
 
+    def test_rain_depth(self):
+        self.assertAlmostEqual(rain_depth_m([[0, 50], [1, 50], [1.01, 0]], 2), 0.05025)
+        self.assertAlmostEqual(rain_depth_m([[0, 10], [4, 10]], 2), 0.02)
+        self.assertEqual(rain_depth_m(None, 2), 0.0)
+
+    def test_structures_written_and_checked(self):
+        x0, y0 = self.src
+        s = self.study(culverts=[{"name": "c 1", "x1": x0 + 200, "y1": y0, "x2": x0 + 220,
+                                  "y2": y0, "shape": "box", "span": 2, "rise": 1.5,
+                                  "barrels": 2}],
+                       bridges=[{"name": "b1", "x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300,
+                                 "y2": y0 + 40, "low_chord": 401.0, "deck_top": 403.0,
+                                 "piers": 2}])
+        case = s.write_model()
+        text = open(case).read()
+        self.assertIn('culverts = "culverts.txt"', text)
+        self.assertIn('bridges = "bridges.txt"', text)
+        cl = open(os.path.join(s.model, "culverts.txt")).read().splitlines()[1].split()
+        self.assertEqual(cl[0], "c_1")
+        self.assertIn("shape=box", cl)
+        self.assertIn("barrels=2", cl)
+        self.assertTrue(any(t.startswith("inv_up=") for t in cl))
+        bl = open(os.path.join(s.model, "bridges.txt")).read()
+        self.assertIn("low_chord=401", bl)
+        self.assertIn("piers=2", bl)
+        notes = json.load(open(os.path.join(s.model, "app_notes.json")))
+        self.assertTrue(any("invert" in n for n in notes))
+        f, _ = checks.run_checks(s)
+        self.assertFalse(checks.blocking(f), f)
+        s.update({"preset": "final"})                     # fv: culverts yes, bridges no
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("Bridges run on the acc" in t for t in stop), stop)
+        self.assertFalse(any("Culverts run" in t for t in stop))
+        s.update({"solver": "dg2"})
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("Culverts run" in t for t in stop), stop)
+        self.assertRaises(StudyError, s.update, {"bridges": [{"x1": 0, "y1": 0, "x2": 1, "y2": 1,
+                                                              "deck_top": 1, "low_chord": 2}]})
+        self.assertRaises(StudyError, s.update, {"culverts": [{"x1": 0, "y1": 0, "x2": 1,
+                                                               "y2": 1, "shape": "oval"}]})
+
+    def test_watershed(self):
+        """A valley draining east: the watershed above a point on the channel holds the valley
+        upstream and not the land downstream; rain checks warn when the area cuts it."""
+        g = raster.read_asc(self.dem)
+        ny, nx = g.ny, g.nx
+        x_out = g.xll + 0.6 * nx * g.dx
+        # the channel's row at that column
+        c = int(0.6 * nx)
+        r = int(np.argmin(g.z[:, c]))
+        y_out = g.yll + (ny - r - 0.5) * g.dx
+        w = watershed.find(g, x_out, y_out)
+        self.assertTrue(w["touches_edge"])                 # the valley runs out of the DEM west
+        self.assertLess(w["bbox"][2], x_out + 0.1 * nx * g.dx)   # the meander curls back a bit
+        self.assertLess(w["area_km2"], nx * ny * g.dx ** 2 / 1e6 * 0.75)
+        self.assertGreater(w["area_km2"], nx * ny * g.dx ** 2 / 1e6 * 0.3)
+        s = self.study(rain=[[0, 20], [1, 20]], area=[x_out - 100, g.yll, g.xll + nx * g.dx,
+                                                      g.yll + ny * g.dx])
+        s.cfg["watershed"] = {k: w[k] for k in ("outlet", "area_km2", "bbox", "touches_edge")}
+        f, _ = checks.run_checks(s)
+        self.assertTrue(any("cuts through the watershed" in t for lv, t in f), f)
+        s.cfg["area"] = None
+        f, _ = checks.run_checks(s)
+        self.assertTrue(any("holds the" in t for lv, t in f), f)
+
+    def test_hazard_classes(self):
+        d = np.array([0.01, 0.2, 0.4, 1.0, 1.5, 3.0, 5.0, 0.2])
+        v = np.array([0.0, 0.5, 0.5, 0.3, 0.5, 1.0, 1.0, 3.0])
+        self.assertEqual(results.hazard_classes(d, v, None).tolist(), [0, 1, 2, 3, 4, 5, 6, 5])
+
+    def test_nlcd_table(self):
+        classes = np.array([[11, 82], [0, 41]], dtype=np.uint8)
+        n = fetch.n_grid(classes, {11: 0.035, 82: 0.04, 41: 0.12}, 0.05)
+        self.assertEqual(n.tolist(), [[0.035, 0.04], [0.05, 0.12]])
+        s = self.study(landcover=True, n_table={"82": 0.06})
+        self.assertEqual(s.n_table()[82], 0.06)
+        self.assertRaises(StudyError, s.update, {"n_table": {"82": 5}})
+
     def test_unknown_setting_refused(self):
         s = Study(os.path.join(self.tmp, "x"))
         self.assertRaises(StudyError, s.update, {"nope": 1})
@@ -228,7 +341,7 @@ class EngineTests(unittest.TestCase):
             st = run.status()
             self.assertEqual(st["state"], "done", st["log"])
             keys = [m["key"] for m in results.available(s)]
-            self.assertEqual(keys, ["depth", "speed", "hazard", "arrival", "wse"])
+            self.assertEqual(keys, ["depth", "speed", "hclass", "hazard", "arrival", "wse"])
             depth = [m for m in results.available(s) if m["key"] == "depth"][0]
             self.assertGreater(depth["peak"], 0.1)
             self.assertLess(abs(results.mass(s)["error_pct"]), 0.01)
@@ -237,7 +350,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(results.record(s)["crs"]["epsg"], 26914)
             pdf = report.build(s)
             self.assertTrue(pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF"))
-            self.assertIn(b"/Count 2", pdf)
+            self.assertIn(b"/Count 3", pdf)
         finally:
             if old is not None:
                 os.environ["HOME"] = old
@@ -281,6 +394,23 @@ class EngineTests(unittest.TestCase):
         finally:
             if old is not None:
                 os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(os.environ.get("BOANN_APP_NET"), "set BOANN_APP_NET=1 to test the USGS "
+                     "3DEP and NLCD downloads")
+class NetTests(unittest.TestCase):
+    def test_3dep_and_nlcd(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            out = os.path.join(tmp, "d.tif")
+            g = fetch.dem_3dep(-97.03, 46.85, 1.0, 10, out)
+            self.assertEqual((g.epsg, g.nx, g.ny), (26914, 100, 100))
+            self.assertTrue(np.isfinite(g.z).all())
+            h = raster.read_dem(out)
+            c = fetch.nlcd_classes(h, h.epsg)
+            self.assertTrue((c > 0).mean() > 0.95)
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -349,7 +479,7 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, BasemapTests, StudyTests, EngineTests, ServerTests):
+    for case in (RasterTests, BasemapTests, StudyTests, EngineTests, NetTests, ServerTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)
