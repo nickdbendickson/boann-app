@@ -1,0 +1,356 @@
+"""The app's local web server: the page in web/ and a small JSON API over study.py, checks.py,
+engine.py and results.py. It listens on 127.0.0.1 only, and every API call must carry the
+session cookie the opening link set (SameSite=Strict), so no other web page can drive it.
+"""
+import http.cookies
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import checks, engine, raster, results
+from .study import PRESETS, Study, StudyError, breach_series, safe_name
+from .version import APP_VERSION
+
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+ID = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
+FILE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+
+
+class App(object):
+    def __init__(self, workspace):
+        self.workspace = os.path.abspath(workspace)
+        os.makedirs(self.workspace, exist_ok=True)
+        self.token = secrets.token_urlsafe(24)
+        self.runs = {}
+        self.lock = threading.Lock()
+        self._studies = {}
+
+    def study(self, sid):
+        if not ID.match(sid or ""):
+            raise StudyError("bad study id")
+        folder = os.path.join(self.workspace, sid)
+        if not os.path.isfile(os.path.join(folder, "study.json")):
+            raise LookupError("no such study")
+        s = self._studies.get(sid)
+        if s is None:
+            s = self._studies[sid] = Study(folder)
+        return s
+
+    def list_studies(self):
+        out = []
+        for n in sorted(os.listdir(self.workspace)):
+            p = os.path.join(self.workspace, n, "study.json")
+            if ID.match(n) and os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        cfg = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                has = os.path.isfile(os.path.join(self.workspace, n, "model", "results",
+                                                  "run.max"))
+                out.append({"id": n, "name": cfg.get("name", n), "results": has,
+                            "modified": os.path.getmtime(p)})
+        out.sort(key=lambda s: -s["modified"])
+        return out
+
+    def new_study(self, name):
+        base = safe_name(name, "study").lower()
+        sid, k = base, 1
+        while os.path.exists(os.path.join(self.workspace, sid)):
+            k += 1
+            sid = "{}-{}".format(base, k)
+        s = Study(os.path.join(self.workspace, sid))
+        s.cfg["name"] = str(name or sid)[:120]
+        s.save()
+        self._studies[sid] = s
+        return sid
+
+    def dem_info(self, s):
+        if not s.cfg.get("dem"):
+            return None
+        try:
+            g = s.source_dem()
+        except (StudyError, raster.RasterError, OSError) as e:
+            return {"error": str(e)}
+        return {"file": os.path.basename(s.cfg["dem"]), "bounds": list(g.bounds), "dx": g.dx,
+                "rows": g.ny, "cols": g.nx, "epsg": g.epsg, "units": g.units}
+
+    def study_json(self, sid):
+        s = self.study(sid)
+        run = self.runs.get(sid)
+        return {"id": sid, "cfg": s.cfg, "dem": self.dem_info(s), "solver": s.solver,
+                "cell": s.cell if s.cfg.get("dem") and not (self.dem_info(s) or {}).get("error")
+                else None,
+                "presets": PRESETS, "running": bool(run and run.state in ("running", "starting",
+                                                                          "cancelling"))}
+
+    def start_run(self, sid):
+        with self.lock:
+            for other, r in self.runs.items():
+                if r.state in ("running", "starting", "cancelling"):
+                    raise StudyError("a run is already going (study {}); wait or cancel it"
+                                     .format(other))
+            s = self.study(sid)
+            findings, summary = checks.run_checks(s)
+            stop = checks.blocking(findings)
+            if stop:
+                raise StudyError("fix these first: " + " ".join(stop))
+            s.clear_results()
+            case = s.write_model()
+            self.runs[sid] = engine.Run(case, s.solver, summary.get("cells"))
+            return self.runs[sid].status()
+
+
+def _json_default(o):
+    try:
+        import numpy as np
+        if isinstance(o, np.generic):
+            return o.item()
+    except ImportError:
+        pass
+    return str(o)
+
+
+class Handler(BaseHTTPRequestHandler):
+    app = None
+    server_version = "BoannApp/" + APP_VERSION
+
+    def log_message(self, fmt, *args):         # quiet
+        pass
+
+    # ------------------------------------------------------------ plumbing
+
+    def _send(self, code, body, ctype="application/json", headers=None):
+        if not isinstance(body, (bytes, bytearray)):
+            body = json.dumps(body, default=_json_default).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                         "style-src 'self' 'unsafe-inline'")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost")
+
+    def _authed(self):
+        c = http.cookies.SimpleCookie(self.headers.get("Cookie") or "")
+        m = c.get("boann_app")
+        return bool(m) and secrets.compare_digest(m.value, self.app.token)
+
+    def _body_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 5_000_000:
+            raise StudyError("request too large")
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            raise StudyError("the request is not JSON")
+
+    def _route(self, method):
+        if not self._host_ok():
+            return self._send(403, {"error": "forbidden host"})
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        q = dict(urllib.parse.parse_qsl(url.query))
+        if method == "GET" and not path.startswith("/api/"):
+            if path == "/":
+                hdr = {}
+                if q.get("t") and secrets.compare_digest(q["t"], self.app.token):
+                    hdr["Set-Cookie"] = ("boann_app={}; HttpOnly; SameSite=Strict; Path=/"
+                                         .format(self.app.token))
+                    # drop the token from the address bar
+                    return self._send(302, b"", "text/plain", dict(hdr, Location="/"))
+                if not self._authed():
+                    return self._send(403, b"Open the app from the link boann-app printed.",
+                                      "text/plain")
+                return self._static("index.html")
+            return self._static(path.lstrip("/"))
+        if not self._authed():
+            return self._send(403, {"error": "not signed in; open the link boann-app printed"})
+        try:
+            return self._api(method, path, q)
+        except LookupError as e:
+            return self._send(404, {"error": str(e)})
+        except (StudyError, raster.RasterError, ValueError) as e:
+            return self._send(400, {"error": str(e)})
+        except Exception as e:                  # report, keep serving
+            import traceback
+            traceback.print_exc()
+            return self._send(500, {"error": "{}: {}".format(type(e).__name__, e)})
+
+    def _static(self, rel):
+        if not FILE.match(os.path.basename(rel)) or ".." in rel:
+            return self._send(404, b"not found", "text/plain")
+        p = os.path.join(WEB, rel)
+        if not os.path.isfile(p):
+            return self._send(404, b"not found", "text/plain")
+        with open(p, "rb") as f:
+            body = f.read()
+        ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith("javascript"):
+            ctype += "; charset=utf-8"
+        return self._send(200, body, ctype)
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    # ------------------------------------------------------------ the API
+
+    def _api(self, method, path, q):
+        a = self.app
+        parts = [urllib.parse.unquote(p) for p in path.split("/")[2:]]
+        if parts == ["info"] and method == "GET":
+            d = engine.info()
+            d["app"] = APP_VERSION
+            d["workspace"] = a.workspace
+            return self._send(200, d)
+        if parts == ["breach"] and method == "POST":
+            b = self._body_json()
+            return self._send(200, {"series": breach_series(b.get("peak"), b.get("tp"),
+                                                            b.get("duration"),
+                                                            b.get("base", 0.0))})
+        if parts == ["studies"]:
+            if method == "GET":
+                return self._send(200, a.list_studies())
+            b = self._body_json()
+            return self._send(200, {"id": a.new_study(b.get("name") or "New study")})
+        if len(parts) < 2 or parts[0] != "study":
+            raise LookupError("no such API call")
+        sid, rest = parts[1], parts[2:]
+        s = a.study(sid)
+        if not rest:
+            if method == "POST":
+                if a.runs.get(sid) and a.runs[sid].state == "running":
+                    raise StudyError("the study is running; cancel the run to change it")
+                s.update(self._body_json())
+                s.save()
+            return self._send(200, a.study_json(sid))
+        what = rest[0]
+        if what == "dem" and method == "POST":
+            return self._dem(s, sid)
+        if what == "terrain.png":
+            g = s.source_dem()
+            return self._send(200, raster.terrain_png(g), "image/png")
+        if what == "checks":
+            findings, summary = checks.run_checks(s)
+            return self._send(200, {"findings": [{"level": l, "text": t} for l, t in findings],
+                                    "summary": summary})
+        if what == "run":
+            if method == "POST":
+                return self._send(200, a.start_run(sid))
+            r = a.runs.get(sid)
+            return self._send(200, r.status() if r else {"state": "idle"})
+        if what == "cancel" and method == "POST":
+            r = a.runs.get(sid)
+            if r:
+                r.cancel()
+            return self._send(200, r.status() if r else {"state": "idle"})
+        if what == "case.toml":
+            p = os.path.join(s.model, "case.toml")
+            if not os.path.isfile(p):
+                case = s.write_model()
+                p = case
+            with open(p, "rb") as f:
+                return self._send(200, f.read(), "text/plain; charset=utf-8")
+        if what == "results":
+            return self._send(200, {"layers": results.available(s), "mass": results.mass(s),
+                                    "record": results.record(s), "files": results.files(s),
+                                    "gauges": results.gauges(s), "folder": s.folder})
+        if what == "layer" and len(rest) == 2:
+            key = rest[1].replace(".png", "")
+            return self._send(200, results.layer_png(s, key), "image/png")
+        if what == "value":
+            return self._send(200, results.value_at(s, float(q["x"]), float(q["y"])))
+        if what == "file" and len(rest) == 2 and FILE.match(rest[1]):
+            p = os.path.join(results.results_dir(s), rest[1])
+            if not os.path.isfile(p):
+                raise LookupError("no such file")
+            with open(p, "rb") as f:
+                body = f.read()
+            return self._send(200, body, "application/octet-stream",
+                              {"Content-Disposition": 'attachment; filename="{}"'.format(rest[1])})
+        raise LookupError("no such API call")
+
+    def _dem(self, s, sid):
+        """A DEM by upload (the file's bytes, name in X-Filename) or by path ({"path": ...})."""
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.startswith("application/json"):
+            p = self._body_json().get("path") or ""
+            p = os.path.abspath(os.path.expanduser(p.strip().strip('"')))
+            if not os.path.isfile(p):
+                raise StudyError("no file at {}".format(p))
+            target = p
+        else:
+            name = os.path.basename(urllib.parse.unquote(self.headers.get("X-Filename") or ""))
+            stem, ext = os.path.splitext(name)
+            ext = ext.lower()
+            if ext not in (".tif", ".tiff", ".asc", ".prj"):
+                raise StudyError("the DEM must be a .tif or .asc file")
+            inputs = os.path.join(s.folder, "inputs")
+            os.makedirs(inputs, exist_ok=True)
+            target = os.path.join(inputs, safe_name(stem, "dem") + ext)
+            n = int(self.headers.get("Content-Length") or 0)
+            with open(target + ".part", "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            os.replace(target + ".part", target)
+            if ext == ".prj":                       # a .prj beside an uploaded .asc
+                return self._send(200, a_json(self.app, sid))
+        try:
+            g = raster.read_dem(target)
+        except raster.RasterError as e:
+            raise StudyError(str(e))
+        s.update({"dem": target, "area": None, "inflows": [], "gauges": []})
+        s.save()
+        del g
+        return self._send(200, self.app.study_json(sid))
+
+
+def a_json(app, sid):
+    return app.study_json(sid)
+
+
+def serve(workspace, port=0, open_browser=True):
+    app = App(workspace)
+    Handler.app = app
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd.daemon_threads = True
+    url = "http://127.0.0.1:{}/?t={}".format(httpd.server_address[1], app.token)
+    print("Boann app {} - studies in {}".format(APP_VERSION, app.workspace))
+    print("Open: " + url)
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for r in app.runs.values():
+            r.cancel()
+        httpd.server_close()
+    return 0

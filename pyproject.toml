@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boann-app"
+dynamic = ["version"]
+description = "Boann app: set up, check, run and look at Boann 2-D flood studies in the web browser"
+requires-python = ">=3.9"
+# Boann itself (the boann repo) is installed beside it, or found through BOANN_HOME
+dependencies = ["numpy"]
+
+[project.scripts]
+boann-app = "boann_app.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "boann_app.version.APP_VERSION"}
+
+[tool.setuptools.packages.find]
+include = ["boann_app*"]
+
+[tool.setuptools.package-data]
+"boann_app" = ["web/*"]

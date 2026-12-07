@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boann</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">Boann <span id="appver" class="muted"></span></div>
+  <div id="device" class="muted small"></div>
+</header>
+<div class="banner">For planning and screening. Results are not an official hazard classification and depend on the inputs you give.</div>
+<div class="layout">
+  <aside id="side">
+    <div class="side-head">
+      <h2>Studies</h2>
+      <button id="newStudy" class="primary small">New study</button>
+    </div>
+    <ul id="studies"></ul>
+    <div class="muted small" id="workspace"></div>
+  </aside>
+
+  <main id="main">
+    <div id="empty" class="empty">
+      <h1>Flood studies with Boann</h1>
+      <p>Start a new study, pick a terrain model (DEM), add the water, check, and run.</p>
+      <ol>
+        <li><b>Terrain</b>: a GeoTIFF or ASCII grid in metres (for example UTM).</li>
+        <li><b>Area and accuracy</b>: draw the area to model and pick Screen, Everyday or Final.</li>
+        <li><b>Water</b>: a dam breach, a flow hydrograph, or rain.</li>
+        <li><b>Check and run</b>: the app checks the setup before it runs.</li>
+        <li><b>Results</b>: peak depth, speed, arrival time, gauges, and files to take away.</li>
+      </ol>
+    </div>
+
+    <div id="studyView" hidden>
+      <div class="title-row">
+        <input id="studyName" class="title-input" aria-label="Study name">
+        <span id="saveState" class="muted small"></span>
+      </div>
+      <nav class="steps" id="steps">
+        <button data-step="terrain">1 Terrain</button>
+        <button data-step="area">2 Area and accuracy</button>
+        <button data-step="water">3 Water</button>
+        <button data-step="gauges">4 Gauges</button>
+        <button data-step="run">5 Check and run</button>
+        <button data-step="results">6 Results</button>
+      </nav>
+      <div class="work">
+        <section class="panel" id="panel">
+          <!-- terrain -->
+          <div class="step" data-step="terrain">
+            <h3>Terrain (DEM)</h3>
+            <p class="muted">A GeoTIFF (.tif) or ESRI ASCII grid (.asc), projected in metres. Bare-earth LiDAR is best.</p>
+            <label class="file">Upload a DEM <input type="file" id="demFile" accept=".tif,.tiff,.asc"></label>
+            <div class="or">or use a file on this computer</div>
+            <div class="row"><input id="demPath" placeholder="/path/to/dem.tif"><button id="demPathBtn">Use</button></div>
+            <div id="demInfo" class="info"></div>
+          </div>
+          <!-- area -->
+          <div class="step" data-step="area">
+            <h3>Area and accuracy</h3>
+            <p class="muted">Drag on the map to draw the area to model (leave it to use the whole DEM). Include the valley well past where the water could go.</p>
+            <div class="row"><button id="drawArea">Draw the area</button><button id="clearArea">Use the whole DEM</button></div>
+            <h4>Accuracy</h4>
+            <div id="presets" class="presets"></div>
+            <div class="grid2">
+              <label>Run length (hours)<input id="hours" type="number" min="0.1" step="any"></label>
+              <label>Manning's n <input id="roughness" type="number" min="0.01" max="0.25" step="0.005"></label>
+            </div>
+            <details>
+              <summary>Advanced</summary>
+              <div class="grid2">
+                <label>Cell size (m) <input id="cell" type="number" min="0.5" step="any" placeholder="from the accuracy setting"></label>
+                <label>Solver
+                  <select id="solver">
+                    <option value="">from the accuracy setting</option>
+                    <option value="acc">acc - local inertial</option>
+                    <option value="fv">fv - finite volume (FV1)</option>
+                    <option value="nit">nit - sub-grid local inertial</option>
+                    <option value="fv2">fv2 - second-order FV (second opinion)</option>
+                    <option value="dg2">dg2 - discontinuous Galerkin (second opinion)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="edges">Water leaves the model at:
+                <label><input type="checkbox" data-edge="N"> North</label>
+                <label><input type="checkbox" data-edge="S"> South</label>
+                <label><input type="checkbox" data-edge="E"> East</label>
+                <label><input type="checkbox" data-edge="W"> West</label>
+              </div>
+            </details>
+            <div id="cellNote" class="info"></div>
+          </div>
+          <!-- water -->
+          <div class="step" data-step="water">
+            <h3>Water</h3>
+            <p class="muted">Put each inflow where the water enters: for a dam breach, just downstream of the dam on the valley floor.</p>
+            <div class="row"><button id="addBreach">Add a dam breach</button><button id="addHydro">Add a flow hydrograph</button></div>
+            <div id="inflows"></div>
+            <h4>Rain on the whole area</h4>
+            <div class="row">
+              <label class="inline"><input type="checkbox" id="rainOn"> Rain</label>
+            </div>
+            <div id="rainBox" hidden>
+              <div class="grid2">
+                <label>Total depth (mm)<input id="rainDepth" type="number" min="0" step="any"></label>
+                <label>Over (hours)<input id="rainHours" type="number" min="0.1" step="any"></label>
+              </div>
+              <details><summary>Or a rain series (hour, mm/h per line)</summary><textarea id="rainSeries" rows="5"></textarea></details>
+            </div>
+          </div>
+          <!-- gauges -->
+          <div class="step" data-step="gauges">
+            <h3>Gauges</h3>
+            <p class="muted">Optional. Click the map to put a gauge where you want the depth and speed over time (a town, a road crossing).</p>
+            <button id="placeGauge">Place a gauge</button>
+            <div id="gaugeList"></div>
+          </div>
+          <!-- run -->
+          <div class="step" data-step="run">
+            <h3>Check and run</h3>
+            <button id="recheck">Check again</button>
+            <ul id="findings" class="findings"></ul>
+            <div class="row"><button id="runBtn" class="primary">Run</button><button id="cancelBtn" hidden>Cancel</button><a id="caseLink" class="small" target="_blank">View the Boann case file</a></div>
+            <div id="progress" hidden>
+              <div class="bar"><div id="barFill"></div></div>
+              <div id="progText" class="small"></div>
+              <div id="liveChart" class="chart"></div>
+              <details><summary>Log</summary><pre id="log"></pre></details>
+            </div>
+          </div>
+          <!-- results -->
+          <div class="step" data-step="results">
+            <h3>Results</h3>
+            <div id="noResults" class="muted">No results yet. Run the study first.</div>
+            <div id="resBox" hidden>
+              <div id="layerBtns" class="layer-btns"></div>
+              <div id="legend" class="legend"></div>
+              <p class="muted small">Click the map to read the values at a point.</p>
+              <div id="pointVals" class="info"></div>
+              <h4>Volume check</h4>
+              <div id="massBox" class="info"></div>
+              <div id="massChart" class="chart"></div>
+              <div id="gaugeCharts"></div>
+              <h4>Run record</h4>
+              <div id="recordBox" class="info small"></div>
+              <h4>Files</h4>
+              <p class="muted small">GeoTIFFs open in QGIS or ArcGIS. The folder: <code id="resFolder"></code></p>
+              <ul id="files" class="files"></ul>
+            </div>
+          </div>
+        </section>
+        <section class="mapwrap">
+          <canvas id="map"></canvas>
+          <div id="mapHint" class="map-hint"></div>
+          <div class="map-tools">
+            <button id="zoomIn" title="Zoom in">+</button>
+            <button id="zoomOut" title="Zoom out">-</button>
+            <button id="zoomFit" title="Fit">Fit</button>
+          </div>
+          <div id="coords" class="coords small"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h3 id="dlgTitle"></h3>
+    <div id="dlgBody"></div>
+    <div class="row right"><button value="cancel">Cancel</button><button value="ok" class="primary" id="dlgOk">OK</button></div>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>
