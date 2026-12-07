@@ -62,9 +62,9 @@ DEFAULT_INLET = {"box": "box_wingwall_30_75", "pipe": "pipe_concrete_square_head
 NH, NT = 96, 48               # rating-table nodes: headwater, tailwater (square-root spaced)
 NQ = 400                      # flows the table is solved at before inverting
 STEP_SEGMENTS = 16            # backwater profile segments along the barrel
-BLOCK = 21                    # reals per culvert in the kernel's culvert block
-N_STATE = 6                   # state words per culvert: Q, eta_in, eta_out, |Q|max, eta_in max,
-                              # eta_out max
+BLOCK = 24                    # reals per culvert in the kernel's culvert block
+N_STATE = 7                   # state words per culvert: Q, eta_in, eta_out, |Q|max, eta_in max,
+                              # eta_out max, blocked (0 open, 1 blocked; 10.12.0)
 PATCH_TRIES = 3               # cells a patch may step outward to find bed below the soffit
 
 
@@ -167,7 +167,8 @@ class Culvert:
     """A culvert as the deck gives it. Lengths and levels in metres, map coordinates."""
 
     def __init__(self, name, x_up, y_up, x_dn, y_dn, shape, span, rise, inv_up, inv_dn,
-                 barrels=1, length=None, n=0.013, ke=None, inlet=None, wall=0.15):
+                 barrels=1, length=None, n=0.013, ke=None, inlet=None, wall=0.15, br=None,
+                 tr=None, bm=None):
         self.name = str(name)
         self.up = (float(x_up), float(y_up))
         self.dn = (float(x_dn), float(y_dn))
@@ -189,6 +190,48 @@ class Culvert:
                 self.name, self.inlet, ", ".join(sorted(INLETS))))
         self.ke = float(ke) if ke is not None else INLETS[self.inlet][6]
         self.wall = float(wall)
+        # blockage scenario (10.12.0): None = the deck's culvert_blockage / _trigger words
+        self.br = None if br is None else float(br)
+        self.tr = None if tr is None else float(tr)
+        self.bm = None if bm is None else str(bm).lower()
+        if self.bm is not None and self.bm not in BLOCKAGE_METHODS:
+            raise CulvertError("{}: bm (blockage method) must be area or energy".format(self.name))
+        self.inlet_open = 1.0            # an entrance-blocked culvert's open share (ELM, inlet)
+        if self.br is not None and not 0.0 <= self.br < 1.0:
+            raise CulvertError("{}: br (blockage ratio) must be in [0, 1)".format(self.name))
+        if self.tr is not None and self.tr < 0.0:
+            raise CulvertError("{}: tr (blockage trigger) must be 0 or more".format(self.name))
+
+    def blocked(self, br, method="area"):
+        """The culvert with blockage ratio br (blocked share of the area).
+
+        'area', the reduced-area method for bottom-up blockage (sediment on the floor, the whole
+        barrel; Ollett et al. 2017): rise (1 - br), both inverts raised by br x rise, everything
+        else the same. A pipe stays a pipe of the reduced diameter (sitting on the sediment): the
+        HDS-5 inlet equations have no silted-pipe form.
+
+        'energy', the energy-loss method for blockage at the entrance (debris; the barrel stays
+        clear): outlet control takes the blocked entrance loss of Ollett et al. (2017) Eq. 10,
+        the same as Sellevold et al. (2023) Eq. 6,
+            k'e = ((1 + sqrt(ke)) / (1 - br) - 1)^2     (on the full barrel's velocity),
+        a thin orifice in front of the inlet. Inlet control has no energy form (Ollett et al.):
+        it takes the reduced-area discharge ratio Qb / Q = 1 - br at the same headwater
+        (Sellevold et al. Eq. 8), i.e. the open inlet's headwater for Q / (1 - br). Sellevold et
+        al. measured k'e below this for bevelled and socket inlets (up to 124 % over), so the
+        method leans conservative."""
+        if method == "energy":
+            ke = ((1.0 + math.sqrt(self.ke)) / (1.0 - br) - 1.0) ** 2
+            c = Culvert(self.name, self.up[0], self.up[1], self.dn[0], self.dn[1], self.shape,
+                        self.span, self.rise, self.inv_up, self.inv_dn, self.barrels,
+                        self.length, self.n, ke, self.inlet, self.wall)
+            c.inlet_open = 1.0 - br
+            return c
+        s = br * self.rise
+        c = Culvert(self.name, self.up[0], self.up[1], self.dn[0], self.dn[1], self.shape,
+                    self.span if self.shape == "box" else self.span * (1.0 - br),
+                    self.rise * (1.0 - br), self.inv_up + s, self.inv_dn + s, self.barrels,
+                    self.length, self.n, self.ke, self.inlet, self.wall)
+        return c
 
     @property
     def width(self):
@@ -201,7 +244,7 @@ class Culvert:
         form, K, M, c, Y, Ks, _ke = INLETS[self.inlet]
         sec = self.sec
         D = sec.D
-        Q = np.asarray(Q, float)
+        Q = np.asarray(Q, float) / self.inlet_open
         X = KU * Q / (sec.A_full * math.sqrt(D))
         if form == 1:
             dc = critical_depth(sec, Q)
@@ -293,18 +336,19 @@ class Culvert:
         """A flow the culvert cannot reach at headwater depth hw: orifice flow x 2."""
         return 2.0 * self.barrels * self.sec.A_full * math.sqrt(2.0 * G * max(hw, 1e-6)) + 1e-6
 
-    def rating_table(self, hwmax, dhmax, reverse=False, nh=NH, nt=NT, iters=32):
+    def rating_table(self, hwmax, dhmax, reverse=False, nh=NH, nt=NT, iters=32, shift=0.0):
         """Q[nh, nt] (m3/s, all barrels) at headwater depth hw_i = hwmax*(i/(nh-1))^2 above the
         upstream invert and head difference dh_j = dhmax*(j/(nt-1))^2 between the two ends'
         water levels (of the flow direction); tailwater depth tw = max(hw + drop - dh, 0).
         Every node is solved by bisection on Q (float64, all nodes at once). Near equal levels Q
         grows as sqrt(dh), so the kernels interpolate Q^2, close to linear in both node
-        coordinates."""
+        coordinates. shift: the nodes' headwater is measured from an invert this much lower than
+        this culvert's own (a blocked culvert's table on the open culvert's axes, 10.12.0)."""
         drop = (self.inv_up - self.inv_dn) * (-1.0 if reverse else 1.0)
         hw = hwmax * (np.arange(nh) / (nh - 1.0)) ** 2
         dh = dhmax * (np.arange(nt) / (nt - 1.0)) ** 2
         HW, DH = np.meshgrid(hw, dh, indexing="ij")
-        hwf = HW.ravel()
+        hwf = HW.ravel() - shift
         twf = np.maximum(hwf + drop - DH.ravel(), 0.0)
         lo = np.zeros_like(hwf)
         hi = 2.0 * self.barrels * self.sec.A_full * np.sqrt(2.0 * G * np.maximum(hwf, 1e-6)) + 1e-6
@@ -322,7 +366,8 @@ class Culvert:
 # -- the deck's culvert file -----------------------------------------------------------------------
 
 REQUIRED = ("shape", "span", "rise", "inv_up", "inv_dn")
-OPTIONAL = ("barrels", "length", "n", "ke", "inlet", "wall")
+OPTIONAL = ("barrels", "length", "n", "ke", "inlet", "wall", "br", "tr", "bm")
+BLOCKAGE_METHODS = ("area", "energy")
 
 
 def read_culverts(path):
@@ -330,8 +375,10 @@ def read_culverts(path):
         name x_up y_up x_dn y_dn key=value ...
     keys shape (box|pipe), span, rise, inv_up, inv_dn (m) required; barrels, length (m; default
     the distance between the ends), n (barrel Manning, 0.013), ke (entrance loss; default by
-    inlet type), inlet (HDS-5 inlet type), wall (m between barrels, 0.15) optional. '#' starts a
-    comment. Upstream end first."""
+    inlet type), inlet (HDS-5 inlet type), wall (m between barrels, 0.15), br (blockage ratio,
+    0 to below 1), tr (blockage trigger, headwater / rise) and bm (blockage method, area or
+    energy) optional. '#' starts a comment.
+    Upstream end first."""
     out = []
     with open(path) as f:
         for k, raw in enumerate(f, 1):
@@ -360,7 +407,7 @@ def read_culverts(path):
                 raise CulvertError("{}: missing {}".format(where, ", ".join(miss)))
             args = {}
             for key, val in kv.items():
-                if key in ("shape", "inlet"):
+                if key in ("shape", "inlet", "bm"):
                     args[key] = val.lower()
                 elif key == "barrels":
                     args[key] = int(val)
@@ -467,7 +514,7 @@ class Settings:
     """The .par's culvert keys."""
 
     def __init__(self, coupling="patch", relax=10.0, drawcap=0.5, eqcap=0.0, depth=0.0,
-                 sense=-1.0):
+                 sense=-1.0, blockage=0.0, trigger=0.0, method="area"):
         if coupling not in ("patch", "cell"):
             raise CulvertError("culvert_coupling must be patch or cell, not {!r}".format(coupling))
         if not relax >= 0.0:
@@ -476,6 +523,16 @@ class Settings:
             raise CulvertError("culvert_drawcap must be in (0, 1]")
         if not eqcap >= 0.0:
             raise CulvertError("culvert_eqcap must be 0 (off) or more")
+        if not 0.0 <= blockage < 1.0:
+            raise CulvertError("culvert_blockage must be in [0, 1)")
+        if not trigger >= 0.0:
+            raise CulvertError("culvert_blockage_trigger must be 0 or more")
+        if method not in BLOCKAGE_METHODS:
+            raise CulvertError("culvert_blockage_method must be area or energy, not {!r}"
+                               .format(method))
+        self.method = method             # ... and method (area: sediment; energy: entrance)
+        self.blockage = float(blockage)  # every culvert's blockage ratio unless its line has br
+        self.trigger = float(trigger)    # ... and trigger (headwater / rise; 0: from the start)
         self.coupling = coupling
         self.relax = float(relax)
         self.drawcap = float(drawcap)
@@ -492,6 +549,13 @@ class Settings:
     def depth_for(self, c):
         return c.rise if self.depth < 0.0 else self.depth
 
+    def blockage_for(self, c):
+        """(blockage ratio, trigger headwater above the upstream invert in m, method) for
+        culvert c"""
+        br = self.blockage if c.br is None else c.br
+        tr = self.trigger if c.tr is None else c.tr
+        return br, tr * c.rise, (self.method if c.bm is None else c.bm)
+
     @classmethod
     def from_par(cls, par):
         def num(key, d):
@@ -504,9 +568,12 @@ class Settings:
                 raise CulvertError("the .par value of {} ({!r}) is not a number".format(key, v))
         cp = par.get("culvert_coupling")
         cp = "patch" if cp is None or cp is True else str(cp).strip().lower()
+        bm = par.get("culvert_blockage_method")
+        bm = "area" if bm is None or bm is True else str(bm).strip().lower()
         return cls(cp, num("culvert_relax", 10.0), num("culvert_drawcap", 0.5),
                    num("culvert_eqcap", 0.0), num("culvert_patch_depth", 0.0),
-                   num("culvert_sense", -1.0))
+                   num("culvert_sense", -1.0), num("culvert_blockage", 0.0),
+                   num("culvert_blockage_trigger", 0.0), bm)
 
 
 class Link:
@@ -526,6 +593,15 @@ class Link:
         self.dhmax_r = self.hwmax + max(-drop, 0.0)
         self.tab_f = cached_table(c, self.hwmax, self.dhmax_f, False)
         self.tab_r = cached_table(c, self.hwmax, self.dhmax_r, True)
+        # blockage scenario (10.12.0): the blocked culvert's tables on the same axes
+        self.br, self.trig, self.bmethod = settings.blockage_for(c)
+        if self.br > 0.0:
+            cb = c.blocked(self.br, self.bmethod)
+            sh = self.br * c.rise if self.bmethod == "area" else 0.0
+            self.tab_fb = cached_table(cb, self.hwmax, self.dhmax_f, False, shift=sh)
+            self.tab_rb = cached_table(cb, self.hwmax, self.dhmax_r, True, shift=sh)
+        else:
+            self.tab_fb = self.tab_rb = None
 
 
 TABLE_CACHE_VERSION = "1"     # bump when rating_table's numbers change
@@ -549,13 +625,15 @@ def _table_cache_dir():
     return d
 
 
-def cached_table(c, hwmax, dhmax, reverse):
+def cached_table(c, hwmax, dhmax, reverse, shift=0.0):
     """c.rating_table(hwmax, dhmax, reverse), kept on disk under a hash of everything it depends
     on, so the passes of a run (and later runs) build each culvert's tables once. A missing or
     unreadable cache only means the table is solved again."""
     key = repr((TABLE_CACHE_VERSION, c.shape, c.span, c.rise, c.inv_up, c.inv_dn, c.barrels,
                 c.length, c.n, c.ke, c.inlet, c.wall, float(hwmax), float(dhmax), bool(reverse),
-                NH, NT, X_UNSUB, X_SUB, STEP_SEGMENTS, INLETS[c.inlet]))
+                NH, NT, X_UNSUB, X_SUB, STEP_SEGMENTS, INLETS[c.inlet])
+               + ((float(shift),) if shift else ())
+               + ((float(c.inlet_open),) if c.inlet_open != 1.0 else ()))
     d = _table_cache_dir()
     path = None
     if d is not None:
@@ -566,7 +644,7 @@ def cached_table(c, hwmax, dhmax, reverse):
                 return tab
         except (OSError, ValueError):
             pass
-    tab = c.rating_table(hwmax, dhmax, reverse=reverse)
+    tab = c.rating_table(hwmax, dhmax, reverse=reverse, shift=shift)
     if path is not None:
         tmp = "{}.{}.tmp.npy".format(path[:-4], os.getpid())
         try:
@@ -649,10 +727,19 @@ def kernel_pack(links, grid, settings, src0, zshift=0.0):
         off_r = tab_off
         tab_off += nh * nt
         tables += [lk.tab_f.ravel(), lk.tab_r.ravel()]
+        if lk.tab_fb is not None:
+            off_fb = tab_off
+            tab_off += nh * nt
+            off_rb = tab_off
+            tab_off += nh * nt
+            tables += [lk.tab_fb.ravel(), lk.tab_rb.ravel()]
+            trig = lk.trig
+        else:
+            off_fb, off_rb, trig = off_f, off_r, 3.0e38         # never blocks
         heads.append([lk.c.inv_up - zshift, lk.c.inv_dn - zshift, lk.hwmax, lk.dhmax_f, lk.dhmax_r, nh, nt,
                       off_f, off_r, s_in0, len(lk.pin), s_out0, len(lk.pout), s_state,
                       settings.relax, settings.drawcap, settings.eqcap,
-                      s_sin0, len(lk.sin), s_sout0, len(lk.sout)])
+                      s_sin0, len(lk.sin), s_sout0, len(lk.sout), off_fb, off_rb, trig])
     block = np.concatenate([np.asarray(heads, np.float64).ravel()] + tables) if links \
         else np.zeros(0)
     if block.size >= 2 ** 24:
@@ -701,6 +788,15 @@ def summary(links, states, say=None):
         out.append({"name": lk.c.name, "peak_q_m3s": stt[3], "peak_eta_in_m": stt[4],
                     "peak_eta_out_m": stt[5], "inlet_cells": len(lk.pin),
                     "outlet_cells": len(lk.pout)})
+        if getattr(lk, "br", 0.0) > 0.0:
+            out[-1].update({"blockage_ratio": lk.br, "blockage_trigger_hw_m": lk.trig,
+                            "blockage_method": lk.bmethod,
+                            "blocked": len(stt) > 6 and stt[6] != 0.0})
+            if say:
+                say("culvert {}: blockage {:.0%} ({}), trigger at {:.2f} m headwater: {}".format(
+                    lk.c.name, lk.br, "reduced area, bottom-up" if lk.bmethod == "area" else
+                    "entrance energy loss", lk.trig,
+                                           "BLOCKED" if out[-1]["blocked"] else "not reached"))
         if say:
             say("culvert {}: peak Q {:.3f} m3/s, peak level {:.3f} m at the inlet, {:.3f} m at "
                 "the outlet ({} + {} cells)".format(lk.c.name, stt[3], stt[4], stt[5],

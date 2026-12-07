@@ -145,8 +145,8 @@ struct Params {
     float theta;          // unused
     float pad4;
     uint n_wl;            // water-level (HFIX / HVAR) edge faces, s_cell / s_series [n_src ..)
-    uint src_cfl;         // unused (the ACC engine's inflow-aware step; keeps the layout)
-    uint advect;          // unused (the ACC engine's advection term, Boann 8.1.0; keeps the layout)
+    uint n_bface;         // unused here (FV1's bridge faces, 10.11.0; keeps the layout)
+    uint bbase;           // unused here (FV1's bridge block offset; keeps the layout)
 };
 
 // Buffer layout for the DG2 scheme (its own order, 0..28; Params at 29). The three conserved

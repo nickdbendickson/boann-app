@@ -33,6 +33,7 @@ On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of
 | `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
 | `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
 | `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT and FV1 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
+| `case_template.py` | `boann init`: a commented starting TOML case with the recommended settings (everyday = ACC on 4 m cells, final = FV1 on 4 m cells for a result you sign, screen = ACC on 10 m cells). |
 | `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. |
 | `bc9.py` | The boundary loader (edges, points, series, gauges, breach notch), written fresh from the Boann 9 spec. |
 | `cases.py` | Synthetic valley decks for the tests and the speed test. |
@@ -55,6 +56,7 @@ python3 boann.py run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend aut
                               [--profile]
 python3 boann.py run CASE.toml [--solver ...] [--backend ...]   # a TOML case (Boann 10.1.0)
 python3 boann.py convert CASE.toml [-o DECK.par]                # the .par a TOML case runs as
+python3 boann.py init [CASE.toml] [--preset everyday|final|screen]   # a commented starting case (Boann 10.13.0)
 python3 boann.py check        # the device a run would use here
 python3 boann.py solvers      # the solvers and the Runner engine words that pick each
 python3 boann.py version      # Boann's version (version.py) and each solver's
@@ -231,7 +233,8 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
 
 - **Deck.** `culvertfile FILE` in the .par; one culvert a line:
   `name x_up y_up x_dn y_dn shape=box|pipe span=.. rise=.. inv_up=.. inv_dn=.. [barrels=1]
-  [length=end-to-end] [n=0.013] [ke=from inlet] [inlet=box_wingwall_30_75|...] [wall=0.15]`
+  [length=end-to-end] [n=0.013] [ke=from inlet] [inlet=box_wingwall_30_75|...] [wall=0.15]
+  [br=0] [tr=0] [bm=area|energy]`
   (metres, map coordinates; the ends are just outside the embankment toes; `rise` is the pipe
   diameter). An empty file changes nothing. Optional .par keys: `culvert_coupling patch|cell`
   (default patch; cell = one cell each end, for comparison only), `culvert_sense` (m from each
@@ -256,7 +259,27 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
   two levels; the run log and stats carry each culvert's peak Q and levels.
 - **Not yet.** GPU runs (Metal/OpenCL compile the same source but are not yet run against the
   CPU build; `tools/boann_culvert_gpu_check.py` does that on a GPU computer), FV2, DG2 and
-  sub-grid FV (they stop with a message on a culvert deck), blockage, momentum at the outlet.
+  sub-grid FV (they stop with a message on a culvert deck), momentum at the outlet.
+- **Blockage scenario (Boann 10.12.0; ACC, NIT, FV1; off by default).** After De Vos et al.
+  (2026): a blockage ratio (blocked share of the area) per culvert (`br=` on its line) or for all
+  (`culvert_blockage BR` in the .par), switched on the first time the inlet headwater reaches a
+  trigger (`tr=` / `culvert_blockage_trigger TR`, headwater over rise; 0 = blocked from the
+  start), and never cleared. Two methods, after Ollett, Ryan & Syme (2017, J. Hydrol. (NZ) 56)
+  and Sellevold et al. (2023, J. Irrig. Drain. Eng. 150):
+  - `area` (default; `bm=area` / `culvert_blockage_method area`): the reduced-area method for
+    bottom-up blockage (sediment, the whole barrel): the same culvert with rise (1 - BR) on
+    inverts raised BR x rise (a pipe: a pipe of the reduced diameter; HDS-5 has no silted-pipe
+    inlet form).
+  - `energy`: the energy-loss method for blockage at the entrance (debris; the barrel stays
+    clear): outlet control takes k'e = ((1 + sqrt(ke)) / (1 - BR) - 1)^2 on the full barrel's
+    velocity (Ollett et al. Eq. 10 = Sellevold et al. Eq. 6; reproduces Ollett's Table 2);
+    inlet control, which has no energy form, passes (1 - BR) of the open inlet's flow at the same
+    headwater (the reduced-area ratio, Sellevold et al. Eq. 8). Sellevold et al. measured lower
+    losses than this for bevelled and socket inlets, so it leans conservative.
+  The blocked culvert's two rating tables are solved at load on the open culvert's axes, so the
+  kernel only swaps table offsets once a sticky state word says so: open culverts and
+  untriggered blockages run the same arithmetic as before. Stats and the log say each blocked
+  culvert's ratio, method, trigger and whether it blocked.
 - **NIT and FV1 (Boann 10.7.0).** The same culvert file, keys, tables and limits.
   - *NIT* places each culvert on its coarse cells: patches and level cells on the coarse grid (a
     coarse cell qualifies when its lowest pixel is below the soffit), the fill height read on the
@@ -283,7 +306,49 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
   (float64 and float32); an empty culvert file is bit for bit no file; the flat channel holds the
   HDS-5 headwater within 3 cm at 1 m cells (float32 within 5 mm of float64).
 
-## Bridges (`bridgefile`; ACC, Boann 10.8.0)
+## Before a run: `boann prep` (Boann 10.10.0)
+
+Optional steps that get a case's ground and culverts ready. None of them runs inside a flood:
+a case models exactly the DEM and the culvert file it is given. Code in `../grid/crest.py`,
+`../grid/crossings.py` and `../grid/prep.py`; vector inputs are GeoJSON in the DEM's
+coordinates.
+
+**US units by default.** `--units us` (the default) takes and reports sizes, inverts and
+raises in feet and drainage areas in square miles, and writes the culvert file's sizes in
+feet (`span_ft`, `rise_ft`, `invert_up_ft`, `invert_dn_ft`, `length_ft`, `"units": "feet"`);
+`--units si` gives metres and km2 (`span_m` ...). `deck` and `check` read either. Distances on
+the ground follow the DEM's CRS (a US-foot CRS such as EPSG:2266 works), and the DEM's
+elevations are taken in its CRS's linear unit unless `--z-unit ft|m` says otherwise. The
+deck's `.culvert` file and the engine stay in metres.
+
+- `boann prep crest DEM OUT.tif --lines roads.geojson --fine LIDAR [--keep-open lines]
+  [--bridges points] [--max-raise 16.4]`: crest burn. Each cell of 4 m (13 ft) or more that a road or rail line crosses
+  is raised to the highest ground of a 2 m or finer DEM inside it (GDAL "max" at full
+  resolution), never lowered, never by more than 5 m (16.4 ft), and never within 1.5 cells of a
+  `--keep-open` line or a bridge point. A cell's average loses a 1-2 m embankment that the
+  real ground holds a flood behind.
+- `boann prep culverts DEM OUT.geojson --roads roads.geojson (--channels lines |
+  --min-area A) [--known culverts.geojson] [--fine LIDAR]`: the culvert finder. Every
+  road / drainage crossing becomes a GUESSED culvert, named "guess: ...", `surveyed` false,
+  one 1.2 x 0.9 m (3.9 x 3.0 ft) box along the channel, inverts the lowest ground within
+  5 m (16 ft, or the
+  opening) of each end. Without `--channels`, the drainage lines are the D4 lines draining
+  at least A square miles (km2 with `--units si`; `grid/flow.py`); crossings closer than
+  three cells (or 12 m / 39 ft) are one. A guess within 75 m (246 ft) of a `--known` culvert is dropped and the known ones are written first.
+  The output is the ONE shared culvert file (GeoJSON LineStrings, upstream end first,
+  properties name, shape, span, rise, barrels, n, invert_up, invert_dn, length (in feet or
+  metres as above), source, surveyed, note, units): edit it, then hand the same file to every engine.
+- `boann prep deck CULVERTS.geojson OUT.culvert [--origin X0 Y0]`: that file as the deck's
+  `culvertfile`, coordinates shifted by the deck's origin.
+- `boann prep check CULVERTS DEM [--origin X0 Y0]`: what a culvert file (.geojson or
+  .culvert) would hit before a run: an end off the grid, no cell under the soffit, inlet and
+  outlet patches that overlap or two culverts sharing cells (errors, exit 1), and an invert
+  more than 0.5 m (1.6 ft) above the lowest ground at its end (warning).
+
+The Runner calls the same code (its crest burn, culvert guesses, LiDAR inverts and culvert
+file writer), so a standalone case and a Runner run burn and guess the same way.
+
+## Bridges (`bridgefile`; ACC 10.8.0, NIT and FV1 10.11.0)
 
 A bridge stays a terrain opening (bare-earth LiDAR already leaves the deck out). The faces that
 cross the bridge's upstream deck edge, between the abutments, take extra rules (`bridge.py`,
@@ -293,11 +358,17 @@ cross the bridge's upstream deck edge, between the abutments, take extra rules (
   head loss = Cd (pier frontal area / flow area) V^2 / 2g, i.e. Cd beta' q|q| / (2 h dx) on one
   face (beta' = the piers' share of the opening width, times the share of the depth that is
   below the chord).
-- **Above the low chord** (`bridge_rules full`, the default): a cap on discharge running from the
-  higher level to the lower: flow through the opening under the deck less the piers, the smaller
-  of free sluice flow Cd_free a sqrt(2g (eta_up - bed - Z/2)) and submerged orifice flow
-  Cd_sub a sqrt(2g (eta_up - eta_down)) (a = Z (1 - beta), Z = low chord - bed);
-- **above the deck top**, plus deck weir flow C H^1.5, drowned once the downstream head passes M H
+- **Above the low chord** (`bridge_rules full`, the default): once the upstream ENERGY level
+  E = eta_up + V^2/2g (V the approach velocity: the face's discharge over the upstream depth on
+  ACC and NIT, the upstream cell's velocity on FV1; at most critical, V^2/2g <= h/2) reaches the
+  low chord, a cap on discharge running from the higher level to the lower: flow through the
+  opening under the deck less the piers, free sluice flow Cd_free a sqrt(2g (E - bed - Z/2)) while
+  the tailwater is below the low chord, submerged orifice flow Cd_sub a sqrt(2g (E - eta_down))
+  once it is above (a straight blend over the first 5 % of Z, so the switch is continuous;
+  a = Z (1 - beta), Z = low chord - bed). These are the FHWA (Bradley HDS-1, HDS-7) / UK afflux-report forms;
+  10.8-10.12 used eta_up and the smaller of the two, 0.1-0.7 m high against an independent 1D
+  steady bridge model (the repository's tools/validation bridge kit);
+- **above the deck top**, plus deck weir flow C H^1.5 with H = E - deck top, drowned once the downstream head passes M H
   (q = C H^1.5 min(1, s sqrt(1 - s) / (M sqrt(1 - M))), equal to the free weir at s = M). The cap
   never raises or turns a discharge round, so a pool at rest stays at rest.
   `bridge_rules drag` keeps only the pier drag (design candidate B1).
@@ -315,11 +386,29 @@ cross the bridge's upstream deck edge, between the abutments, take extra rules (
   arithmetic as before (byte-identical, float64 and float32).
 - **Checked** (`DamSafety_Runner/tests/test_boann_bridge.py`, B1 channel 200 x 20 m, 3 piers 1 m,
   low chord 3 m, deck 4 m): low flow (80 m3/s, 2 m tail) extra drop over the open cut = the pier
-  loss within 3 mm; pressure flow (160 m3/s, 2.5 m) and overtopping (280 m3/s) upstream levels on
-  the rules' own equations within 2 cm at 2 and 4 m cells (1, 2 and 4 m cells agree within 2 mm);
-  mass exact; a pool over the deck stays still; float32 within 1 cm. Not yet checked against an
-  independent model with a bridge (needs the PC).
-- **Not yet.** NIT and the FV family (they stop with a message on a bridge deck), blockage.
+  loss within 3 mm; pressure flow (160 m3/s, 2.5 m) and overtopping (280 m3/s, 3.5 m) upstream
+  levels on the rules' own equations within 2 cm at 2 and 4 m cells; mass exact; a pool over the
+  deck stays still; float32 within 1 cm. **Against an independent 1D steady bridge model
+  (11.0.0, the repository's tools/validation bridge kit, same coefficients), level 2 m upstream:** low flow within
+  2 cm; pressure flow with a free outlet (160, 200 m3/s) within 1 cm on ACC / NIT, +2 to +4 cm on
+  FV1; submerged outlet (160 m3/s, 3.5 m) within 1 cm on ACC / NIT, FV1 15 cm low (its downstream
+  cell sits in the jet under the deck); deck overtopped (240-320 m3/s) ACC / NIT -10 to +26 cm,
+  FV1 -2 to +8 cm: each solver's own tailwater next to the deck sets the orifice head and, near
+  the low chord, sluice vs orifice (ACC / NIT are local-inertial, so their tailwater runs low).
+- **NIT (10.11.0).** The same rules on the coarse faces the deck line crosses (`nit_bridge` in
+  kernels_nit.metal, ok bits 8 / 16, block after the culverts' in `ser_v`): the share of the
+  face's wet area below the chord sets the pier drag, the opening (low chord - sill) and the deck
+  weir (crest = the higher of the deck top and the sill) are summed over the face's sub-edges, and
+  the deck top and the opening are read on the deck's own DEM. B1: ACC's upstream depth within
+  5 mm at r 1 and r 2.
+- **FV1 (10.11.0).** The cap acts on the HLLC mass flux (`mf_bridge_cap` in kernels_fv.metal): a
+  capped face carries the capped flux, the upstream cell gives it at its own face velocity, the
+  downstream cell gets it at the opening's velocity, each side keeps its own hydrostatic push and
+  the deck takes the rest. The pier drag is an exact implicit loss Cd beta' |u| hu / (4 dx) on
+  each of the face's two cells (k_cont_fv), so the pair loses Cd beta' V^2 / 2g of energy (the
+  surface drops that over 1 - Fr^2, as a momentum loss does in full shallow water). Params
+  `n_bface` / `bbase` were the never-read `src_cfl` / `advect` words.
+- **Not yet.** FV2, DG2 and sub-grid FV (they stop with a message on a bridge deck), blockage.
 
 ## NIT, the sub-grid local-inertial scheme (`--solver nit`, Boann 8.6.0)
 
