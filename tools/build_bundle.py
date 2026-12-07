@@ -124,8 +124,17 @@ def main(argv=None):
     run([py, "-c", "import sys; sys.path.insert(0, 'app'); from boann_app import engine; "
          "i = engine.info(); print(i.get('boann'), i.get('device')); "
          "sys.exit(0 if i.get('boann') else 1)"], cwd=base)
-    # 7. pack
-    if tag.startswith("linux"):
+    # 7. on a Mac with a Developer ID: sign everything, then (with an API key) notarize
+    signed = mac and bool(os.environ.get("BOANN_SIGN_ID"))
+    if signed:
+        sign_mac(os.path.join(root, "Boann.app"), os.environ["BOANN_SIGN_ID"])
+        if os.environ.get("BOANN_NOTARY_KEY"):
+            notarize_mac(root, os.path.join(root, "Boann.app"))
+    # 8. pack
+    if signed:
+        out = root + ".zip"                    # ditto keeps the signature's extended attributes
+        run(["ditto", "-c", "-k", "--keepParent", root, out])
+    elif tag.startswith("linux"):
         out = root + ".tar.gz"
         with tarfile.open(out, "w:gz") as t:
             t.add(root, arcname=name)
@@ -134,6 +143,61 @@ def main(argv=None):
         _zip(root, out, name)
     print("built " + out)
     return 0
+
+
+ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+</dict></plist>
+"""
+
+
+def _is_macho(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    return head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
+                    b"\xfe\xed\xfa\xcf", b"\xbe\xba\xfe\xca")
+
+
+def sign_mac(app, identity):
+    """Sign every Mach-O file inside the app (inside out), then the app, with the hardened
+    runtime and a secure timestamp, as notarization needs. Python loads Boann's kernels (and any
+    kernels Boann builds later on the person's Mac) with ctypes, so library validation is off."""
+    ent = os.path.join(os.path.dirname(app), "entitlements.plist")
+    with open(ent, "w") as f:
+        f.write(ENTITLEMENTS)
+    files = []
+    for d, _dirs, names in os.walk(app):
+        for n in names:
+            p = os.path.join(d, n)
+            if not os.path.islink(p) and _is_macho(p):
+                files.append(p)
+    files.sort(key=lambda p: -p.count(os.sep))
+    base = ["codesign", "--force", "--timestamp", "--options", "runtime", "--entitlements", ent,
+            "--sign", identity]
+    for k in range(0, len(files), 50):
+        run(base + files[k:k + 50])
+    run(base + [app])
+    run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
+    os.remove(ent)
+
+
+def notarize_mac(root, app):
+    """Send the signed app to Apple's notary service (App Store Connect API key in
+    BOANN_NOTARY_KEY = path of the .p8, BOANN_NOTARY_KEY_ID, BOANN_NOTARY_ISSUER), wait, and
+    staple the ticket so the app opens offline too."""
+    z = root + "-notarize.zip"
+    run(["ditto", "-c", "-k", "--keepParent", app, z])
+    run(["xcrun", "notarytool", "submit", z, "--key", os.environ["BOANN_NOTARY_KEY"],
+         "--key-id", os.environ["BOANN_NOTARY_KEY_ID"], "--issuer",
+         os.environ["BOANN_NOTARY_ISSUER"], "--wait", "--timeout", "45m"])
+    run(["xcrun", "stapler", "staple", app])
+    os.remove(z)
 
 
 def _zip(root, out, name):

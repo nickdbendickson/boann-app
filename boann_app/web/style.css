@@ -99,3 +99,8 @@ a.button.primary { background: var(--accent); color: #fff; border-color: var(--a
 .map-tools { align-items: flex-end; }
 .attrib { position: absolute; bottom: 34px; right: 10px; background: rgba(255,255,255,.8); padding: 1px 5px; border-radius: 3px; font-size: 10.5px; color: #445; }
 .attrib:empty { display: none; }
+.classes div { display: flex; gap: 6px; align-items: baseline; font-size: 12px; margin: 2px 0; }
+.classes .sw { display: inline-block; width: 12px; height: 10px; border-radius: 2px; flex: none; }
+table.lc { border-collapse: collapse; font-size: 12px; margin-top: 6px; width: 100%; }
+table.lc td, table.lc th { padding: 2px 4px; border-bottom: 1px solid #e3e8ee; text-align: left; }
+table.lc input { width: 70px; }

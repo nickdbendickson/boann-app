@@ -63,6 +63,10 @@ def _fmt_time(s):
     return "about {:.1f} hours".format(s / 3600.0)
 
 
+def _km2(a):
+    return "{:,.1f}".format(a) if a >= 10 else "{:.3g}".format(a)
+
+
 def run_checks(study):
     """[(level, text)] and a summary dict (cells, estimate_s, memory_mb) for the study."""
     out = []
@@ -187,6 +191,70 @@ def run_checks(study):
         if not (xmin < p["x"] < xmax and ymin < p["y"] < ymax):
             out.append(("warn", "Gauge {} is outside the study area and will be left out."
                         .format(p["name"])))
+    # the watershed: rain falls only inside the model, so the model should hold the watershed
+    ws = c.get("watershed")
+    if c["rain"]:
+        if not ws:
+            out.append(("warn", "Rain falls only on the model area, so it should hold the whole "
+                        "watershed above the places you care about. Use Find watershed (Area "
+                        "step) to check, or add the upstream flow as an inflow."))
+        else:
+            a = c["area"] or list(src.bounds)
+            from .watershed import cut_by
+            if cut_by(a, ws["bbox"], src.dx * 2):
+                out.append(("warn", "The model area cuts through the watershed above the outlet "
+                            "you picked ({} km2): rain on the part outside is not modelled, "
+                            "so flows will be low. Use Fit area to watershed.".format(
+                                _km2(ws["area_km2"]))))
+            else:
+                out.append(("ok", "The model area holds the {} km2 watershed above the "
+                            "outlet.".format(_km2(ws["area_km2"]))))
+            if ws.get("touches_edge"):
+                out.append(("warn", "The watershed reaches the edge of the DEM, so part of it "
+                            "may lie outside the DEM. Get a larger DEM or add the upstream "
+                            "flow as an inflow."))
+    # land cover
+    if c.get("landcover"):
+        if src.epsg is None and not src.wkt:
+            out.append(("stop", "Land cover needs the DEM's coordinate system (EPSG code or "
+                        ".prj)."))
+        else:
+            try:
+                have = study.landcover_classes(fetch_now=False) is not None
+            except Exception:
+                have = False
+            out.append(("ok", "Manning's n from NLCD 2021 land cover" + (
+                ", downloaded for this grid." if have else
+                "; it downloads when the run starts (needs the internet).")))
+    # structures
+    for q in c.get("culverts", []):
+        for end, x, y in (("upstream", q["x1"], q["y1"]), ("downstream", q["x2"], q["y2"])):
+            if not (xmin < x < xmax and ymin < y < ymax):
+                out.append(("stop", "Culvert {}: its {} end is outside the study area.".format(
+                    q["name"], end)))
+        if q["inv_up"] is not None and q["inv_dn"] is not None:
+            length = math.hypot(q["x2"] - q["x1"], q["y2"] - q["y1"]) * k
+            if length > 0 and abs(q["inv_up"] - q["inv_dn"]) / length > 0.2:
+                out.append(("warn", "Culvert {}: the barrel slope is over 20%; check the inverts "
+                            "and which end is upstream.".format(q["name"])))
+    for b in c.get("bridges", []):
+        for x, y in ((b["x1"], b["y1"]), (b["x2"], b["y2"])):
+            if not (xmin < x < xmax and ymin < y < ymax):
+                out.append(("stop", "Bridge {}: an end is outside the study area.".format(
+                    b["name"])))
+                break
+    from .study import BRIDGE_SOLVERS, CULVERT_SOLVERS
+    if c.get("culverts") and study.solver not in CULVERT_SOLVERS:
+        out.append(("stop", "Culverts run on the acc, fv and nit solvers; this study uses {}. "
+                    "Pick another solver or accuracy setting.".format(study.solver)))
+    if c.get("bridges") and study.solver not in BRIDGE_SOLVERS:
+        out.append(("stop", "Bridges run on the acc solver in this Boann (Screen or Everyday); "
+                    "this study uses {}. Remove the bridges or set the solver to acc.".format(
+                        study.solver)))
+    if c.get("culverts") or c.get("bridges"):
+        out.append(("ok", "{} culvert(s) and {} bridge(s); the road or rail fill stays in the "
+                    "DEM, so water that tops it is modelled as overland flow.".format(
+                        len(c.get("culverts", [])), len(c.get("bridges", [])))))
     # roughness, edges, solver
     n = c["roughness"]
     if not 0.01 <= n <= 0.25:

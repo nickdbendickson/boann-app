@@ -300,12 +300,17 @@ def read_geotiff(path, max_cells=150_000_000):
         except ValueError:
             pass
     z[~np.isfinite(z)] = np.nan
-    if 33922 not in tags or 33550 not in tags:
+    if 34264 in tags and (33922 not in tags or 33550 not in tags):
+        m = tags[34264]                             # ModelTransformation, north-up only
+        if len(m) < 8 or abs(m[1]) > 1e-12 or abs(m[4]) > 1e-12:
+            raise RasterError("{}: rotated GeoTIFFs are not supported".format(path))
+        sx, sy = m[0], -m[5]
+        tp = [0.0, 0.0, 0.0, m[3], m[7], 0.0]
+    elif 33922 in tags and 33550 in tags:
+        sx, sy = tags[33550][0], tags[33550][1]
+        tp = tags[33922]
+    else:
         raise RasterError("{}: the TIFF has no georeferencing (not a GeoTIFF)".format(path))
-    sx, sy = tags[33550][0], tags[33550][1]
-    tp = tags[33922]
-    if 34264 in tags:
-        raise RasterError("{}: rotated GeoTIFFs are not supported".format(path))
     pixel_is_point = False
     epsg, units, geo = None, None, False
     if 34735 in tags:
@@ -340,6 +345,68 @@ def read_geotiff(path, max_cells=150_000_000):
         y0 += 0.5 * sy
     yll = y0 - height * sy
     return Grid(z, x0, yll, sx, epsg, units, geo)
+
+
+def write_geotiff(path, g, nodata=NODATA):
+    """g as a float32 GeoTIFF (deflate, one strip per 64 rows) with its EPSG code, so QGIS,
+    GDAL and Boann read it where it belongs."""
+    z = np.where(np.isfinite(g.z), g.z, nodata).astype("<f4")
+    ny, nx = z.shape
+    rps = 64
+    strips = [zlib.compress(z[r:r + rps].tobytes(), 6) for r in range(0, ny, rps)]
+    geo = g.geographic or g.units == "deg"
+    keys = [1, 1, 0, 0]
+    entries = [(1024, 2 if geo else 1), (1025, 1)]
+    if g.epsg:
+        entries.append((2048 if geo else 3072, int(g.epsg)))
+    for kid, v in entries:
+        keys += [kid, 0, 1, v]
+    keys[3] = len(entries)
+    nd = "{:g}".format(nodata).encode() + b"\0"
+    # tags: (tag, type, values); type 3 SHORT, 4 LONG, 12 DOUBLE, 2 ASCII
+    tags = [(256, 4, [nx]), (257, 4, [ny]), (258, 3, [32]), (259, 3, [8]), (262, 3, [1]),
+            (273, 4, [0] * len(strips)), (277, 3, [1]), (278, 4, [rps]),
+            (279, 4, [len(b) for b in strips]), (284, 3, [1]), (339, 3, [3]),
+            (33550, 12, [g.dx, g.dx, 0.0]),
+            (33922, 12, [0.0, 0.0, 0.0, g.xll, g.yll + ny * g.dx, 0.0]),
+            (34735, 3, keys), (42113, 2, nd)]
+    size = {2: 1, 3: 2, 4: 4, 12: 8}
+    fmt = {3: "H", 4: "I", 12: "d"}
+    n = len(tags)
+    ifd_len = 2 + 12 * n + 4
+    extra_at = 8 + ifd_len
+    blobs, layout = [], {}
+    cur = extra_at
+    for tag, typ, vals in tags:
+        nbytes = size[typ] * len(vals)
+        if nbytes > 4:
+            layout[tag] = cur
+            cur += nbytes + (nbytes & 1)
+    data_at = cur
+    offs, o = [], data_at
+    for b in strips:
+        offs.append(o)
+        o += len(b)
+    tags[5] = (273, 4, offs)
+    out = bytearray(b"II*\0" + struct.pack("<I", 8) + struct.pack("<H", n))
+    for tag, typ, vals in tags:
+        cnt = len(vals)
+        raw = vals if typ == 2 else struct.pack("<" + fmt[typ] * cnt, *vals)
+        if len(raw) > 4:
+            out += struct.pack("<HHII", tag, typ, cnt, layout[tag])
+            blobs.append(raw + (b"\0" if len(raw) & 1 else b""))
+        else:
+            out += struct.pack("<HHI", tag, typ, cnt) + raw.ljust(4, b"\0")
+    out += struct.pack("<I", 0)
+    for b in blobs:
+        out += b
+    assert len(out) == data_at
+    for b in strips:
+        out += b
+    tmp = path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(out)
+    os.replace(tmp, path)
 
 
 def read_dem(path):

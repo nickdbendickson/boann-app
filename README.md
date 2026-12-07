@@ -40,6 +40,10 @@ GPU (Metal).
    Depths, levels and speeds are always in metres. North Dakota's State Plane (EPSG 2265 /
    2266) is in international feet; the app knows which State Plane zones use international
    feet and which use US survey feet.
+
+   **Or download one**: give a latitude and longitude, the area's size and the cell size
+   (1-10 m), and the app gets the DEM from USGS 3DEP (the best lidar there is, else 10 m),
+   centred on the point, in the point's NAD83 UTM zone, and saves it as a GeoTIFF in the study.
 2. **Area and accuracy**: drag a box for the area to model, and pick one of three settings:
 
    | Setting | Solver | Cells |
@@ -50,17 +54,34 @@ GPU (Metal).
 
    Run length and Manning's n are on this step too. *Advanced* holds the cell size, the solver
    (acc, fv, nit, fv2, dg2) and the edges water leaves by.
+
+   **Find watershed**: click the outlet on the stream and the app traces what drains to it
+   (priority-flood on the DEM, thinned to a million cells), shows it on the map, and can fit the
+   model area to it. Rain falls only on the model area, so for a rain run the area must hold the
+   whole watershed above the place you care about; the checks warn when it does not, and when
+   the watershed runs off the DEM's edge.
+
+   **Land cover**: tick "Manning's n from land cover" and each cell's n comes from its NLCD 2021
+   class (downloaded from MRLC for the model's cells, lower 48 states). The table of n by class
+   starts from typical values and every value can be changed.
 3. **Water**: a dam breach (peak flow, time to peak, duration → a hydrograph), any flow
    hydrograph (hour, m3/s), and/or rain over the whole area (a total over hours, or a series).
-4. **Gauges**: click points to get depth and speed over time.
-5. **Check and run**: the checks below run first, and the Run button stays off while anything
+4. **Culverts and bridges**: draw a culvert from its upstream end to its downstream end, and a
+   bridge along its upstream deck edge. Culverts: pipe or box, size, barrels, inverts (empty =
+   the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv and nit.
+   Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on acc.
+   The road or rail fill stays in the DEM, so water that tops it flows over it.
+5. **Gauges**: click points to get depth and speed over time.
+6. **Check and run**: the checks below run first, and the Run button stays off while anything
    is marked red. During the run you see progress, time left, the wet area as it grows, the log
    and a Cancel button.
-6. **Results**: peak depth, peak speed, depth x velocity, arrival time and peak water surface
-   on the map. Click the map to read the values at a point. You also get the volume check,
+7. **Results**: peak depth, peak speed, depth x velocity, **hazard class** (H1-H6 from
+   Australian Rainfall and Runoff 2019, using peak depth, speed and depth x speed; also written
+   as `run_hazard_class.tif`), arrival time and peak water surface on the map, in metres or feet. Click the map to read the values at a point. You also get the volume check,
    gauge charts, the run record, every output file (GeoTIFF, GeoJSON, CSV) to download, and a
-   **two-page PDF report**: inputs, peak-depth and arrival maps, results, gauges, wet area over
-   time and how to repeat the run. It is written as `run_report.pdf` after each run.
+   **three-page PDF report**: inputs, peak-depth, arrival and hazard-class maps, results,
+   gauges, wet area over time, hazard areas, the notes the app made (inverts taken from the DEM
+   and so on) and how to repeat the run. It is written as `run_report.pdf` after each run.
 
 **Basemap.** The map can show USGS The National Map tiles under the flood: Topo or Aerial,
 public domain. Pick "No basemap" to turn it off. Tiles are fetched by the app, not the page,
@@ -90,9 +111,9 @@ A red item stops the run. An amber one is a warning to read first.
 ```
 <studies folder>/<study>/
   study.json          what you set up
-  inputs/             an uploaded DEM
+  inputs/             an uploaded or downloaded DEM, the watershed, the land-cover cache
   model/case.toml     the Boann case: `boann run model/case.toml` repeats the app's run exactly
-  model/dem.asc, run.bci, run.bdy, storm.rain, points.csv
+  model/dem.asc, run.bci, run.bdy, storm.rain, points.csv, n.asc, culverts.txt, bridges.txt
   model/results/      Boann's outputs (GeoTIFF, GeoJSON, CSV, run_run.json, the engine's grids)
 ```
 
@@ -117,14 +138,22 @@ the app ships and was tested with, and the app's header says when the one runnin
 | `boann_app/checks.py` | The pre-run checks and the run-time estimate. |
 | `boann_app/engine.py` | Finds Boann, runs it, follows progress and the live mass log, and cancels. |
 | `boann_app/results.py` | Result layers, point values, gauges, the mass balance and the run record. |
+| `boann_app/fetch.py` | USGS 3DEP DEM and NLCD land-cover downloads; land cover to Manning's n. |
+| `boann_app/watershed.py` | The watershed above an outlet (priority-flood). |
 | `boann_app/basemap.py` | Projections (TM, LCC, Albers), basemap tile placement and the tile cache. |
 | `boann_app/report.py`, `pdf.py` | The PDF report and a small PDF writer (standard fonts, images). |
 | `boann_app/server.py` | The local server and its JSON API. |
 | `tools/` | `vendor_boann.py`, `prebuild_boann.py` (the CPU kernels for a bundle), `build_bundle.py`. |
 | `boann_app/web/` | The page: plain HTML, CSS and JavaScript, with the map drawn on a canvas in the DEM's own coordinates. |
 
-All of it was written for this app. It has no third-party JavaScript and no Python dependency
-except numpy (pyproj optional), so it carries no GPL code. It can take whatever licence Boann ends up with.
+All of the app's own code was written for this app. It has no third-party JavaScript and no
+Python dependency except numpy (pyproj optional), so the app's code carries no GPL code. The
+Boann copy in `vendor/boann` is a different matter: its DG2 solver still uses a reconstruction
+that is to be rewritten clean-room, so do not publish the bundles under an open licence until
+that is done (or DG2 is left out).
+
+**Downloads.** Only the area's coordinates go to the USGS 3DEP and MRLC services (both public
+US government data), and only when you press Download, Find classes or Run with land cover on.
 
 ## The bundles
 
@@ -134,11 +163,52 @@ and Linux x64. Each one holds
 numpy, the app, and Boann with its CPU kernels prebuilt (OpenMP plus a one-core fallback). On
 Windows the kernels are built with MinGW `-static`. On a Mac, Metal does the work and the CPU
 build is the fallback; the Mac OpenMP build needs `libomp` on the computer, and without it Boann
-uses the one-core build. The bundles are not signed: Windows SmartScreen and macOS Gatekeeper ask
+uses the one-core build. The Windows and Linux bundles are not signed: Windows SmartScreen asks
 once.
+
+**Mac signing.** The Mac bundles are signed and notarized when the repository has these Actions
+secrets, and built unsigned (right-click > Open the first time) when it does not:
+
+| Secret | What |
+|---|---|
+| `MACOS_CERT_P12` | the "Developer ID Application" certificate and key, exported as .p12, base64 |
+| `MACOS_CERT_PASSWORD` | the .p12's password |
+| `MACOS_SIGN_ID` | the identity, e.g. `Developer ID Application: Name (TEAMID)` |
+| `MACOS_NOTARY_KEY` | an App Store Connect API key (.p8), base64 |
+| `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_ISSUER` | that key's ID and issuer ID |
+
+`build_bundle.py` signs every binary inside `Boann.app` with the hardened runtime, sends the app
+to Apple's notary service, staples the ticket and packs it with `ditto`.
+
+## The QGIS plugin
+
+`qgis_plugin/boann_qgis/` is the same app as a QGIS plugin (QGIS 3.28 or later), for people who
+set up studies in QGIS:
+
+- **A Boann dock** (toolbar button or Plugins > Boann): pick or make a study, choose the DEM
+  layer, set the area from the map view or by drawing, find a watershed by clicking its outlet,
+  pick Screen / Everyday / Final, place a breach on the map and/or add rain, take culverts,
+  bridges and gauges from line and point layers, Check, Run (in the background, with progress
+  and Cancel), and get the results as styled layers (peak depth, speed, arrival time, hazard
+  class, flood extent) and the PDF report.
+- **Processing tools** (Boann > Run a flood study, Find the watershed above a point) for models,
+  batch runs and scripts.
+
+Culvert lines run from the upstream end to the downstream end; fields used when present:
+`name, shape, span, rise` (or `diameter`), `barrels, inv_up, inv_dn, n, inlet`. Bridge lines run
+along the upstream deck edge; fields `name, deck_top, low_chord, piers, pier_width`. All metres.
+
+Studies are the same folders as the app's (`~/Boann Studies`), so a study made in QGIS opens in
+the app and the other way round. A DEM layer the app cannot read directly (a VRT, a JPEG-compressed
+GeoTIFF, a web layer) is written into the study as a GeoTIFF, cut to the study area. Boann runs
+as a separate process with the Python that comes with QGIS.
+
+`tools/build_qgis_plugin.py` builds the zip (Plugins > Manage and Install Plugins > Install from
+ZIP). The `qgis-plugin` workflow builds Boann's CPU kernels on Windows, both Macs and Linux, puts
+them all in one zip, tests it in a headless QGIS, and leaves the zip as the run's artifact.
 
 ## Not yet (planned)
 
-- Hazard classes, breakline and embankment editing, culverts and bridges in the UI, and a
-  quadtree mesh UI once the engine has one.
-- An ensembles UI, results in feet, a basemap in the PDF, and signed installers.
+- Breakline and embankment editing and a quadtree mesh UI (both wait for the Boann release
+  that has them), infiltration and losses (not in Boann yet).
+- An ensembles UI, a basemap in the PDF, and a signed Windows installer.

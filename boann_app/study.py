@@ -7,7 +7,16 @@ study.json
     preset (screen / everyday / final), cell (m, or None = the preset's), solver (None = the
     preset's), roughness, hours, edges ("NSEW" = water leaves at every edge),
     inflows [{name, x, y, series: [[hour, m3/s], ...]}], rain ([[hour, mm/h], ...] or None),
-    gauges [{name, x, y}], z_units ("auto", "m" or "ft": the DEM's height units)
+    gauges [{name, x, y}], z_units ("auto", "m" or "ft": the DEM's height units),
+    landcover (true = Manning's n from NLCD land cover, roughness where a class has none),
+    n_table ({NLCD class: n}, the person's changes to fetch.NLCD's values),
+    watershed ({outlet, area_km2, bbox, touches_edge} from the last "Find watershed", or None),
+    culverts [{name, x1, y1, x2, y2 (upstream end first), shape (box|pipe), span, rise,
+    barrels, inv_up, inv_dn (None = the DEM's lowest bed near that end), n, inlet}],
+    bridges [{name, x1, y1, x2, y2 (the upstream deck edge, abutment to abutment), deck_top,
+    low_chord (None = from the DEM / deck depth), piers, pier_width}]
+    Structure sizes, inverts and deck levels are metres; their positions are in the DEM's
+    coordinates like every other point.
 
 Points and the study area are kept in the DEM's own coordinates. A DEM in feet is run in metres:
 the model's grid is the DEM's grid with its coordinates and heights times the foot (Boann's
@@ -40,7 +49,16 @@ PRESETS = {
 SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday", "cell": None,
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
-            "rain": None, "gauges": [], "z_units": "auto"}
+            "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
+            "watershed": None, "culverts": [], "bridges": [], "dem_source": None}
+CULVERT_SHAPES = ("box", "pipe")
+CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_0",
+                  "pipe_concrete_square_headwall", "pipe_concrete_groove_headwall",
+                  "pipe_concrete_groove_projecting", "pipe_cmp_headwall", "pipe_cmp_mitered",
+                  "pipe_cmp_projecting")
+# solvers that run each kind of structure in the bundled Boann
+CULVERT_SOLVERS = ("acc", "fv", "nit")
+BRIDGE_SOLVERS = ("acc",)
 
 
 class StudyError(ValueError):
@@ -134,6 +152,61 @@ class Study(object):
             gauges.append({"name": safe_name(g.get("name"), "g{}".format(i + 1)),
                            "x": _number(g["x"], "x"), "y": _number(g["y"], "y")})
         c["gauges"] = gauges
+        c["landcover"] = bool(c["landcover"])
+        table = {}
+        for k, v in (c["n_table"] or {}).items():
+            n = _number(v, "Manning's n for class {}".format(k))
+            if not 0.005 <= n <= 1.0:
+                raise StudyError("Manning's n for class {} should be 0.005 to 1".format(k))
+            table[str(int(float(k)))] = n
+        c["n_table"] = table
+        culverts = []
+        for i, q in enumerate(c["culverts"] or []):
+            d = {"name": safe_name(q.get("name"), "culvert{}".format(i + 1))}
+            for k in ("x1", "y1", "x2", "y2"):
+                d[k] = _number(q.get(k), "culvert " + k)
+            d["shape"] = str(q.get("shape") or "pipe").lower()
+            if d["shape"] not in CULVERT_SHAPES:
+                raise StudyError("a culvert's shape is box or pipe")
+            for k, lo in (("span", 0.1), ("rise", 0.1)):
+                d[k] = _number(q.get(k) if q.get(k) not in (None, "") else
+                               (q.get("rise") or 1.0), "culvert " + k)
+                if d[k] < lo or d[k] > 30:
+                    raise StudyError("culvert {}: {} should be 0.1 to 30 m".format(d["name"], k))
+            if d["shape"] == "pipe":
+                d["span"] = d["rise"]
+            d["barrels"] = int(_number(q.get("barrels") or 1, "barrels"))
+            if not 1 <= d["barrels"] <= 20:
+                raise StudyError("culvert {}: 1 to 20 barrels".format(d["name"]))
+            for k in ("inv_up", "inv_dn"):
+                v = q.get(k)
+                d[k] = None if v in (None, "") else _number(v, "culvert " + k)
+            v = q.get("n")
+            d["n"] = None if v in (None, "") else _number(v, "culvert n")
+            d["inlet"] = str(q.get("inlet") or "")
+            if d["inlet"] not in CULVERT_INLETS:
+                raise StudyError("unknown culvert inlet {!r}".format(d["inlet"]))
+            culverts.append(d)
+        c["culverts"] = culverts
+        bridges = []
+        for i, q in enumerate(c["bridges"] or []):
+            d = {"name": safe_name(q.get("name"), "bridge{}".format(i + 1))}
+            for k in ("x1", "y1", "x2", "y2"):
+                d[k] = _number(q.get(k), "bridge " + k)
+            for k in ("deck_top", "low_chord", "pier_width"):
+                v = q.get(k)
+                d[k] = None if v in (None, "") else _number(v, "bridge " + k)
+            d["piers"] = int(_number(q.get("piers") or 0, "piers"))
+            if not 0 <= d["piers"] <= 50:
+                raise StudyError("bridge {}: 0 to 50 piers".format(d["name"]))
+            if d["deck_top"] is not None and d["low_chord"] is not None and \
+                    d["low_chord"] >= d["deck_top"]:
+                raise StudyError("bridge {}: the low chord must be below the deck top".format(
+                    d["name"]))
+            bridges.append(d)
+        c["bridges"] = bridges
+        if c["watershed"] is not None and not isinstance(c["watershed"], dict):
+            raise StudyError("bad watershed")
         c["name"] = str(c["name"] or "Study")[:120]
         if c["z_units"] not in ("auto", "m", "ft"):
             raise StudyError("height units must be auto, m or ft")
@@ -222,11 +295,111 @@ class Study(object):
             g = raster.clip(g, *self.cfg["area"])
         return g
 
+    def model_dem_native(self):
+        """The model's cells in the DEM's own units (before a feet DEM is put in metres)."""
+        return raster.resample(self.area_dem(), self.cell / self.k)
+
     def model_dem(self):
         """The grid Boann runs, in metres (coordinates and heights)."""
         k = self.k
-        g = raster.resample(self.area_dem(), self.cell / k)
+        g = self.model_dem_native()
         return raster.scale_grid(g, k, self.zk) if (k != 1.0 or self.zk != 1.0) else g
+
+    # ------------------------------------------------------------ land cover
+
+    def landcover_cache(self, g):
+        key = "{:.4f}_{:.4f}_{:.6f}_{}x{}_{}".format(g.xll, g.yll, g.dx, g.nx, g.ny, g.epsg)
+        return os.path.join(self.folder, "inputs", ".landcover.npz"), key
+
+    def landcover_classes(self, g=None, fetch_now=True):
+        """NLCD class per model cell (uint8), downloaded once per model grid and kept in
+        inputs/.landcover.npz; None when not fetched and fetch_now is False."""
+        from . import fetch
+        g = g or self.model_dem_native()
+        path, key = self.landcover_cache(g)
+        try:
+            with np.load(path, allow_pickle=False) as d:
+                if str(d["key"]) == key:
+                    return d["classes"]
+        except (OSError, KeyError, ValueError):
+            pass
+        if not fetch_now:
+            return None
+        src = self.source_dem()
+        classes = fetch.nlcd_classes(g, src.epsg, src.wkt, self.k)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, classes=classes, key=np.array(key))
+        os.replace(tmp, path)
+        return classes
+
+    def n_table(self):
+        from . import fetch
+        t = {int(k): v[1] for k, v in fetch.NLCD.items()}
+        t.update({int(k): float(v) for k, v in self.cfg.get("n_table", {}).items()})
+        return t
+
+    # ------------------------------------------------------------ structures
+
+    def _bed_near(self, g, x, y, radius):
+        """The lowest bed (m) of model grid g within radius metres of (x, y) (metres)."""
+        r = max(radius, 1.5 * g.dx)
+        top = g.yll + g.ny * g.dx
+        c0 = max(0, int((x - r - g.xll) // g.dx))
+        c1 = min(g.nx, int((x + r - g.xll) // g.dx) + 1)
+        r0 = max(0, int((top - (y + r)) // g.dx))
+        r1 = min(g.ny, int((top - (y - r)) // g.dx) + 1)
+        if c1 <= c0 or r1 <= r0:
+            return None
+        win = g.z[r0:r1, c0:c1]
+        if not np.isfinite(win).any():
+            return None
+        return float(np.nanmin(win))
+
+    def structure_lines(self, g):
+        """(culvert file lines, bridge file lines, notes) for model grid g (metres)."""
+        k = self.k
+        cl, notes = [], []
+        for q in self.cfg["culverts"]:
+            x1, y1, x2, y2 = (q[n] * k for n in ("x1", "y1", "x2", "y2"))
+            inv = []
+            for end, (x, y), key in (("upstream", (x1, y1), "inv_up"),
+                                     ("downstream", (x2, y2), "inv_dn")):
+                v = q[key]
+                if v is None:
+                    v = self._bed_near(g, x, y, 0.5 * q["span"] * q["barrels"])
+                    if v is None:
+                        raise StudyError("culvert {}: its {} end is outside the model".format(
+                            q["name"], end))
+                    notes.append("culvert {}: {} invert {:.2f} m taken from the DEM".format(
+                        q["name"], end, v))
+                inv.append(v)
+            parts = [q["name"], "{:.3f} {:.3f} {:.3f} {:.3f}".format(x1, y1, x2, y2),
+                     "shape={}".format(q["shape"]), "span={:g}".format(q["span"]),
+                     "rise={:g}".format(q["rise"]), "inv_up={:.3f}".format(inv[0]),
+                     "inv_dn={:.3f}".format(inv[1]), "barrels={}".format(q["barrels"])]
+            if q.get("n") is not None:
+                parts.append("n={:g}".format(q["n"]))
+            if q.get("inlet"):
+                parts.append("inlet={}".format(q["inlet"]))
+            cl.append(" ".join(parts))
+        bl = []
+        for b in self.cfg["bridges"]:
+            x1, y1, x2, y2 = (b[n] * k for n in ("x1", "y1", "x2", "y2"))
+            parts = [b["name"], "{:.3f} {:.3f} {:.3f} {:.3f}".format(x1, y1, x2, y2)]
+            for key in ("deck_top", "low_chord", "pier_width"):
+                if b.get(key) is not None:
+                    parts.append("{}={:g}".format(key, b[key]))
+            if b.get("piers"):
+                parts.append("piers={}".format(b["piers"]))
+            if b.get("deck_top") is None:
+                notes.append("bridge {}: deck top taken from the road at the approaches".format(
+                    b["name"]))
+            if b.get("low_chord") is None:
+                notes.append("bridge {}: low chord assumed 1 m below the deck top".format(
+                    b["name"]))
+            bl.append(" ".join(parts))
+        return cl, bl, notes
 
     # ------------------------------------------------------------ writing the model
 
@@ -235,7 +408,8 @@ class Study(object):
         are kept in model/results until the next run replaces them."""
         g = self.model_dem()
         os.makedirs(self.model, exist_ok=True)
-        for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml"):
+        for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml",
+                     "n.asc", "culverts.txt", "bridges.txt", "app_notes.json"):
             p = os.path.join(self.model, name)
             if os.path.exists(p):
                 os.remove(p)
@@ -287,6 +461,29 @@ class Study(object):
             output["pointfile"] = "points.csv"
             output["sampleint"] = max(30.0, min(600.0, sim_s / 500.0))
         domain = {"dem": "dem.asc", "roughness": self.cfg["roughness"]}
+        notes = []
+        if self.cfg.get("landcover"):
+            from . import fetch
+            classes = self.landcover_classes(self.model_dem_native())
+            n = fetch.n_grid(classes, self.n_table(), self.cfg["roughness"])
+            raster.write_asc(os.path.join(self.model, "n.asc"),
+                             raster.Grid(n, g.xll, g.yll, g.dx), fmt="%.4f")
+            domain["roughness_file"] = "n.asc"
+            notes.append("Manning's n from NLCD 2021 land cover (n.asc)")
+        cl, bl, snotes = self.structure_lines(g)
+        notes += snotes
+        if cl:
+            with open(os.path.join(self.model, "culverts.txt"), "w") as f:
+                f.write("# name x_up y_up x_dn y_dn key=value (metres), written by the Boann app\n")
+                f.write("\n".join(cl) + "\n")
+            sources["culverts"] = "culverts.txt"
+        if bl:
+            with open(os.path.join(self.model, "bridges.txt"), "w") as f:
+                f.write("# name x1 y1 x2 y2 key=value (metres), written by the Boann app\n")
+                f.write("\n".join(bl) + "\n")
+            sources["bridges"] = "bridges.txt"
+        with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
+            json.dump(notes, f, indent=1)
         if g.epsg:
             domain["crs"] = "EPSG:{}".format(g.epsg)
         tm = {"sim_time": sim_s, "initial_tstep": 1.0,
@@ -308,7 +505,9 @@ class Study(object):
                          "heights x {:.10g}); the app puts the outputs back on the DEM's grid"
                          .format(k, self.zk))
         with open(os.path.join(self.model, "app_frame.json"), "w", encoding="utf-8") as f:
-            json.dump({"k": k, "zk": self.zk, "epsg": g.epsg}, f)
+            json.dump({"k": k, "zk": self.zk, "epsg": g.epsg,
+                       "valid_m2": float(np.isfinite(g.z).sum()) * g.dx * g.dx,
+                       "rain_m": rain_depth_m(self.cfg["rain"], self.cfg["hours"])}, f)
         case = os.path.join(self.model, "case.toml")
         with open(case, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -350,6 +549,26 @@ class Study(object):
         p = os.path.join(self.model, "results")
         if os.path.isdir(p):
             shutil.rmtree(p)
+
+
+def rain_depth_m(series, hours):
+    """Rain (m) the series puts down over the run: mm/h between points taken as a straight line,
+    falling to 0 an hour after the run's end after the last point (as the model file does), cut
+    at the run's end."""
+    if not series:
+        return 0.0
+    s = [list(map(float, r)) for r in series]
+    if s[-1][0] < hours:
+        s.append([hours + 1.0, 0.0])                  # as write_model does
+    tot = 0.0
+    for (t0, v0), (t1, v1) in zip(s, s[1:]):
+        a, b = max(t0, 0.0), min(t1, hours)
+        if b <= a or t1 <= t0:
+            continue
+        va = v0 + (v1 - v0) * (a - t0) / (t1 - t0)
+        vb = v0 + (v1 - v0) * (b - t0) / (t1 - t0)
+        tot += 0.5 * (va + vb) * (b - a)
+    return tot / 1000.0
 
 
 def _is_asc(path):
