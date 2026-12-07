@@ -148,7 +148,9 @@ def run_checks(study):
     elif sim_h > 240:
         out.append(("warn", "A {:g}-hour run is long; most dam-break studies need 12-48 hours."
                     .format(sim_h)))
-    if not c["inflows"] and not c["rain"]:
+    lq = c.get("losses")
+    melt = bool(lq and lq.get("melt"))
+    if not c["inflows"] and not c["rain"] and not melt:
         out.append(("stop", "Add an inflow (a breach or a flow hydrograph) or rain: nothing puts "
                     "water in the model yet."))
     peak_q = 0.0
@@ -213,6 +215,9 @@ def run_checks(study):
                 out.append(("warn", "The watershed reaches the edge of the DEM, so part of it "
                             "may lie outside the DEM. Get a larger DEM or add the upstream "
                             "flow as an inflow."))
+    # losses
+    if lq:
+        out += loss_checks(c, lq, study.solver, src)
     # land cover
     if c.get("landcover"):
         if src.epsg is None and not src.wkt:
@@ -298,6 +303,55 @@ def run_checks(study):
     except OSError:
         pass
     return out, summary
+
+
+def loss_checks(c, q, solver, src):
+    """Findings for the losses settings (study.cfg["losses"])."""
+    from . import engine                         # here: engine imports this module
+    from .study import LOSS_SOLVERS
+    out = []
+    level = engine.losses_level()
+    extra = q["runon"] or q["frozen"] or q["melt"] or q["recovery_hours"]
+    if level == 0:
+        return [("stop", "This copy of Boann has no losses (they need Boann 11.1.0 or newer): "
+                 "turn the losses off or update the app.")]
+    if extra and level < 2:
+        out.append(("stop", "Ponded water soaking in, frozen ground, snowmelt and soil recovery "
+                    "need Boann 11.2.0 or newer; this copy only has the rain losses."))
+    if solver not in LOSS_SOLVERS:
+        out.append(("stop", "Losses run on acc, fv and nit; pick one of those (now {})."
+                    .format(solver)))
+    if not c["rain"] and not q["melt"] and not (q["runon"] and c["inflows"]):
+        out.append(("warn", "The losses act on rain and snowmelt (and, with ponded water "
+                    "soaking in, on inflow water); this study has none, so they do nothing."))
+    if q["runon"] and q["method"] != "greenampt":
+        out.append(("stop", "Ponded water soaking in needs the Green-Ampt method."))
+    if q["frozen"] == "limited" and q["frozen_cap"] is None:
+        out.append(("stop", "Frozen ground, limited: give how much water it can take (mm)."))
+    if q["method"] == "scs":
+        if q["cn_landcover"]:
+            if src.epsg is None and not src.wkt:
+                out.append(("stop", "Curve numbers from land cover need the DEM's coordinate "
+                            "system (EPSG code or .prj)."))
+            else:
+                out.append(("ok", "Curve numbers from NLCD 2021 land cover with soil group {} "
+                            "(TR-55); the land cover downloads when the run starts if it is "
+                            "not here yet.".format(q["hsg"])))
+        elif q["cn"] < 30:
+            out.append(("warn", "A curve number of {:g} lets almost no rain run off; most "
+                        "ground is 55-95.".format(q["cn"])))
+        else:
+            out.append(("ok", "Losses: curve number {:g} on every cell.".format(q["cn"])))
+    elif q["method"] == "greenampt":
+        out.append(("ok", "Losses: Green-Ampt, {} at {:.0%} wetness{}.".format(
+            q["texture"], q["saturation"], "; ponded water soaks in" if q["runon"] else "")))
+    if q["melt"] and q["swe"] is None:
+        out.append(("warn", "Snowmelt with no snow water equivalent (SWE) melts for as long as "
+                    "the series says; give the SWE on the ground to stop it when the snow is "
+                    "gone."))
+    if q["frozen"] and q["frozen_until"] is None:
+        out.append(("ok", "Frozen ground ({}) for the whole run.".format(q["frozen"])))
+    return out
 
 
 def blocking(findings):

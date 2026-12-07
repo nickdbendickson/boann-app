@@ -120,7 +120,7 @@ $("steps").onclick = (ev) => { const b = ev.target.closest("button"); if (b) sho
 function markSteps() {
   const c = S.cur && S.cur.cfg; if (!c) return;
   const done = { terrain: !!(S.cur.dem && !S.cur.dem.error), area: !!(S.cur.dem && !S.cur.dem.error),
-                 water: c.inflows.length > 0 || !!c.rain, gauges: c.gauges.length > 0,
+                 water: c.inflows.length > 0 || !!c.rain || !!(c.losses && c.losses.melt), gauges: c.gauges.length > 0,
                  structures: c.culverts.length + c.bridges.length > 0,
                  run: !!(S.studies.find((s) => s.id === S.cur.id)?.results), results: false };
   document.querySelectorAll("#steps button").forEach((b) => b.classList.toggle("done", !!done[b.dataset.step]));
@@ -146,6 +146,7 @@ function fillForms() {
   renderInflows();
   $("rainOn").checked = !!c.rain; $("rainBox").hidden = !c.rain;
   if (c.rain) $("rainSeries").value = c.rain.map((r) => r.join(", ")).join("\n");
+  fillLosses();
   renderGauges();
   renderStructures();
   $("lcOn").checked = !!c.landcover; $("lcBox").hidden = !c.landcover;
@@ -405,6 +406,50 @@ function rainFromForm() {
 $("rainOn").onchange = () => { $("rainBox").hidden = !$("rainOn").checked; if (!$("rainOn").checked) change({ rain: null }, true); };
 ["rainDepth", "rainHours"].forEach((id) => ($(id).onchange = () => { try { const r = rainFromForm(); if (r) { $("rainSeries").value = seriesText(r); change({ rain: r }, true); } } catch (e) { fail(e); } }));
 $("rainSeries").onchange = () => { try { $("rainDepth").value = ""; change({ rain: parseSeries($("rainSeries").value) }, true); } catch (e) { fail(e); } };
+
+// ------------------------------------------------------------------ losses
+const TEXTURES = ["sand", "loamy sand", "sandy loam", "loam", "silt loam", "sandy clay loam",
+  "clay loam", "silty clay loam", "sandy clay", "silty clay", "clay"];
+$("lossTexture").innerHTML = TEXTURES.map((t) => `<option value="${t}">${t}</option>`).join("");
+function fillLosses() {
+  const q = S.cur.cfg.losses;
+  const level = (S.info && S.info.losses) || 0;
+  $("lossOn").disabled = level === 0;
+  $("lossOn").checked = !!q; $("lossBox").hidden = !q;
+  $("lossNote").textContent = level === 0 ? "This copy of Boann has no losses (Boann 11.1.0 or newer)." :
+    (q ? "" : "Off: all rain runs off.");
+  if (!q) return;
+  $("lossMethod").value = q.method; $("lossCn").value = q.cn ?? 75; $("lossCnLc").checked = !!q.cn_landcover;
+  $("lossHsg").value = q.hsg || "C"; $("lossTexture").value = q.texture || "loam";
+  $("lossSat").value = q.saturation ?? 0.3; $("lossRunon").checked = !!q.runon;
+  $("lossRecover").value = q.recovery_hours ?? ""; $("lossFrozen").value = q.frozen || "";
+  $("lossFrozenCap").value = q.frozen_cap ?? ""; $("lossFrozenUntil").value = q.frozen_until ?? "";
+  $("lossMelt").value = q.melt ? seriesText(q.melt) : ""; $("lossSwe").value = q.swe ?? "";
+  $("lossScs").hidden = q.method !== "scs"; $("lossGa").hidden = q.method !== "greenampt";
+  $("lossCn").disabled = !!q.cn_landcover;
+  // 11.2.0 parts need the newer engine
+  for (const id of ["lossRunon", "lossRecover", "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe"])
+    $(id).disabled = level < 2;
+}
+function lossesFromForm() {
+  if (!$("lossOn").checked) return null;
+  const num = (id) => ($(id).value === "" ? null : +$(id).value);
+  const melt = $("lossMelt").value.trim();
+  return { method: $("lossMethod").value, cn: num("lossCn"), cn_landcover: $("lossCnLc").checked,
+           hsg: $("lossHsg").value, texture: $("lossTexture").value, saturation: num("lossSat"),
+           runon: $("lossRunon").checked, recovery_hours: num("lossRecover"), frozen: $("lossFrozen").value,
+           frozen_cap: num("lossFrozenCap"), frozen_until: num("lossFrozenUntil"),
+           melt: melt ? parseSeries(melt) : null, swe: num("lossSwe") };
+}
+["lossOn", "lossMethod", "lossCn", "lossCnLc", "lossHsg", "lossTexture", "lossSat", "lossRunon", "lossRecover",
+ "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe"].forEach((id) => ($(id).onchange = () => {
+  try {
+    if (id === "lossOn" && $("lossOn").checked && !S.cur.cfg.losses)
+      S.cur.cfg.losses = { method: "scs", cn: 75, hsg: "C", texture: "loam", saturation: 0.3 };
+    const q = id === "lossOn" && $("lossOn").checked ? S.cur.cfg.losses : lossesFromForm();
+    S.cur.cfg.losses = q; change({ losses: q }, true); fillLosses(); markSteps();
+  } catch (e) { fail(e); }
+}));
 
 // ------------------------------------------------------------------ gauges
 function renderGauges() {

@@ -271,7 +271,7 @@ def record(study):
         r = json.load(f)
     keep = {}
     for k in ("boann_version", "solver", "solver_version", "device", "backend", "crs",
-              "warnings", "started", "finished", "wall_s", "mass_balance", "command"):
+              "warnings", "started", "finished", "wall_s", "mass_balance", "command", "losses"):
         if k in r:
             keep[k] = r[k]
     keep["outputs"] = [os.path.basename(o.get("path", "")) for o in r.get("outputs", [])]

@@ -65,6 +65,20 @@ def solvers():
             if s != "dg2" or os.path.isfile(os.path.join(hydro, "engine_dg2.py"))]
 
 
+def losses_level():
+    """What this copy of Boann's losses can do: 0 none (before 11.1.0), 1 rain losses (curve
+    number, Green-Ampt; 11.1.0), 2 also run-on, frozen ground, snowmelt and recovery (11.2.0)."""
+    try:
+        hydro = _hydro_dir()
+    except Exception:
+        return 0
+    p = os.path.join(hydro, "losses.py") if hydro else None
+    if not p or not os.path.isfile(p):
+        return 0
+    with open(p, encoding="utf-8", errors="replace") as f:
+        return 2 if "def runon_capacity" in f.read() else 1
+
+
 def _env():
     env = dict(os.environ)
     root = boann_root()
@@ -111,7 +125,7 @@ def call(*args, timeout=120):
 
 def info():
     """Boann's version, solvers and the device a run would use."""
-    out = {"pinned": None, "solvers": solvers()}
+    out = {"pinned": None, "solvers": solvers(), "losses": losses_level()}
     if os.path.isfile(LOCK):
         with open(LOCK, encoding="utf-8") as f:
             out["pinned"] = f.read().strip()

@@ -17,6 +17,13 @@ study.json
     floor; energy: debris at the entrance)}],
     bridges [{name, x1, y1, x2, y2 (the upstream deck edge, abutment to abutment), deck_top,
     low_chord (None = from the DEM / deck depth), piers, pier_width}]
+    losses (None = all rain runs off; Boann 11.1.0 / 11.2.0) {method (scs | greenampt | none),
+    cn, cn_landcover (true = curve numbers from NLCD land cover and the soil group hsg A-D),
+    texture (Green-Ampt: one of TEXTURES), saturation (0-1, the soil's wetness at the start),
+    runon (Green-Ampt: water standing on the ground soaks in too), frozen ("" | restricted |
+    limited | unlimited), frozen_cap (mm), frozen_until (hours; None = frozen all run),
+    melt ([[hour, mm/h], ...] or None), swe (mm of snow water on the ground, None = no limit),
+    recovery_hours (None = the soil does not recover between bursts)}
     Structure sizes, inverts and deck levels are metres; their positions are in the DEM's
     coordinates like every other point.
 
@@ -52,7 +59,14 @@ SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday", "cell": None,
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
             "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
-            "watershed": None, "culverts": [], "bridges": [], "dem_source": None}
+            "watershed": None, "culverts": [], "bridges": [], "dem_source": None, "losses": None}
+LOSS_METHODS = ("scs", "greenampt", "none")
+FROZEN = ("", "restricted", "limited", "unlimited")
+HSG = ("A", "B", "C", "D")
+# USDA texture classes in the order `boann losses greenampt --texture` numbers them (1-11)
+TEXTURES = ("sand", "loamy sand", "sandy loam", "loam", "silt loam", "sandy clay loam",
+            "clay loam", "silty clay loam", "sandy clay", "silty clay", "clay")
+LOSS_SOLVERS = ("acc", "fv", "nit")
 CULVERT_SHAPES = ("box", "pipe")
 CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_0",
                   "pipe_concrete_square_headwall", "pipe_concrete_groove_headwall",
@@ -204,6 +218,7 @@ class Study(object):
                 raise StudyError("culvert {}: blockage method is area or energy".format(d["name"]))
             culverts.append(d)
         c["culverts"] = culverts
+        c["losses"] = _losses(c.get("losses"))
         bridges = []
         for i, q in enumerate(c["bridges"] or []):
             d = {"name": safe_name(q.get("name"), "bridge{}".format(i + 1))}
@@ -422,6 +437,73 @@ class Study(object):
             bl.append(" ".join(parts))
         return cl, bl, notes
 
+    # ------------------------------------------------------------ losses
+
+    def _write_losses(self, g, notes):
+        """The case's [losses] table (and its grids and melt file in model/), or {} for none.
+        Grids come from Boann's own `boann losses` command, so the tables are Boann's."""
+        q = self.cfg.get("losses")
+        if not q:
+            return {}
+        from . import engine                     # here: engine imports this module
+        t = {"method": q["method"]}
+        m = self.model
+
+        def boann_losses(*args):
+            rc, so, se = engine.call("losses", *args)
+            if rc != 0:
+                raise StudyError("boann losses {} failed: {}".format(args[0], (se or so).strip()
+                                                                   [-400:]))
+        if q["method"] == "scs":
+            if q["cn_landcover"]:
+                classes = self.landcover_classes(self.model_dem_native())
+                raster.write_asc(os.path.join(m, "lc.asc"), raster.Grid(
+                    np.where(np.isfinite(g.z), classes, np.nan), g.xll, g.yll, g.dx), fmt="%.0f")
+                hsg = float(HSG.index(q["hsg"]) + 1)
+                raster.write_asc(os.path.join(m, "hsg.asc"), raster.Grid(
+                    np.where(np.isfinite(g.z), hsg, np.nan), g.xll, g.yll, g.dx), fmt="%.0f")
+                boann_losses("cn", "--landcover", os.path.join(m, "lc.asc"), "--hsg",
+                             os.path.join(m, "hsg.asc"), "--out", os.path.join(m, "cn.asc"))
+                t["cn_file"] = "cn.asc"
+                t["cn"] = q["cn"]                # cells the table has no class for
+                notes.append("Curve numbers from NLCD 2021 land cover and soil group {} "
+                             "(TR-55 Tables 2-2a-c; cn.asc)".format(q["hsg"]))
+            else:
+                t["cn"] = q["cn"]
+            if q["recovery_hours"]:
+                t["dry_hours"] = q["recovery_hours"]
+        elif q["method"] == "greenampt":
+            tex = float(TEXTURES.index(q["texture"]) + 1)
+            raster.write_asc(os.path.join(m, "tex.asc"), raster.Grid(
+                np.where(np.isfinite(g.z), tex, np.nan), g.xll, g.yll, g.dx), fmt="%.0f")
+            boann_losses("greenampt", "--texture", os.path.join(m, "tex.asc"), "--out",
+                         os.path.join(m, "ga"), "--saturation", "{:g}".format(q["saturation"]))
+            t.update(ks_file="ga_ks.asc", psi_file="ga_psi.asc", dtheta_file="ga_dtheta.asc")
+            if q["runon"]:
+                t["runon"] = True
+            if q["recovery_hours"]:
+                t["recovery_hours"] = q["recovery_hours"]
+            notes.append("Green-Ampt soil: {} at {:.0%} wetness (Rawls et al. 1983 Table 1)"
+                         .format(q["texture"], q["saturation"]))
+        if q["frozen"]:
+            t["frozen"] = q["frozen"]
+            if q["frozen_cap"] is not None:
+                t["frozen_cap"] = q["frozen_cap"]
+            if q["frozen_until"] is not None:
+                t["frozen_until"] = q["frozen_until"]
+        if q["melt"]:
+            s = list(q["melt"])
+            if s[-1][0] < self.cfg["hours"]:
+                s.append([self.cfg["hours"] + 1.0, s[-1][1]])
+            with open(os.path.join(m, "melt.rain"), "w") as f:
+                f.write("snowmelt written by the Boann app (mm/h, hours)\n{} hours\n".format(len(s)))
+                for tt, v in s:
+                    f.write("{:.4f} {:.4f}\n".format(v, tt))
+            t["snowmelt_file"] = "melt.rain"
+            if q["swe"] is not None:
+                t["swe"] = q["swe"]
+        return t
+
     # ------------------------------------------------------------ writing the model
 
     def write_model(self):
@@ -430,7 +512,9 @@ class Study(object):
         g = self.model_dem()
         os.makedirs(self.model, exist_ok=True)
         for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml",
-                     "n.asc", "culverts.txt", "bridges.txt", "app_notes.json"):
+                     "n.asc", "culverts.txt", "bridges.txt", "app_notes.json", "melt.rain",
+                     "lc.asc", "hsg.asc", "cn.asc", "tex.asc", "ga_ks.asc", "ga_psi.asc",
+                     "ga_dtheta.asc"):
             p = os.path.join(self.model, name)
             if os.path.exists(p):
                 os.remove(p)
@@ -503,6 +587,7 @@ class Study(object):
                 f.write("# name x1 y1 x2 y2 key=value (metres), written by the Boann app\n")
                 f.write("\n".join(bl) + "\n")
             sources["bridges"] = "bridges.txt"
+        losses_table = self._write_losses(g, notes)
         with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
             json.dump(notes, f, indent=1)
         if g.epsg:
@@ -514,7 +599,8 @@ class Study(object):
             "# study: {}".format(self.cfg["name"].replace("\n", " ")),
             "# preset: {}; run it again with: boann run case.toml".format(self.cfg["preset"]), ""]
         for title, table in (("domain", domain), ("time", tm), ("sources", sources),
-                             ("output", output), ("solver", {"name": self.solver})):
+                             ("output", output), ("solver", {"name": self.solver}),
+                             ("losses", losses_table)):
             if not table:
                 continue
             lines.append("[{}]".format(title))
@@ -570,6 +656,42 @@ class Study(object):
         p = os.path.join(self.model, "results")
         if os.path.isdir(p):
             shutil.rmtree(p)
+
+
+def _losses(q):
+    """The losses settings checked for kind and range, or None."""
+    if not q:
+        return None
+    d = {"method": str(q.get("method") or "scs").lower()}
+    if d["method"] not in LOSS_METHODS:
+        raise StudyError("losses: the method is scs (curve number), greenampt or none")
+    d["cn"] = _number(q.get("cn") if q.get("cn") not in (None, "") else 75, "curve number")
+    if not 1 <= d["cn"] <= 100:
+        raise StudyError("the curve number is 1 to 100")
+    d["cn_landcover"] = bool(q.get("cn_landcover"))
+    d["hsg"] = str(q.get("hsg") or "C").upper()
+    if d["hsg"] not in HSG:
+        raise StudyError("the soil group is A, B, C or D")
+    d["texture"] = str(q.get("texture") or "loam").lower()
+    if d["texture"] not in TEXTURES:
+        raise StudyError("unknown soil texture {!r}".format(d["texture"]))
+    d["saturation"] = _number(q.get("saturation") if q.get("saturation") not in (None, "")
+                              else 0.3, "saturation")
+    if not 0.0 <= d["saturation"] <= 1.0:
+        raise StudyError("the soil's starting wetness (saturation) is 0 to 1")
+    d["runon"] = bool(q.get("runon"))
+    d["frozen"] = str(q.get("frozen") or "").lower()
+    if d["frozen"] not in FROZEN:
+        raise StudyError("frozen ground is restricted, limited or unlimited")
+    for k in ("frozen_cap", "frozen_until", "swe", "recovery_hours"):
+        v = q.get(k)
+        d[k] = None if v in (None, "") else _number(v, k.replace("_", " "))
+        if d[k] is not None and d[k] < 0:
+            raise StudyError("{} must not be negative".format(k.replace("_", " ")))
+    melt = q.get("melt")
+    d["melt"] = [[_number(t, "melt hour"), _number(v, "melt")] for t, v in melt] if melt \
+        else None
+    return d
 
 
 def rain_depth_m(series, hours):

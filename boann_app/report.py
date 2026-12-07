@@ -177,6 +177,26 @@ def build(study, run_status=None):
         ("Inflows", inflow_txt),
         ("Rain", rain_txt),
     ]
+    lq = c.get("losses")
+    if lq:
+        parts = [{"scs": "curve number " + ("from land cover, soil group " + lq["hsg"]
+                                            if lq["cn_landcover"] else "{:g}".format(lq["cn"])),
+                  "greenampt": "Green-Ampt, {} at {:.0%} wetness".format(lq["texture"],
+                                                                         lq["saturation"]),
+                  "none": "no soil method"}[lq["method"]]]
+        if lq["runon"]:
+            parts.append("ponded water soaks in")
+        if lq["frozen"]:
+            parts.append("frozen ground ({})".format(lq["frozen"]))
+        if lq["melt"]:
+            parts.append("snowmelt" + (", {:g} mm SWE".format(lq["swe"]) if lq["swe"] is not None
+                                       else ""))
+        if lq["recovery_hours"]:
+            parts.append("recovers after {:g} h dry".format(lq["recovery_hours"]))
+        rl = (results.record(study) or {}).get("losses")
+        if rl and rl.get("loss_m3") is not None:
+            parts.append("{:,.0f} m3 soaked up".format(rl["loss_m3"]))
+        items.append(("Losses", "; ".join(parts)))
     if c.get("dem_source"):
         items.insert(1, ("Source", c["dem_source"]))
     if c.get("landcover"):

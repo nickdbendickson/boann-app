@@ -142,6 +142,40 @@
               </div>
               <details><summary>Or a rain series (hour, mm/h per line)</summary><textarea id="rainSeries" rows="5"></textarea></details>
             </div>
+            <h4>Losses (water the ground soaks up)</h4>
+            <div class="row">
+              <label class="inline"><input type="checkbox" id="lossOn"> Losses</label>
+              <span class="muted small" id="lossNote">Off: all rain runs off.</span>
+            </div>
+            <div id="lossBox" hidden>
+              <label>Method<select id="lossMethod">
+                <option value="scs">Curve number (SCS)</option>
+                <option value="greenampt">Green-Ampt (soil texture)</option>
+                <option value="none">None (frozen ground or snowmelt only)</option>
+              </select></label>
+              <div id="lossScs" class="grid2">
+                <label>Curve number<input id="lossCn" type="number" min="1" max="100" step="any"></label>
+                <label class="inline"><input type="checkbox" id="lossCnLc"> From land cover</label>
+                <label>Soil group<select id="lossHsg"><option>A</option><option>B</option><option>C</option><option>D</option></select></label>
+              </div>
+              <div id="lossGa" class="grid2" hidden>
+                <label>Soil texture<select id="lossTexture"></select></label>
+                <label>Wetness at the start (0-1)<input id="lossSat" type="number" min="0" max="1" step="0.05"></label>
+                <label class="inline"><input type="checkbox" id="lossRunon"> Ponded water soaks in too</label>
+              </div>
+              <label>Soil recovers after a dry spell of (hours; empty = never)<input id="lossRecover" type="number" min="0" step="any"></label>
+              <details><summary>Frozen ground</summary>
+                <div class="grid2">
+                  <label>Frozen<select id="lossFrozen"><option value="">No</option><option value="restricted">Restricted (ice lens: nothing soaks in)</option><option value="limited">Limited (soaks in up to a total)</option><option value="unlimited">Unlimited (everything soaks in)</option></select></label>
+                  <label>Limited: total it takes (mm)<input id="lossFrozenCap" type="number" min="0" step="any"></label>
+                  <label>Thaws after (hours; empty = frozen all run)<input id="lossFrozenUntil" type="number" min="0" step="any"></label>
+                </div>
+              </details>
+              <details><summary>Snowmelt</summary>
+                <label>Melt rate series (hour, mm/h per line)<textarea id="lossMelt" rows="4"></textarea></label>
+                <label>Snow water equivalent on the ground (mm; empty = no limit)<input id="lossSwe" type="number" min="0" step="any"></label>
+              </details>
+            </div>
           </div>
           <!-- structures -->
           <div class="step" data-step="structures">
