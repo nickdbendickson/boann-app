@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0
+
+- Download a DEM from USGS 3DEP for a point and area (any cell size from 1 m), saved as a
+  GeoTIFF in the study's UTM zone.
+- Find watershed: click an outlet and the app traces what drains to it, draws it, and can fit
+  the model area to it. Rain runs are checked for an area that cuts the watershed or a
+  watershed that runs off the DEM.
+- Manning's n from NLCD 2021 land cover, with an editable table of n by class.
+- Culverts (acc, fv, nit) and bridges (acc) drawn on the map and sent to Boann, with inverts and
+  deck levels from the DEM when not given.
+- Hazard classes H1-H6 (ARR 2019) as a map layer, a GeoTIFF and a table in the report (now
+  three pages, with the model notes).
+- Results in metres or feet.
+- The rain total and volume error are worked out by the app for rain runs (Boann 10.9's mass
+  CSV counts its running rain volume as a rate).
+- GeoTIFFs placed by a ModelTransformation tag read; the app writes GeoTIFFs too.
+- Mac bundles are signed and notarized when the repository has the signing secrets.
+- A QGIS plugin (qgis_plugin/boann_qgis): a study dock and two Processing tools (run a study,
+  find a watershed), studies shared with the app, results loaded as styled layers; built with
+  kernels for every system by the qgis-plugin workflow.
+- Inside QGIS, Boann runs with QGIS's own Python (engine.python_exe).
+
 ## 0.1.0
 
 The first version: study wizard (terrain, area and accuracy, water, gauges, check and run,

@@ -15,7 +15,7 @@ import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import basemap, checks, engine, raster, report, results
+from . import basemap, checks, engine, fetch, raster, report, results, watershed
 from .study import PRESETS, Study, StudyError, breach_series, safe_name
 from .version import APP_VERSION
 
@@ -89,7 +89,8 @@ class App(object):
         return {"id": sid, "cfg": s.cfg, "dem": self.dem_info(s), "solver": s.solver,
                 "cell": s.cell if s.cfg.get("dem") and not (self.dem_info(s) or {}).get("error")
                 else None,
-                "presets": PRESETS, "running": bool(run and run.state in ("running", "starting",
+                "presets": PRESETS, "nlcd": {str(k): v for k, v in fetch.NLCD.items()},
+                "running": bool(run and run.state in ("running", "starting",
                                                                           "cancelling"))}
 
     def start_run(self, sid):
@@ -114,6 +115,11 @@ def _finish(s):
     """After a run: outputs back on a feet DEM's grid, then the PDF report (a report that fails
     is reported in the log, not as a failed run)."""
     s.reframe_results()
+    try:
+        results.write_hazard_tif(s)
+    except Exception as e:
+        import sys
+        print("the hazard class grid could not be written: {}".format(e), file=sys.stderr)
     try:
         report.write(s)
     except Exception as e:
@@ -276,6 +282,33 @@ class Handler(BaseHTTPRequestHandler):
         what = rest[0]
         if what == "dem" and method == "POST":
             return self._dem(s, sid)
+        if what == "dem3dep" and method == "POST":
+            return self._dem3dep(s, sid)
+        if what == "watershed" and method == "POST":
+            b = self._body_json()
+            if b.get("clear"):
+                with s.lock:
+                    s.cfg["watershed"] = None
+                    s.save()
+                return self._send(200, a.study_json(sid))
+            return self._send(200, self._watershed(s, sid, float(b["x"]), float(b["y"])))
+        if what == "watershed.png":
+            p = os.path.join(s.folder, "inputs", "watershed.npz")
+            if not os.path.isfile(p):
+                raise LookupError("no watershed yet")
+            with np_load(p) as d:
+                m = d["mask"]
+            rgba = _mask_rgba(m)
+            return self._send(200, raster.png_bytes(rgba), "image/png")
+        if what == "landcover" and method == "POST":
+            classes = s.landcover_classes()
+            vals, counts = _unique(classes)
+            table = s.n_table()
+            rows = [{"class": int(v), "name": fetch.NLCD.get(int(v), ("No data", None))[0],
+                     "share": float(n) / classes.size, "n": table.get(int(v))}
+                    for v, n in zip(vals, counts)]
+            rows.sort(key=lambda r: -r["share"])
+            return self._send(200, {"classes": rows})
         if what == "terrain.png":
             g = s.source_dem()
             return self._send(200, raster.terrain_png(g), "image/png")
@@ -342,6 +375,56 @@ class Handler(BaseHTTPRequestHandler):
                               {"Content-Disposition": 'attachment; filename="{}"'.format(rest[1])})
         raise LookupError("no such API call")
 
+    def _dem3dep(self, s, sid):
+        """A DEM downloaded from USGS 3DEP around a point ({lat, lon, size_km, cell})."""
+        b = self._body_json()
+        try:
+            lat, lon = float(b["lat"]), float(b["lon"])
+            size_km, cell = float(b.get("size_km", 5)), float(b.get("cell", 3))
+        except (KeyError, TypeError, ValueError):
+            raise StudyError("give the latitude, longitude, area size (km) and cell size (m)")
+        inputs = os.path.join(s.folder, "inputs")
+        os.makedirs(inputs, exist_ok=True)
+        name = "3dep_{:.5f}_{:.5f}_{:g}km_{:g}m.tif".format(lat, lon, size_km, cell).replace(
+            "-", "m")
+        target = os.path.join(inputs, name)
+        try:
+            fetch.dem_3dep(lon, lat, size_km, cell, target)
+        except fetch.FetchError as e:
+            raise StudyError(str(e))
+        old = dict(s.cfg)
+        s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
+                  "culverts": [], "bridges": [],
+                  "dem_source": "USGS 3DEP ({:g} m), {:.5f}, {:.5f}, {:g} km square, "
+                                "downloaded {}".format(cell, lat, lon, size_km,
+                                                       time.strftime("%Y-%m-%d"))})
+        try:
+            s.source_dem()
+        except (raster.RasterError, StudyError, OSError) as e:
+            s.cfg = old
+            raise StudyError(str(e))
+        s.save()
+        return self._send(200, self.app.study_json(sid))
+
+    def _watershed(self, s, sid, x, y):
+        g = s.source_dem()
+        try:
+            r = watershed.find(g, x, y, s.k)
+        except watershed.WatershedError as e:
+            raise StudyError(str(e))
+        t = r["grid"]
+        inputs = os.path.join(s.folder, "inputs")
+        os.makedirs(inputs, exist_ok=True)
+        import numpy as np
+        np.savez_compressed(os.path.join(inputs, "watershed.npz"), mask=r["mask"])
+        info = {"outlet": r["outlet"], "area_km2": round(r["area_km2"], 4), "bbox": r["bbox"],
+                "touches_edge": r["touches_edge"], "bounds": list(t.bounds)}
+        with s.lock:
+            s.cfg["watershed"] = info
+            s.save()
+        out = self.app.study_json(sid)
+        return out
+
     def _dem(self, s, sid):
         """A DEM by upload (the file's bytes, name in X-Filename) or by path ({"path": ...})."""
         ctype = self.headers.get("Content-Type") or ""
@@ -373,7 +456,8 @@ class Handler(BaseHTTPRequestHandler):
             if ext == ".prj":                       # a .prj beside an uploaded .asc
                 return self._send(200, a_json(self.app, sid))
         old = dict(s.cfg)
-        s.update({"dem": target, "area": None, "inflows": [], "gauges": []})
+        s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
+                  "culverts": [], "bridges": [], "dem_source": None})
         try:
             s.source_dem()                          # read (and cache) it now: refuse a bad file
         except (raster.RasterError, StudyError, OSError) as e:
@@ -381,6 +465,28 @@ class Handler(BaseHTTPRequestHandler):
             raise StudyError(str(e))
         s.save()
         return self._send(200, self.app.study_json(sid))
+
+
+def np_load(p):
+    import numpy as np
+    return np.load(p, allow_pickle=False)
+
+
+def _unique(a):
+    import numpy as np
+    return np.unique(a, return_counts=True)
+
+
+def _mask_rgba(m):
+    import numpy as np
+    m, _ = raster.decimate(m, 1600)
+    rgba = np.zeros(m.shape + (4,), dtype=np.uint8)
+    rgba[m] = (124, 77, 255, 70)
+    # outline: watershed cells beside a non-watershed cell
+    p = np.pad(m, 1, constant_values=False)
+    edge = m & ~(p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:])
+    rgba[edge] = (98, 0, 234, 255)
+    return rgba
 
 
 def a_json(app, sid):

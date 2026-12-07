@@ -52,8 +52,32 @@ def _env():
     return env
 
 
+def python_exe():
+    """The Python that runs Boann: this one, or, inside QGIS (where sys.executable is the QGIS
+    program), the Python QGIS ships with. BOANN_PYTHON overrides."""
+    env = os.environ.get("BOANN_PYTHON")
+    if env and os.path.isfile(env):
+        return env
+    exe = sys.executable or ""
+    if os.path.basename(exe).lower().startswith("python"):
+        return exe
+    cands = [os.path.join(sys.exec_prefix, "python.exe"), os.path.join(sys.prefix, "python.exe"),
+             os.path.join(sys.exec_prefix, "bin", "python3"), os.path.join(sys.prefix, "bin",
+                                                                            "python3"),
+             os.path.join(os.path.dirname(exe), "python3"),
+             os.path.join(os.path.dirname(exe), "bin", "python3"),
+             os.path.join(os.path.dirname(exe), "python.exe")]
+    v = "python{}.{}".format(*sys.version_info[:2])
+    cands += [os.path.join(sys.exec_prefix, "bin", v), os.path.join(os.path.dirname(exe), v)]
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    import shutil as _sh
+    return _sh.which(v) or _sh.which("python3") or exe
+
+
 def boann_cmd(*args):
-    return [sys.executable, "-m", "boann.hydro"] + list(args)
+    return [python_exe(), "-m", "boann.hydro"] + list(args)
 
 
 def call(*args, timeout=120):

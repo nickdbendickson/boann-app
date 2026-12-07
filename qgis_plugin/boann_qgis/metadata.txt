@@ -1,0 +1,14 @@
+[general]
+name=Boann flood studies
+qgisMinimumVersion=3.28
+description=Set up, check and run 2-D flood studies with the Boann engine inside QGIS: a DEM layer, a breach, flow or rain, culverts and bridges from line layers, land-cover roughness, watershed tracing, and the results loaded as styled layers with a PDF report.
+about=The QGIS front end of the Boann app. Studies are the same folders the Boann app uses (~/Boann Studies by default), so a study set up here opens in the app and the other way round. Boann runs as a separate process with the Python that comes with QGIS; its CPU kernels are prebuilt for Windows, macOS and Linux, and Apple silicon Macs use the GPU (Metal).
+version=0.2.0
+author=PierreD
+email=pierred@example.invalid
+category=Raster
+tags=flood,hydraulics,dam break,inundation,2d model,hazard
+experimental=True
+deprecated=False
+hasProcessingProvider=yes
+icon=icon.png
