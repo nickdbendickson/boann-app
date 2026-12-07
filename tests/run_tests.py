@@ -18,27 +18,38 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from boann_app import checks, engine, raster, results  # noqa: E402
+from boann_app import basemap, checks, engine, raster, report, results  # noqa: E402
 from boann_app.study import Study, StudyError, breach_series  # noqa: E402
 
 DATA = os.path.join(HERE, "data")
 
 
-def valley(folder, ny=150, nx=240, dx=4.0):
+def valley(folder, ny=150, nx=240, dx=4.0, feet=False):
     """A small valley DEM (ASCII + .prj, UTM 14N) running west to east; returns its path and the
-    channel's (x, y) near the west end."""
+    channel's (x, y) near the west end. feet: the same valley with coordinates and heights in US
+    survey feet (a State Plane feet .prj)."""
     yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
     centre = ny / 2 + 0.15 * ny * np.sin(xx / nx * 2.2 * np.pi)
     across = np.abs(yy - centre) * dx
     z = 400 + 0.004 * (nx - xx) * dx + 0.03 * across + 2.0 * np.tanh(across / 40.0)
     g = raster.Grid(z, 600000.0, 5200000.0, dx)
-    p = os.path.join(folder, "valley.asc")
-    raster.write_asc(p, g)
-    with open(os.path.join(folder, "valley.prj"), "w") as f:
-        f.write('PROJCS["NAD83 / UTM zone 14N",GEOGCS["NAD83"],UNIT["metre",1],'
-                'AUTHORITY["EPSG","26914"]]')
     r = int(round(centre[0, 4]))
-    return p, (600000.0 + 4.5 * dx, 5200000.0 + ny * dx - (r + 0.5) * dx)
+    src = (600000.0 + 4.5 * dx, 5200000.0 + ny * dx - (r + 0.5) * dx)
+    name = "valley_ft" if feet else "valley"
+    if feet:
+        f = 3937.0 / 1200.0
+        g = raster.scale_grid(g, f, f)
+        src = (src[0] * f, src[1] * f)
+    p = os.path.join(folder, name + ".asc")
+    raster.write_asc(p, g, fmt="%.6f")
+    with open(os.path.join(folder, name + ".prj"), "w") as fh:
+        if feet:
+            fh.write('PROJCS["NAD83 / North Dakota South (ftUS)",GEOGCS["NAD83"],'
+                     'UNIT["US survey foot",0.304800609601219],AUTHORITY["EPSG","2266"]]')
+        else:
+            fh.write('PROJCS["NAD83 / UTM zone 14N",GEOGCS["NAD83"],UNIT["metre",1],'
+                     'AUTHORITY["EPSG","26914"]]')
+    return p, src
 
 
 class RasterTests(unittest.TestCase):
@@ -77,6 +88,44 @@ class RasterTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
 
 
+class BasemapTests(unittest.TestCase):
+    # (EPSG, x, y) of lon -100.7, lat 47.1 (NAD83), from GDAL's gdaltransform
+    KNOWN = ((26914, 370999.2216, 5217678.9592), (2265, 1918687.5794, 36541.9477),
+             (2266, 1918694.3318, 522787.8762), (32120, 584815.9742, 11137.9856),
+             (5070, -358421.7565, 2687619.7992), (3857, -11209872.7229, 5958411.9200))
+
+    def test_projections_match_gdal(self):
+        for epsg, x, y in self.KNOWN:
+            p = basemap.from_epsg(epsg)
+            fx, fy = p.forward(-100.7, 47.1)
+            self.assertLess(max(abs(fx - x), abs(fy - y)), 0.01, epsg)
+            lon, lat = p.inverse(x, y)
+            self.assertLess(max(abs(lon + 100.7), abs(lat - 47.1)), 1e-7, epsg)
+
+    def test_wkt_projection(self):
+        wkt = ('PROJCS["NAD83 / North Dakota South (ft)",GEOGCS["NAD83"],'
+               'PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["latitude_of_origin",45.6666666666667],'
+               'PARAMETER["central_meridian",-100.5],PARAMETER["standard_parallel_1",47.4833333333333],'
+               'PARAMETER["standard_parallel_2",46.1833333333333],PARAMETER["false_easting",1968503.937],'
+               'PARAMETER["false_northing",0],UNIT["foot",0.3048]]')
+        fx, fy = basemap.from_wkt(wkt).forward(-100.7, 47.1)
+        self.assertLess(max(abs(fx - 1918694.3318), abs(fy - 522787.8762)), 0.01)
+        self.assertEqual(raster.wkt_info(wkt)[1], "ft")
+
+    def test_tiles_cover_the_box(self):
+        p = basemap.from_epsg(26914)
+        t = basemap.tiles_for(p, (600000, 5200000, 601600, 5201000), 2.0)
+        self.assertTrue(0 < len(t) <= 150)
+        self.assertTrue(all(t[0]["z"] == x["z"] for x in t))
+        xs = [c[0] for x in t for c in (x["p0"], x["p1"])]
+        self.assertLessEqual(min(xs), 600000)
+        self.assertGreaterEqual(max(xs), 601600)
+
+    def test_feet_epsg_units(self):
+        self.assertEqual(raster.epsg_units(2266), "ft")       # North Dakota: international feet
+        self.assertEqual(raster.epsg_units(2232), "ftUS")
+
+
 class StudyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -112,8 +161,8 @@ class StudyTests(unittest.TestCase):
         f, _ = checks.run_checks(self.study(roughness=0.5))
         self.assertTrue(any("Manning" in t for t in checks.blocking(f)))
 
-    def test_feet_and_degrees_blocked(self):
-        for name, word in (("small_feet.tif", "feet"), ("small_geographic.tif", "degrees")):
+    def test_degrees_blocked(self):
+        for name, word in (("small_geographic.tif", "degrees"),):
             s = Study(os.path.join(self.tmp, name))
             s.update({"dem": os.path.join(DATA, name), "rain": [[0, 10], [1, 10]]})
             f, _ = checks.run_checks(s)
@@ -147,14 +196,17 @@ class StudyTests(unittest.TestCase):
 
 
 def boann_found():
+    """Boann is here and can run on this computer (a GPU, prebuilt kernels or a compiler)."""
     try:
         engine.boann_root()
-        return True
     except RuntimeError:
         return False
+    dev = engine.info().get("device") or ""
+    return dev.startswith("ready")
 
 
-@unittest.skipUnless(boann_found(), "Boann not found: install it or set BOANN_HOME")
+@unittest.skipUnless(boann_found(), "Boann cannot run here (no GPU, prebuilt kernels "
+                     "or C++ compiler)")
 class EngineTests(unittest.TestCase):
     def test_run_and_read_results(self):
         tmp = tempfile.mkdtemp()
@@ -183,6 +235,49 @@ class EngineTests(unittest.TestCase):
             self.assertIn("g1", results.gauges(s)["series"])
             self.assertTrue(results.layer_png(s, "arrival").startswith(b"\x89PNG"))
             self.assertEqual(results.record(s)["crs"]["epsg"], 26914)
+            pdf = report.build(s)
+            self.assertTrue(pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF"))
+            self.assertIn(b"/Count 2", pdf)
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+    def test_feet_dem_matches_metres(self):
+        """The same valley in metres and in US survey feet: the same flood, and the feet run's
+        outputs sit on the feet grid."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            peaks = {}
+            for feet in (False, True):
+                dem, src = valley(tmp, feet=feet)
+                s = Study(os.path.join(tmp, "ft" if feet else "m"))
+                s.update({"dem": dem, "hours": 0.5, "preset": "screen",
+                          "inflows": [{"name": "q", "x": src[0], "y": src[1],
+                                       "series": [[0, 0], [0.1, 40], [0.5, 40]]}]})
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), f)
+                run = engine.Run(s.write_model(), s.solver, summary["cells"],
+                                 on_done=s.reframe_results)
+                t0 = time.time()
+                while run.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.5)
+                self.assertEqual(run.status()["state"], "done", run.status()["log"])
+                depth = raster.read_asc(os.path.join(s.model, "results", "run.max"))
+                tif = raster.read_dem(os.path.join(s.model, "results", "run_peak_depth.tif"))
+                g = s.source_dem()
+                self.assertAlmostEqual(depth.xll, g.xll, 3)
+                self.assertAlmostEqual(tif.xll, g.xll, 3)
+                self.assertAlmostEqual(tif.dx, depth.dx, 6)
+                peaks[feet] = depth.z
+                gj = json.load(open(os.path.join(s.model, "results", "run_extent.geojson")))
+                x0 = gj["features"][0]["geometry"]["coordinates"][0][0][0][0]
+                self.assertTrue(g.xll - 1 <= x0 <= g.xll + g.nx * g.dx + 1)
+            self.assertEqual(peaks[False].shape, peaks[True].shape)
+            self.assertLess(np.nanmax(np.abs(peaks[False] - peaks[True])), 0.01)
         finally:
             if old is not None:
                 os.environ["HOME"] = old
@@ -254,7 +349,7 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, StudyTests, EngineTests, ServerTests):
+    for case in (RasterTests, BasemapTests, StudyTests, EngineTests, ServerTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

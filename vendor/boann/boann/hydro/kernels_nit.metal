@@ -1,0 +1,836 @@
+// Boann 9.0.0 NIT sub-grid local-inertial kernels (replaces the sub-grid local-inertial solver of
+// Boann 3.79-8.x). Written from the Boann 9.0 clean-engine spec (sections "NIT sub-grid solver",
+// "Dry cells, positivity and continuity", "Boundaries", "Time series, sources and step order",
+// "Reductions", "Outputs and maxima") and Segais's clean-room NIT, after Nithila Devi & Kuiry
+// (2024) [N24] with the compound conveyance of van Ormondt et al. (2025) [vO25] and the local-
+// inertial update of Bates et al. (2010) [B10]. nit_ref.py is the float64 NumPy statement of the
+// same step; every formula here is written in the same order of operations, so the float64 CPU
+// build agrees with it to rounding.
+//
+// One source, two precisions: `nreal` is float on the GPU (Metal) and double in the CPU build
+// (cpu_kernels_nit.cpp; cpu_kernels_nit_f32.cpp builds the float version on the CPU, to test the GPU
+// arithmetic where there is no Mac). No atomics: every total is reduced row by row in a fixed order
+// (k_rows_nit, then k_end_nit over the rows), so a CPU run is the same bit for bit on any number
+// of cores (spec "Reductions").
+//
+// Step (spec "One step, in order"): k_begin (dt, cut to the next event or knot; series sampled at
+// the step's midpoint) -> k_faces (inner + edge faces from the old state) -> k_limit (positivity
+// factor per cell; available water = held + this step's inflow and rain) -> k_scale (each face by
+// its donor's factor) -> k_cont (continuity on volume, clamp at 0) -> k_point (point inflows in deck
+// order) -> k_eta (rain, point levels, level from volume) -> k_track (maxima, arrival, next step's
+// speeds) -> k_rows / k_end (totals, clock).
+
+#ifndef MF_CPU
+#include <metal_stdlib>
+using namespace metal;
+#define B(i) [[buffer(i)]]
+#define GID [[thread_position_in_grid]]
+typedef float nreal;
+#else
+#ifndef NIT_REAL
+#if defined(MF_OCL)
+// the OpenCL build (ocl_shim.h defines MF_CPU and MF_OCL) runs float32 as Metal does: the host
+// gives it float32 buffers (nit_backend.real_dtype)
+#define NIT_REAL float
+#else
+#define NIT_REAL double
+#endif
+#endif
+typedef NIT_REAL nreal;
+#endif
+
+#define NIT_G 9.81
+#define NIT_H_DRY 1.0e-3
+#define NIT_H_VEL 0.01
+#define NIT_A_DRY 1.0e-9
+#define NIT_K_MIN 1.0e-10
+#define NIT_BIG 1.0e30
+
+// edge kinds
+#define E_CLOSED 0u
+#define E_FREE 1u
+#define E_HFIX 2u
+#define E_HVAR 3u
+// point kinds
+#define P_QVAR 0u
+#define P_HFIX 1u
+#define P_HVAR 2u
+#define P_CULV 3u     // a culvert's inlet or outlet cell: pval holds this step's planned volume
+#define P_CSTATE 4u   // a culvert's level cell or state word (pval); no cell update reads it
+
+// cst slots (nreal)
+#define C_T 0
+#define C_TEND 1
+#define C_DT 2
+#define C_DTMAX 3
+#define C_ALPHA 4
+#define C_DX 5
+#define C_DXF 6
+#define C_ASUB 7
+#define C_ARR 8
+#define C_WSIG 9
+#define C_RATE 10
+#define C_STEPS 11
+#define C_MINDT 12
+#define C_LASTDT 13
+#define C_VIN 14
+#define C_VOUT 15
+#define C_VRAIN 16
+#define C_VCLIP 17
+#define C_RAIN 18
+#define C_QIN 19
+#define C_HMAX 20
+#define C_VMAX 21
+#define C_TNEXT 22
+#define C_EPS 23
+#define C_THMIN 24        // theta blend floor (Params.theta = 1)
+#define C_GLO 25          // bed-slope gate: drop weight 0 at or below this bed slope
+#define C_GHI 26          // ... and 1 at or above this one (Params.gate = 1)
+#define C_WORDS 32
+
+// per-cell reduction slots (red), summed / maxed row by row
+#define R_CLIP 0
+#define R_EIN 1
+#define R_EOUT 2
+#define R_RAIN 3
+#define R_LVL 4
+#define R_WSIG 5
+#define R_RATE 6
+#define R_HMAX 7
+#define R_VMAX 8
+#define NIT_NR 9
+
+// per-cell maxima (mx)
+#define M_ETA 0
+#define M_TMAX 1
+#define M_VMAX 2
+#define M_DV 3
+#define M_H 4
+#define NIT_NM 5
+
+struct Params {
+    uint nx, ny;
+    uint r, m;            // sub-edges per face, sub-cells per cell (r * r)
+    uint n_p;             // point lines (QVAR inflows and HFIX / HVAR levels), deck order
+    uint n_series;
+    uint rain1;           // rainfall series index + 1, 0 = no rain
+    uint rule;            // face rule: 0 slope, 1 subedge
+    uint gate;            // 1: the slope rule's drop is weighted by the bed-slope gate (10.5.0)
+    uint theta;           // 1: adaptive theta blend of the upstream face's old discharge (10.5.0)
+    uint n_culv;          // culverts (0: none); their block is ser_v[cblk ..)
+    uint cblk;
+};
+
+#define MF_ARGS_NIT \
+    device const nreal* s B(0), \
+    device const nreal* sx B(1), \
+    device const nreal* sy B(2), \
+    device const nreal* zb B(3), \
+    device const nreal* nf B(4), \
+    device nreal* V B(5), \
+    device nreal* eta B(6), \
+    device nreal* qx B(7), \
+    device nreal* qy B(8), \
+    device nreal* lim B(9), \
+    device const uchar* ok B(10), \
+    device nreal* src B(11), \
+    device const uint* ekind B(12), \
+    device const nreal* elev B(13), \
+    device const uint* eser B(14), \
+    device const uint* pcell B(15), \
+    device const uint* pkind B(16), \
+    device const uint* pser B(17), \
+    device nreal* pval B(18), \
+    device const uint* ser_off B(19), \
+    device const nreal* ser_t B(20), \
+    device const nreal* ser_v B(21), \
+    device const uint* lvl B(22), \
+    device nreal* cst B(23), \
+    device nreal* red B(24), \
+    device nreal* rowr B(25), \
+    device nreal* mx B(26), \
+    device nreal* arr B(27), \
+    device nreal* ssamp B(28), \
+    device nreal* qo B(29), \
+    constant Params& p B(30), \
+    uint2 gid GID
+
+// -- tables --------------------------------------------------------------------------------------
+
+// V(eta) [N24 Eq. 10]: a_f * sum_k max(eta - s_k, 0), summed in sorted order
+inline nreal nit_volume(device const nreal* sc, uint m, nreal asub, nreal e) {
+    nreal acc = 0;
+    for (uint k = 0; k < m; ++k) {
+        nreal d = e - sc[k];
+        acc += (d > 0) ? d : (nreal)0;
+    }
+    return acc * asub;
+}
+
+// eta from V exactly: m sub-cells below the surface, eta = (V / a_f + sum_{k<m} s_k) / m, m the
+// number of knots whose own volume a_f (k s_k - sum_{j<k} s_j) is below V (at least 1); V <= 0 is
+// the lowest sub-cell
+inline nreal nit_invert(device const nreal* sc, uint m, nreal asub, nreal Vc) {
+    if (Vc <= 0) return sc[0];
+    nreal csum = 0;
+    uint cnt = 0;
+    for (uint k = 0; k < m; ++k) {
+        csum += sc[k];
+        nreal below = csum - sc[k];
+        if (asub * ((nreal)k * sc[k] - below) < Vc) cnt += 1u;
+    }
+    if (cnt == 0u) cnt = 1u;
+    nreal cm = 0;
+    for (uint k = 0; k < cnt; ++k) cm += sc[k];
+    return (Vc / asub + cm) / (nreal)cnt;
+}
+
+// plan area under a level
+inline nreal nit_area(device const nreal* sc, uint m, nreal asub, nreal e) {
+    uint c = 0;
+    for (uint k = 0; k < m; ++k) if (sc[k] < e) c += 1u;
+    return (nreal)c * asub;
+}
+
+// the "slope" rule's drop: half the fall of the mean bed from the upstream (higher-surface, L on a
+// tie) cell to the downstream one, limited to [0, |eL - eR| / 2]
+inline nreal nit_drop(uint rule, nreal eL, nreal eR, nreal zL, nreal zR) {
+    if (rule != 0u) return 0;
+    nreal d = (eL >= eR) ? (nreal)0.5 * (zL - zR) : (nreal)0.5 * (zR - zL);
+    nreal cap = (nreal)0.5 * fabs(eL - eR);
+    if (d > cap) d = cap;
+    return (d > 0) ? d : (nreal)0;
+}
+
+// bed-slope gate (10.5.0, ported from Segais's clean-room NIT): the weight of the slope rule's drop,
+// 0 at or below bed slope lo, 1 at or above hi, linear between (a step at lo when hi <= lo)
+inline nreal nit_gate(nreal s0, nreal lo, nreal hi) {
+    if (hi <= lo) return (s0 >= lo) ? (nreal)1 : (nreal)0;
+    nreal w = (s0 - lo) / (hi - lo);
+    return (w < 0) ? (nreal)0 : ((w > 1) ? (nreal)1 : w);
+}
+
+// the face's drop under the run's options: the slope rule's drop, times the gate weight of the
+// two cells' mean-bed slope when the gate is on (off: nit_drop itself, bit for bit)
+inline nreal nit_drop_p(constant Params& p, device const nreal* cst, nreal eL, nreal eR, nreal zL,
+                        nreal zR) {
+    nreal d = nit_drop(p.rule, eL, eR, zL, zR);
+    if (p.gate != 0u && d > 0)
+        d = d * nit_gate(fabs(zL - zR) / cst[C_DX], cst[C_GLO], cst[C_GHI]);
+    return d;
+}
+
+struct NitFace { nreal A, h, K; };
+
+// wet area, mean depth and conveyance depth [vO25] of a face at level ef over its sills
+inline NitFace nit_face(device const nreal* sill, uint r, nreal ef, nreal dxf, nreal dx) {
+    nreal sd = 0, sk = 0;
+    for (uint k = 0; k < r; ++k) {
+        nreal d = ef - sill[k];
+        if (d < 0) d = 0;
+        sd += d;
+        sk += pow(d, (nreal)(5.0 / 3.0));
+    }
+    NitFace f;
+    f.A = sd * dxf;
+    f.h = f.A / dx;
+    f.K = sk * dxf / dx;
+    if (f.K < (nreal)NIT_K_MIN) f.K = (nreal)NIT_K_MIN;
+    return f;
+}
+
+// q_new = (q - g h dt S) / (1 + g dt n^2 |q| h / K^2)  [B10 with the NIT conveyance]
+inline nreal nit_q(NitFace f, nreal q, nreal S, nreal n, nreal dt) {
+    if (f.A <= (nreal)NIT_A_DRY) return 0;
+    nreal g = (nreal)NIT_G;
+    nreal num = q - g * f.h * dt * S;
+    nreal den = (nreal)1.0 + g * dt * n * n * fabs(q) * f.h / (f.K * f.K);
+    return num / den;
+}
+
+// nit_q with the adaptive theta blend (10.5.0; de Almeida et al. 2012 weighting, theta after
+// Sridharan et al. 2020 as in Nithila Devi & Kuiry 2024 Eq. 7-8, ported from Segais): the old
+// discharge in the numerator is theta q + (1 - theta) qnb, qnb the old discharge of the parallel
+// face one cell upstream (by the sign of q), theta = 1 - (dt / dx) min(|q| / h, sqrt(g h)) held
+// at or above thmin. The friction keeps |q|.
+inline nreal nit_q_theta(NitFace f, nreal q, nreal qnb, nreal S, nreal n, nreal dt, nreal dx,
+                         nreal thmin) {
+    if (f.A <= (nreal)NIT_A_DRY) return 0;
+    nreal g = (nreal)NIT_G;
+    nreal c = fabs(q) / f.h;
+    nreal cg = sqrt(g * f.h);
+    if (cg < c) c = cg;
+    nreal th = (nreal)1.0 - dt / dx * c;
+    if (th < thmin) th = thmin;
+    nreal qb = th * q + ((nreal)1.0 - th) * qnb;
+    nreal num = qb - g * f.h * dt * S;
+    nreal den = (nreal)1.0 + g * dt * n * n * fabs(q) * f.h / (f.K * f.K);
+    return num / den;
+}
+
+// linear in time, held at the end values (spec "Time series"); the knots of series k are
+// ser_t[ser_off[k] .. ser_off[k+1])
+inline nreal nit_sample(uint k, nreal tm, device const uint* ser_off, device const nreal* ser_t,
+                        device const nreal* ser_v) {
+    uint a = ser_off[k], b = ser_off[k + 1u];
+    if (b <= a) return 0;
+    if (tm <= ser_t[a]) return ser_v[a];
+    if (tm >= ser_t[b - 1u]) return ser_v[b - 1u];
+    uint lo = a, hi = b - 1u;               // ser_t[lo] < tm < ser_t[hi]
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) / 2u;
+        if (ser_t[mid] <= tm) lo = mid; else hi = mid;
+    }
+    nreal slope = (ser_v[hi] - ser_v[lo]) / (ser_t[hi] - ser_t[lo]);
+    return slope * (tm - ser_t[lo]) + ser_v[lo];
+}
+
+// the first knot after t (NIT_BIG if none)
+inline nreal nit_next_knot(uint k, nreal t, nreal eps, device const uint* ser_off,
+                           device const nreal* ser_t) {
+    uint a = ser_off[k], b = ser_off[k + 1u];
+    if (b <= a || ser_t[b - 1u] <= t + eps) return (nreal)NIT_BIG;
+    uint lo = a, hi = b - 1u;
+    if (ser_t[a] > t + eps) return ser_t[a];
+    while (hi - lo > 1u) {                  // ser_t[lo] <= t + eps < ser_t[hi]
+        uint mid = (lo + hi) / 2u;
+        if (ser_t[mid] <= t + eps) lo = mid; else hi = mid;
+    }
+    return ser_t[hi];
+}
+
+// -- culverts (Boann culvert design, 2026-12-05; the ACC link of kernels_acc9.metal on NIT's
+// coarse cells) ----------------------------------------------------------------------------------
+//
+// A culvert links an inlet patch of coarse cells to an outlet patch. Each step k_begin_nit reads
+// the mean level of each end's level cells (wet cells only; the lowest bed when none is wet),
+// looks Q up in the culvert's rating table (HDS-5, solved by culvert.py at load), limits it as the
+// ACC link does (equalisation when m > 0, relaxation over tau seconds, a draw of at most kcap of
+// the giving patch's water) and plans the volume each patch cell gives (in proportion to its
+// water) or gets (equal shares) in pval. The plan goes into src, so the positivity limiter keeps
+// the drawn water in the cell and lets a receiving cell pass on what it gets; k_point_nit applies
+// it with continuity, before the clamp (a patch cell is marked by bit 2 of ok, and its plan is
+// kept in its R_LVL reduction slot until k_eta_nit writes that slot), so the link is mass-exact:
+// k_point_nit books the planned volumes, which sum to zero but for rounding. Block of NIT_CBLK reals per culvert at ser_v[cblk], as culvert.kernel_pack
+// writes it: inv_up, inv_dn, hwmax, dhmax forward, dhmax reverse, nh, nt, forward table offset,
+// reverse table offset (from the block start), first inlet point, inlet count, first outlet point,
+// outlet count, first state word, tau, kcap, m, first inlet level point, inlet level count, first
+// outlet level point, outlet level count. State words (pval): Q, eta_in, eta_out, |Q| max,
+// eta_in max, eta_out max.
+#define NIT_CBLK 21u
+
+// Q at headwater depth hw and head difference dh: the table's nodes are square-root spaced and
+// Q^2 is interpolated; above hwmax Q grows as sqrt(hw)
+inline nreal nit_ctab(device const nreal* tb, nreal hw, nreal dh, nreal hwmax, nreal dhmax,
+                      uint nh, uint nt) {
+    if (hw <= 0 || dh <= 0) return 0;
+    nreal scale = 1;
+    if (hw > hwmax) { scale = sqrt(hw / hwmax); hw = hwmax; }
+    if (dh > dhmax) dh = dhmax;
+    nreal sh = sqrt(hw / hwmax) * (nreal)(nh - 1u);
+    uint i = (uint)sh;
+    if (i > nh - 2u) i = nh - 2u;
+    nreal fh = sh - (nreal)i;
+    nreal sd = sqrt(dh / dhmax) * (nreal)(nt - 1u);
+    uint j = (uint)sd;
+    if (j > nt - 2u) j = nt - 2u;
+    nreal fd = sd - (nreal)j;
+    nreal q00 = tb[i * nt + j], q01 = tb[i * nt + j + 1u];
+    nreal q10 = tb[(i + 1u) * nt + j], q11 = tb[(i + 1u) * nt + j + 1u];
+    nreal q2 = ((nreal)1 - fh) * (((nreal)1 - fd) * q00 * q00 + fd * q01 * q01)
+               + fh * (((nreal)1 - fd) * q10 * q10 + fd * q11 * q11);
+    return scale * sqrt((q2 > 0) ? q2 : (nreal)0);
+}
+
+// mean level of a patch's wet cells (its lowest bed when none is wet)
+inline nreal nit_patch_eta(device const nreal* eta, device const nreal* zb,
+                           device const uint* pcell, uint s0, uint n) {
+    nreal es = 0, ws = 0, zmin = 0;
+    for (uint s = s0; s < s0 + n; ++s) {
+        uint c = pcell[s];
+        nreal zc = zb[2u * c];
+        zmin = (s == s0 || zc < zmin) ? zc : zmin;
+        if (eta[c] - zc > (nreal)NIT_H_DRY) { es += eta[c]; ws += (nreal)1; }
+    }
+    return (ws > 0) ? es / ws : zmin;
+}
+
+inline nreal nit_patch_water(device const nreal* V, device const uint* pcell, uint s0, uint n) {
+    nreal w = 0;
+    for (uint s = s0; s < s0 + n; ++s) { nreal v = V[pcell[s]]; w += (v > 0) ? v : (nreal)0; }
+    return w;
+}
+
+inline void nit_culverts(device const nreal* zb, device const nreal* V, device const nreal* eta,
+                         device nreal* src, device const uint* pkind, device const uint* pcell,
+                         device nreal* pval, device nreal* red, device const nreal* ser_v,
+                         nreal dt, nreal dx, constant Params& p) {
+    device const nreal* blk = ser_v + p.cblk;
+    for (uint i = 0; i < p.n_p; ++i) if (pkind[i] == P_CULV) red[(size_t)pcell[i] * NIT_NR + R_LVL] = 0;
+    for (uint k = 0; k < p.n_culv; ++k) {
+        device const nreal* hd = blk + k * NIT_CBLK;
+        uint nh = (uint)(hd[5] + (nreal)0.5), nt = (uint)(hd[6] + (nreal)0.5);
+        uint s_in = (uint)(hd[9] + (nreal)0.5), n_in = (uint)(hd[10] + (nreal)0.5);
+        uint s_out = (uint)(hd[11] + (nreal)0.5), n_out = (uint)(hd[12] + (nreal)0.5);
+        uint s_st = (uint)(hd[13] + (nreal)0.5);
+        uint l_in = (uint)(hd[17] + (nreal)0.5), m_in = (uint)(hd[18] + (nreal)0.5);
+        uint l_out = (uint)(hd[19] + (nreal)0.5), m_out = (uint)(hd[20] + (nreal)0.5);
+        nreal e_in = nit_patch_eta(eta, zb, pcell, l_in, m_in);
+        nreal e_out = nit_patch_eta(eta, zb, pcell, l_out, m_out);
+        nreal w_in = nit_patch_water(V, pcell, s_in, n_in);
+        nreal w_out = nit_patch_water(V, pcell, s_out, n_out);
+        nreal de = e_in - e_out;
+        nreal q = 0;
+        if (de > 0) {
+            q = nit_ctab(blk + (uint)(hd[7] + (nreal)0.5), e_in - hd[0], de, hd[2], hd[3], nh, nt);
+        } else if (de < 0) {
+            q = -nit_ctab(blk + (uint)(hd[8] + (nreal)0.5), e_out - hd[1], -de, hd[2], hd[4], nh,
+                          nt);
+        }
+        // equalisation (off unless m > 0): on the patches' plan areas
+        nreal ain = (nreal)n_in * dx * dx, aout = (nreal)n_out * dx * dx;
+        nreal m = hd[16];
+        nreal qeq = (m > 0) ? m * fabs(de) * (ain * aout / (ain + aout)) / dt : (nreal)NIT_BIG;
+        if (fabs(q) > qeq) q = (q > 0) ? qeq : -qeq;
+        nreal tau = hd[14];
+        if (tau > 0) {
+            nreal qp = pval[s_st];
+            nreal f = dt / tau;
+            q = qp + (q - qp) * ((f < (nreal)1) ? f : (nreal)1);
+            if (fabs(q) > qeq) q = (q > 0) ? qeq : -qeq;
+        }
+        nreal wsrc = (q > 0) ? w_in : w_out;
+        if (fabs(q) * dt > hd[15] * wsrc) q = ((q > 0) ? (nreal)1 : (nreal)-1) * hd[15] * wsrc / dt;
+        pval[s_st] = q;
+        pval[s_st + 1u] = e_in;
+        pval[s_st + 2u] = e_out;
+        if (fabs(q) > pval[s_st + 3u]) pval[s_st + 3u] = fabs(q);
+        if (e_in > pval[s_st + 4u]) pval[s_st + 4u] = e_in;
+        if (e_out > pval[s_st + 5u]) pval[s_st + 5u] = e_out;
+        nreal v = fabs(q) * dt;
+        uint g0 = (q > 0) ? s_in : s_out, gn = (q > 0) ? n_in : n_out;
+        uint r0 = (q > 0) ? s_out : s_in, rn = (q > 0) ? n_out : n_in;
+        for (uint s = g0; s < g0 + gn; ++s) {
+            uint c = pcell[s];
+            nreal vc = (V[c] > 0) ? V[c] : (nreal)0;
+            nreal d = (v > 0 && wsrc > 0) ? v * (vc / wsrc) : (nreal)0;
+            pval[s] = -d;
+            src[c] -= d;
+            red[(size_t)c * NIT_NR + R_LVL] -= d;
+        }
+        nreal give = v / (nreal)rn;
+        for (uint s = r0; s < r0 + rn; ++s) {
+            pval[s] = give;
+            src[pcell[s]] += give;
+            red[(size_t)pcell[s] * NIT_NR + R_LVL] += give;
+        }
+    }
+}
+
+// -- kernels -------------------------------------------------------------------------------------
+
+// one thread: dt (spec ACC "Time step" + the NIT storage limit), cut to the next knot and event;
+// every series sampled at the step's midpoint; this step's point inflow per cell for the limiter
+kernel void k_begin_nit(MF_ARGS_NIT) {
+    nreal t = cst[C_T];
+    nreal tend = cst[C_TEND];
+    if (t >= tend) { cst[C_DT] = 0; return; }
+    nreal dt = cst[C_DTMAX];
+    nreal wsig = cst[C_WSIG], rate = cst[C_RATE];
+    if (wsig > 0) { nreal a = cst[C_ALPHA] * cst[C_DX] / wsig; if (a < dt) dt = a; }
+    if (rate > 0) { nreal a = cst[C_ALPHA] / rate; if (a < dt) dt = a; }
+    nreal tnext = t + dt;
+    nreal eps = cst[C_EPS];
+    for (uint k = 0; k < p.n_series; ++k) {
+        nreal kn = nit_next_knot(k, t, eps, ser_off, ser_t);
+        if (kn - t < dt) { dt = kn - t; tnext = kn; }
+    }
+    if (tend - t <= dt) { dt = tend - t; tnext = tend; }
+    cst[C_DT] = dt;
+    cst[C_TNEXT] = tnext;
+    nreal tm = t + (nreal)0.5 * dt;
+    for (uint k = 0; k < p.n_series; ++k) ssamp[k] = nit_sample(k, tm, ser_off, ser_t, ser_v);
+    cst[C_RAIN] = (p.rain1 > 0u) ? ssamp[p.rain1 - 1u] : (nreal)0;
+    nreal dx = cst[C_DX];
+    nreal qin = 0;
+    for (uint i = 0; i < p.n_p; ++i) if (pkind[i] == P_QVAR || pkind[i] == P_CULV) src[pcell[i]] = 0;
+    for (uint i = 0; i < p.n_p; ++i) {
+        if (pkind[i] != P_QVAR) continue;
+        nreal q = ssamp[pser[i]];
+        src[pcell[i]] += ((q > 0) ? q : (nreal)0) * dx * dt;
+        qin += q * dx;
+    }
+    cst[C_QIN] = qin;
+    if (p.n_culv != 0u) nit_culverts(zb, V, eta, src, pkind, pcell, pval, red, ser_v, dt, dx, p);
+}
+
+// the edge face of edge position e (cell c, inner neighbour c2 / none, sills, outward sign)
+inline nreal nit_edge(device const uint* ekind, device const nreal* elev, device const uint* eser,
+                      device const nreal* ssamp, device const uchar* ok, device const nreal* zb,
+                      device const nreal* eta, device const nreal* nf, uint r, nreal dx, nreal dxf,
+                      uint e, uint c, bool inner_ok, uint c2, device const nreal* sill, nreal sgn,
+                      nreal qprev, nreal dt) {
+    uint kind = ekind[e];
+    if (kind == E_CLOSED || ok[c] == 0) return 0;
+    nreal zbed = zb[2u * c];
+    nreal ec = eta[c];
+    nreal ein = inner_ok ? eta[c2] : zbed;
+    nreal lev = (kind == E_HVAR) ? ssamp[eser[e]] : elev[e];
+    nreal eg = (kind == E_FREE) ? ec - fabs(ec - ein) : lev;
+    nreal ef = (ec > eg) ? ec : eg;
+    NitFace f = nit_face(sill, r, ef, dxf, dx);
+    nreal qo_prev = sgn * qprev;
+    nreal q0 = (kind == E_FREE) ? fabs(qo_prev) : qo_prev;
+    nreal S = (eg - ec) / dx;
+    nreal qo = nit_q(f, q0, S, nf[c], dt);
+    bool out_only = (kind == E_FREE) || (lev < zbed);
+    if (out_only && qo < 0) qo = 0;
+    return sgn * qo;
+}
+
+// every face (grid nx + 1 by ny + 1): the inner faces from the old state (Jacobi) and the open edges
+kernel void k_faces_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny, r = p.r;
+    uint i = gid.x, j = gid.y;
+    if (i > nx || j > ny) return;
+    nreal dx = cst[C_DX], dxf = cst[C_DXF];
+    if (j < ny) {                           // x face (j, i): west of cell (j, i)
+        uint fi = j * (nx + 1u) + i;
+        device const nreal* sill = sx + (size_t)fi * r;
+        nreal q = 0;
+        if (i > 0u && i < nx) {
+            uint L = j * nx + i - 1u, R = L + 1u;
+            if (ok[L] != 0 && ok[R] != 0) {
+                nreal eL = eta[L], eR = eta[R];
+                nreal top = (eL > eR) ? eL : eR;
+                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                NitFace f = nit_face(sill, r, ef, dxf, dx);
+                nreal S = (eR - eL) / dx;
+                nreal n = (nreal)0.5 * (nf[L] + nf[R]);
+                if (p.theta != 0u) {
+                    nreal q0 = qx[fi];
+                    q = nit_q_theta(f, q0, qo[(q0 >= 0) ? fi - 1u : fi + 1u], S, n, dt, dx,
+                                    cst[C_THMIN]);
+                } else {
+                    q = nit_q(f, qx[fi], S, n, dt);
+                }
+            }
+        } else if (i == 0u) {
+            uint c = j * nx;
+            q = nit_edge(ekind, elev, eser, ssamp, ok, zb, eta, nf, r, dx, dxf,
+                         2u * nx + j, c, nx > 1u && ok[c + 1u] != 0, c + 1u, sill,
+                         (nreal)-1.0, qx[fi], dt);
+        } else {
+            uint c = j * nx + nx - 1u;
+            q = nit_edge(ekind, elev, eser, ssamp, ok, zb, eta, nf, r, dx, dxf,
+                         2u * nx + ny + j, c, nx > 1u && ok[c - 1u] != 0, c - 1u,
+                         sill, (nreal)1.0, qx[fi], dt);
+        }
+        qx[fi] = q;
+    }
+    if (i < nx) {                           // y face (j, i): north of cell (j, i)
+        uint fi = j * nx + i;
+        device const nreal* sill = sy + (size_t)fi * r;
+        nreal q = 0;
+        if (j > 0u && j < ny) {
+            uint L = (j - 1u) * nx + i, R = L + nx;
+            if (ok[L] != 0 && ok[R] != 0) {
+                nreal eL = eta[L], eR = eta[R];
+                nreal top = (eL > eR) ? eL : eR;
+                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                NitFace f = nit_face(sill, r, ef, dxf, dx);
+                nreal S = (eR - eL) / dx;
+                nreal n = (nreal)0.5 * (nf[L] + nf[R]);
+                if (p.theta != 0u) {
+                    nreal q0 = qy[fi];
+                    uint xf = ny * (nx + 1u);
+                    q = nit_q_theta(f, q0, qo[xf + ((q0 >= 0) ? fi - nx : fi + nx)], S, n, dt, dx,
+                                    cst[C_THMIN]);
+                } else {
+                    q = nit_q(f, qy[fi], S, n, dt);
+                }
+            }
+        } else if (j == 0u) {
+            uint c = i;
+            q = nit_edge(ekind, elev, eser, ssamp, ok, zb, eta, nf, r, dx, dxf,
+                         i, c, ny > 1u && ok[c + nx] != 0, c + nx, sill,
+                         (nreal)-1.0, qy[fi], dt);
+        } else {
+            uint c = (ny - 1u) * nx + i;
+            q = nit_edge(ekind, elev, eser, ssamp, ok, zb, eta, nf, r, dx, dxf,
+                         nx + i, c, ny > 1u && ok[c - nx] != 0, c - nx, sill,
+                         (nreal)1.0, qy[fi], dt);
+        }
+        qy[fi] = q;
+    }
+}
+
+// every cell: the positivity factor (spec "Dry cells, positivity and continuity" 1, NIT form)
+kernel void k_limit_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny;
+    uint i = gid.x, j = gid.y;
+    if (i >= nx || j >= ny) return;
+    uint c = j * nx + i;
+    uint fx = j * (nx + 1u) + i;
+    nreal dx = cst[C_DX];
+    nreal a = qx[fx + 1u], b = -qx[fx], cc = qy[c + nx], d = -qy[c];
+    nreal out = ((((a > 0) ? a : (nreal)0) + ((b > 0) ? b : (nreal)0)) + ((cc > 0) ? cc : (nreal)0)
+                 + ((d > 0) ? d : (nreal)0)) * dt * dx;
+    nreal avail = ((ok[c] != 0) ? V[c] : (nreal)0) + src[c]
+                  + ((ok[c] != 0) ? cst[C_RAIN] * dt * dx * dx : (nreal)0);
+    lim[c] = (out > avail) ? avail / out : (nreal)1.0;
+}
+
+// every face: scaled by its donor's factor; an inbound edge face has no donor in the grid
+kernel void k_scale_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny;
+    uint i = gid.x, j = gid.y;
+    if (i > nx || j > ny) return;
+    if (j < ny) {
+        uint fi = j * (nx + 1u) + i;
+        nreal f = qx[fi];
+        if (i > 0u && i < nx) qx[fi] = f * ((f > 0) ? lim[j * nx + i - 1u] : lim[j * nx + i]);
+        else if (i == 0u) { if (f < 0) qx[fi] = f * lim[j * nx]; }
+        else { if (f > 0) qx[fi] = f * lim[j * nx + nx - 1u]; }
+        if (p.theta != 0u) qo[fi] = qx[fi];
+    }
+    if (i < nx) {
+        uint fi = j * nx + i;
+        nreal f = qy[fi];
+        if (j > 0u && j < ny) qy[fi] = f * ((f > 0) ? lim[(j - 1u) * nx + i] : lim[j * nx + i]);
+        else if (j == 0u) { if (f < 0) qy[fi] = f * lim[i]; }
+        else { if (f > 0) qy[fi] = f * lim[(ny - 1u) * nx + i]; }
+        if (p.theta != 0u) qo[ny * (nx + 1u) + fi] = qy[fi];
+    }
+}
+
+// every cell: continuity on volume, clamp at 0, edge in / out; the old volume is kept in lim
+kernel void k_cont_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny;
+    uint i = gid.x, j = gid.y;
+    if (i >= nx || j >= ny) return;
+    uint c = j * nx + i;
+    uint fx = j * (nx + 1u) + i;
+    nreal dx = cst[C_DX];
+    nreal qw = qx[fx], qe = qx[fx + 1u], qn = qy[c], qs = qy[c + nx];
+    nreal dV = dt * dx * ((qw - qe) + (qn - qs));
+    nreal Vo = V[c];
+    nreal Vn = (ok[c] != 0) ? Vo + dV : (nreal)0;
+    if ((ok[c] & 2u) != 0u) Vn = Vn + red[(size_t)c * NIT_NR + R_LVL];   // culvert plan
+    nreal clip = (Vn < 0) ? -Vn : (nreal)0;
+    if (Vn < 0) Vn = 0;
+    nreal ein = 0, eout = 0;
+    if (i == 0u) { ein += (qw > 0) ? qw : (nreal)0; eout += (qw < 0) ? -qw : (nreal)0; }
+    if (i + 1u == nx) { ein += (qe < 0) ? -qe : (nreal)0; eout += (qe > 0) ? qe : (nreal)0; }
+    if (j == 0u) { ein += (qn > 0) ? qn : (nreal)0; eout += (qn < 0) ? -qn : (nreal)0; }
+    if (j + 1u == ny) { ein += (qs < 0) ? -qs : (nreal)0; eout += (qs > 0) ? qs : (nreal)0; }
+    device nreal* rc = red + (size_t)c * NIT_NR;
+    rc[R_CLIP] = clip;
+    rc[R_EIN] = ein;
+    rc[R_EOUT] = eout;
+    lim[c] = Vo;
+    V[c] = Vn;
+}
+
+// one thread: point inflows in deck order; a negative one takes no more than the cell holds
+kernel void k_point_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    nreal dx = cst[C_DX];
+    nreal vin = 0;
+    for (uint i = 0; i < p.n_p; ++i) {
+        nreal add;
+        if (pkind[i] == P_CULV) { vin += pval[i]; continue; }   // applied by k_cont_nit
+        if (pkind[i] == P_QVAR) add = ssamp[pser[i]] * dx * dt;
+        else continue;
+        uint c = pcell[i];
+        if (V[c] + add < 0) add = -V[c];
+        V[c] = V[c] + add;
+        vin += add;
+    }
+    cst[C_VIN] = cst[C_VIN] + vin;
+}
+
+// every cell: rainfall, the point level (the last level line on the cell), and the level from the
+// volume (a cell whose volume did not change keeps its level bit for bit)
+kernel void k_eta_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny;
+    uint i = gid.x, j = gid.y;
+    if (i >= nx || j >= ny) return;
+    uint c = j * nx + i;
+    device nreal* rc = red + (size_t)c * NIT_NR;
+    device const nreal* sc = s + (size_t)c * p.m;
+    nreal asub = cst[C_ASUB];
+    if (ok[c] == 0) {
+        V[c] = 0; eta[c] = sc[0]; rc[R_RAIN] = 0; rc[R_LVL] = 0;
+        return;
+    }
+    nreal dx = cst[C_DX];
+    nreal Vn = V[c];
+    nreal rain = 0;
+    if (cst[C_RAIN] > 0) { rain = cst[C_RAIN] * dt * dx * dx; Vn = Vn + rain; }
+    nreal dl = 0;
+    if (lvl[c] != 0u) {
+        uint k = lvl[c] - 1u;
+        nreal lev = (pkind[k] == P_HVAR) ? ssamp[pser[k]] : pval[k];
+        nreal zbed = zb[2u * c];
+        nreal tgt = (lev > zbed) ? lev : zbed;
+        nreal vt = nit_volume(sc, p.m, asub, tgt);
+        dl = vt - Vn;
+        Vn = vt;
+    }
+    rc[R_RAIN] = rain;
+    rc[R_LVL] = dl;
+    if (Vn != lim[c]) eta[c] = nit_invert(sc, p.m, asub, Vn);
+    V[c] = Vn;
+}
+
+// the face speed |q| / h_f of a face (0 when h_f <= H_VEL)
+inline nreal nit_speed(nreal q, NitFace f) {
+    return (f.h > (nreal)NIT_H_VEL) ? fabs(q) / f.h : (nreal)0;
+}
+
+// every cell, on the state at the end of the step: maxima and arrival (spec "Outputs and maxima"),
+// and the next step's signal speed and storage rate
+kernel void k_track_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx, ny = p.ny, r = p.r;
+    uint i = gid.x, j = gid.y;
+    if (i >= nx || j >= ny) return;
+    uint c = j * nx + i;
+    device nreal* rc = red + (size_t)c * NIT_NR;
+    device nreal* mc = mx + (size_t)c * NIT_NM;
+    device const nreal* sc = s + (size_t)c * p.m;
+    nreal dx = cst[C_DX], dxf = cst[C_DXF], asub = cst[C_ASUB];
+    nreal tn = cst[C_TNEXT];
+    if (ok[c] == 0) {
+        rc[R_WSIG] = 0; rc[R_RATE] = 0; rc[R_HMAX] = 0; rc[R_VMAX] = 0;
+        return;
+    }
+    nreal ec = eta[c];
+    nreal zbed = zb[2u * c];
+    nreal h = ec - zbed;
+    if (h < 0) h = 0;
+    uint fx = j * (nx + 1u) + i;
+    // speeds: the larger of each axis's two faces
+    nreal ux = 0, uy = 0;
+    for (uint side = 0; side < 4u; ++side) {
+        bool xa = side < 2u;
+        bool hi = (side & 1u) != 0u;        // east / south
+        uint fi = xa ? fx + (hi ? 1u : 0u) : c + (hi ? nx : 0u);
+        device const nreal* sill = (xa ? sx : sy) + (size_t)fi * r;
+        nreal q = xa ? qx[fi] : qy[fi];
+        bool edge = xa ? (hi ? i + 1u == nx : i == 0u) : (hi ? j + 1u == ny : j == 0u);
+        nreal v = 0;
+        if (edge) {
+            v = nit_speed(q, nit_face(sill, r, ec, dxf, dx));
+        } else {
+            uint o = xa ? (hi ? c + 1u : c - 1u) : (hi ? c + nx : c - nx);
+            if (ok[o] != 0) {
+                uint L = hi ? c : o, R = hi ? o : c;
+                nreal eL = eta[L], eR = eta[R];
+                nreal top = (eL > eR) ? eL : eR;
+                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                v = nit_speed(q, nit_face(sill, r, ef, dxf, dx));
+            }
+        }
+        if (xa) { if (v > ux) ux = v; } else { if (v > uy) uy = v; }
+    }
+    nreal u = (ux > uy) ? ux : uy;
+    rc[R_WSIG] = (h > (nreal)NIT_H_DRY) ? sqrt((nreal)NIT_G * h) + u : (nreal)0;
+    // storage rate of the east and south faces (inner faces only)
+    nreal rate = 0;
+    for (uint side = 0; side < 2u; ++side) {
+        bool xa = side == 0u;
+        if (xa ? i + 1u >= nx : j + 1u >= ny) continue;
+        uint o = xa ? c + 1u : c + nx;
+        if (ok[o] == 0) continue;
+        uint fi = xa ? fx + 1u : c + nx;
+        device const nreal* sill = (xa ? sx : sy) + (size_t)fi * r;
+        nreal eL = ec, eR = eta[o];
+        nreal top = (eL > eR) ? eL : eR;
+        nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * c + 1u], zb[2u * o + 1u]);
+        NitFace f = nit_face(sill, r, ef, dxf, dx);
+        if (f.h > (nreal)NIT_H_DRY) {
+            nreal aL = nit_area(sc, p.m, asub, top);
+            nreal aR = nit_area(s + (size_t)o * p.m, p.m, asub, top);
+            nreal a = (aL < aR) ? aL : aR;
+            if (a < asub) a = asub;
+            nreal rr = sqrt((nreal)NIT_G * f.h / a);
+            if (rr > rate) rate = rr;
+        }
+    }
+    rc[R_RATE] = rate;
+    // maxima and arrival
+    nreal spd = sqrt(ux * ux + uy * uy);
+    if (h > (nreal)NIT_H_DRY && ec > mc[M_ETA]) mc[M_ETA] = ec;
+    if (h > mc[M_H]) { mc[M_H] = h; mc[M_TMAX] = tn; }
+    if (spd > mc[M_VMAX]) mc[M_VMAX] = spd;
+    nreal dv = h * spd;
+    if (dv > mc[M_DV]) mc[M_DV] = dv;
+    device nreal* ac = arr + (size_t)c * p.m;
+    nreal ad = cst[C_ARR];
+    if (ac[p.m - 1u] < 0) {
+        for (uint k = 0; k < p.m; ++k) {
+            if (ac[k] >= 0) continue;
+            if (ec - sc[k] > ad) ac[k] = tn; else break;
+        }
+    }
+    rc[R_HMAX] = h;
+    rc[R_VMAX] = spd;
+}
+
+// one thread per row: the row's totals, left to right
+kernel void k_rows_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    uint nx = p.nx;
+    uint j = gid.y;
+    if (gid.x != 0u || j >= p.ny) return;
+    nreal t[NIT_NR];
+    for (uint k = 0; k < NIT_NR; ++k) t[k] = 0;
+    for (uint i = 0; i < nx; ++i) {
+        device const nreal* rc = red + (size_t)(j * nx + i) * NIT_NR;
+        for (uint k = 0; k < R_WSIG; ++k) t[k] += rc[k];
+        for (uint k = R_WSIG; k < NIT_NR; ++k) if (rc[k] > t[k]) t[k] = rc[k];
+    }
+    device nreal* rr = rowr + (size_t)j * NIT_NR;
+    for (uint k = 0; k < NIT_NR; ++k) rr[k] = t[k];
+}
+
+// one thread: the rows' totals in row order; close the step
+kernel void k_end_nit(MF_ARGS_NIT) {
+    nreal dt = cst[C_DT];
+    if (dt <= 0) return;
+    nreal t[NIT_NR];
+    for (uint k = 0; k < NIT_NR; ++k) t[k] = 0;
+    for (uint j = 0; j < p.ny; ++j) {
+        device const nreal* rr = rowr + (size_t)j * NIT_NR;
+        for (uint k = 0; k < R_WSIG; ++k) t[k] += rr[k];
+        for (uint k = R_WSIG; k < NIT_NR; ++k) if (rr[k] > t[k]) t[k] = rr[k];
+    }
+    nreal dx = cst[C_DX];
+    cst[C_VCLIP] = cst[C_VCLIP] + t[R_CLIP];
+    cst[C_VIN] = cst[C_VIN] + t[R_EIN] * dt * dx + t[R_RAIN] + t[R_LVL];
+    cst[C_VOUT] = cst[C_VOUT] + t[R_EOUT] * dt * dx;
+    cst[C_VRAIN] = cst[C_VRAIN] + t[R_RAIN];
+    cst[C_WSIG] = t[R_WSIG];
+    cst[C_RATE] = t[R_RATE];
+    cst[C_HMAX] = t[R_HMAX];
+    cst[C_VMAX] = t[R_VMAX];
+    cst[C_T] = cst[C_TNEXT];
+    cst[C_STEPS] = cst[C_STEPS] + (nreal)1.0;
+    if (dt < cst[C_MINDT]) cst[C_MINDT] = dt;
+    cst[C_LASTDT] = dt;
+}

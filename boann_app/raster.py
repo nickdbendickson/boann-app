@@ -3,7 +3,8 @@ ESRI ASCII, and draw grids as PNG pictures (hillshade, colour ramps). numpy and 
 library only, so the app needs nothing Boann itself does not.
 
 A grid is a Grid: z (rows north to south), xll / yll (lower-left corner), dx (square cells),
-nodata (NaN inside z), epsg (or None) and units ("m", "ft" or None when unknown).
+nodata (NaN inside z), epsg (or None) and units ("m", "ft" international foot, "ftUS" US survey
+foot, "deg", or None when unknown).
 """
 import math
 import os
@@ -26,6 +27,7 @@ class Grid(object):
         self.epsg = epsg
         self.units = units
         self.geographic = bool(geographic)
+        self.wkt = None
 
     @property
     def ny(self):
@@ -82,7 +84,9 @@ def read_asc(path):
     nd = hdr.get("nodata_value", NODATA)
     z[(z == nd) | ~np.isfinite(z)] = np.nan
     epsg, units, geo = _prj_beside(path)
-    return Grid(z, xll, yll, dx, epsg, units, geo)
+    g = Grid(z, xll, yll, dx, epsg, units, geo)
+    g.wkt = _prj_text(path)
+    return g
 
 
 def write_asc(path, g, fmt="%.3f"):
@@ -91,6 +95,15 @@ def write_asc(path, g, fmt="%.3f"):
         f.write("ncols {}\nnrows {}\nxllcorner {:.6f}\nyllcorner {:.6f}\ncellsize {:.6f}\n"
                 "NODATA_value {}\n".format(g.nx, g.ny, g.xll, g.yll, g.dx, NODATA))
         np.savetxt(f, z, fmt=fmt)
+
+
+def _prj_text(path):
+    base = os.path.splitext(path)[0]
+    for cand in (base + ".prj", path + ".prj"):
+        if os.path.isfile(cand):
+            with open(cand, encoding="utf-8", errors="replace") as f:
+                return f.read()
+    return None
 
 
 def _prj_beside(path):
@@ -112,7 +125,9 @@ def wkt_info(wkt):
     up = wkt.upper()
     geographic = up.lstrip().startswith(("GEOGCS", "GEOGCRS", "GEODCRS"))
     units = None
-    if "FOOT" in up or "FEET" in up:
+    if "US SURVEY FOOT" in up or "FOOT_US" in up or "US_SURVEY_FOOT" in up or "FOOT (US" in up:
+        units = "ftUS"
+    elif "FOOT" in up or "FEET" in up:
         units = "ft"
     elif "METRE" in up or "METER" in up:
         units = "m"
@@ -307,7 +322,7 @@ def read_geotiff(path, max_cells=400_000_000):
             elif kid == 2048 and epsg is None and 1024 <= v < 32767 and geo:
                 epsg = v
             elif kid == 3076:
-                units = {9001: "m", 9002: "ft", 9003: "ft"}.get(v, units)
+                units = {9001: "m", 9002: "ft", 9003: "ftUS"}.get(v, units)
     if geo:
         units = "deg"
     if abs(abs(sx) - abs(sy)) > 1e-6 * abs(sx):
@@ -340,6 +355,24 @@ def read_dem(path):
     return g
 
 
+UNIT_TO_M = {"m": 1.0, "ft": 0.3048, "ftUS": 1200.0 / 3937.0}
+
+
+def to_metres(units):
+    """Metres in one of the units (1 for metres or unknown)."""
+    return UNIT_TO_M.get(units, 1.0)
+
+
+def is_feet(units):
+    return units in ("ft", "ftUS")
+
+
+# NAD83 State Plane zones legislated in international feet (North Dakota among them); the
+# rest of 2222-2289 are US survey feet
+INTL_FEET = (2222, 2223, 2224, 2251, 2252, 2253, 2256, 2265, 2266, 2269, 2270, 2273, 2280, 2281,
+             2282, 3361)
+
+
 def epsg_units(epsg):
     """Units of common projected systems (the ones a US user brings); None when not known."""
     if epsg is None:
@@ -347,8 +380,12 @@ def epsg_units(epsg):
     if 26901 <= epsg <= 26923 or 32601 <= epsg <= 32660 or 32701 <= epsg <= 32760 \
             or 6330 <= epsg <= 6350 or epsg in (3857, 5070, 6350, 3338, 2163):
         return "m"
-    if 2222 <= epsg <= 2289 or 3359 <= epsg <= 3364:
+    if epsg in INTL_FEET:
         return "ft"
+    if epsg in (3360, 3362, 3364):
+        return "m"
+    if 2222 <= epsg <= 2289 or 3359 <= epsg <= 3364:
+        return "ftUS"
     if epsg in (4326, 4269, 4267, 6318):
         return "deg"
     return None
@@ -390,8 +427,8 @@ def resample(g, dx):
             z = np.where(cnt * 2 >= k * k, s / np.maximum(cnt, 1), np.nan)
         return Grid(z, g.xll, top - ny * dx, dx, g.epsg, g.units, g.geographic)
     xmin, ymin, xmax, ymax = g.bounds
-    nx = int(math.floor((xmax - xmin) / dx))
-    ny = int(math.floor((ymax - ymin) / dx))
+    nx = int(math.floor((xmax - xmin) / dx + 1e-4))
+    ny = int(math.floor((ymax - ymin) / dx + 1e-4))
     if ny < 2 or nx < 2:
         raise RasterError("cells of {} are too large for this study area".format(dx))
     top = ymax
@@ -497,3 +534,83 @@ def layer_png(v, ramp, vmin, vmax, threshold=None, max_side=1600):
         show &= v >= threshold
     rgba[..., 3] = np.where(show, 220, 0)
     return png_bytes(rgba)
+
+
+# ------------------------------------------------------------------ reframing outputs
+
+def scale_grid(g, k, zk=1.0):
+    """g with its coordinates times k and its heights times zk (feet to metres and back)."""
+    return Grid(g.z * zk, g.xll * k, g.yll * k, g.dx * k, g.epsg, g.units, g.geographic)
+
+
+def patch_geotiff_frame(path, k):
+    """Divide a GeoTIFF's pixel size and tie point by k in place (a model run in metres put
+    back on a DEM's feet). Only the first image's ModelPixelScale / ModelTiepoint change."""
+    with open(path, "r+b") as f:
+        head = f.read(16)
+        e = "<" if head[:2] == b"II" else ">"
+        big = struct.unpack(e + "H", head[2:4])[0] == 43
+        off = struct.unpack(e + "Q", head[8:16])[0] if big else struct.unpack(e + "I", head[4:8])[0]
+        f.seek(off)
+        n = struct.unpack(e + ("Q" if big else "H"), f.read(8 if big else 2))[0]
+        esize = 20 if big else 12
+        entries = f.read(n * esize)
+        done = set()
+        for i in range(n):
+            ent = entries[i * esize:(i + 1) * esize]
+            if big:
+                tag, typ, cnt = struct.unpack(e + "HHQ", ent[:12])
+                where = struct.unpack(e + "Q", ent[12:20])[0]
+            else:
+                tag, typ, cnt = struct.unpack(e + "HHI", ent[:8])
+                where = struct.unpack(e + "I", ent[8:12])[0]
+            if tag not in (33550, 33922) or typ != 12:
+                continue
+            f.seek(where)
+            vals = list(struct.unpack(e + "d" * cnt, f.read(8 * cnt)))
+            if tag == 33550:
+                vals[0] /= k
+                vals[1] /= k
+            else:
+                for j in range(0, cnt, 6):
+                    vals[j + 3] /= k
+                    vals[j + 4] /= k
+            f.seek(where)
+            f.write(struct.pack(e + "d" * cnt, *vals))
+            done.add(tag)
+    return done == {33550, 33922}
+
+
+def reframe_asc(path, k):
+    """An ESRI ASCII grid's corner and cell size divided by k (values unchanged)."""
+    with open(path) as f:
+        lines = f.readlines()
+    for i in range(min(6, len(lines))):
+        p = lines[i].split()
+        if len(p) == 2 and p[0].lower() in ("xllcorner", "yllcorner", "xllcenter", "yllcenter",
+                                            "cellsize"):
+            lines[i] = "{} {:.6f}\n".format(p[0], float(p[1]) / k)
+    with open(path + ".tmp", "w") as f:
+        f.writelines(lines)
+    os.replace(path + ".tmp", path)
+
+
+def reframe_geojson(path, k):
+    import json
+
+    def walk(c):
+        if isinstance(c, list) and c and isinstance(c[0], (int, float)):
+            return [round(c[0] / k, 3), round(c[1] / k, 3)] + list(c[2:])
+        if isinstance(c, list):
+            return [walk(x) for x in c]
+        return c
+
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    for ft in d.get("features", []):
+        geom = ft.get("geometry") or {}
+        if "coordinates" in geom:
+            geom["coordinates"] = walk(geom["coordinates"])
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    os.replace(path + ".tmp", path)

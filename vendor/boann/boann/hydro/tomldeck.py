@@ -1,0 +1,373 @@
+"""A TOML case file for Boann (Boann 10.1.0), beside the .par deck.
+
+The TOML case is translated into an ordinary .par deck and run by the same solver code, so a TOML
+case and the .par deck it becomes give the same result bit for bit. `boann convert CASE.toml`
+writes that .par so it can be read or kept.
+
+    [domain]
+    dem = "dem.asc"              # DEMfile (with [solver] subgrid r: the fine DEM of NIT / subfv)
+    roughness = 0.05             # fpfric (uniform Manning n)
+    roughness_file = "n.asc"     # manningfile (optional)
+    start = "start.asc"          # startfile: initial depth (optional)
+    arrival_depth = 0.0305       # inittm_depth, m
+    crs = "EPSG:26914"           # the outputs' coordinate system (EPSG, WKT or a .prj path)
+    dem_fine = "dem1m.asc"       # NIT: a fine DEM that becomes the DEMfile, with r below
+    r = 4                        # NIT / subfv: sub-grid factor (the deck word "subgrid")
+
+    [time]
+    sim_time = 86400.0           # s
+    initial_tstep = 10.0
+    cfl = 0.7
+    theta = 1.0
+    massint = 300.0
+
+    [sources]
+    bci = "run.bci"
+    bdy = "run.bdy"
+    rain = "storm.rain"          # rainfall
+    breach = "breach.txt"        # breachfile
+    gauges = "run.gauge"         # gaugefile
+    culverts = "run.culvert"     # culvertfile (ACC, NIT, FV1; culvert_* tuning words go in [solver])
+    bridges = "run.bridge"       # bridgefile (ACC; bridge_rules goes in [solver])
+    physicalinflow = true
+
+    [output]
+    dirroot = "results"
+    resroot = "run"
+    saveint = 3600.0
+    outputs = "tif,csv,geojson"  # products beside the result grids (also nc, all, none)
+    extent_depths = [0.001, 0.3, 0.6, 1, 2, 3]   # peak-depth class edges for the GeoJSON
+    arrival_bands = [0.25, 0.5, 1, 2, 4, 8, 12, 24, 48]   # arrival bands, hours
+    arrival_depths = [0.001, 0.3, 0.6]           # arrival / duration / recession maps
+    sampleint = 60.0             # how often the engine's state is sampled for those
+    ncint = 600.0                # NetCDF frame interval (with outputs = "nc" or "all")
+    pointfile = "points.csv"     # name, x, y per line: depth, level, velocity at each
+    flowlines = "lines.geojson"  # discharge across each line
+    restartint = 3600.0          # write <resroot>.restart.npz this often
+    restartfile = "results/run.restart.npz"     # pick a run up from a restart file
+
+    [solver]
+    name = "acc"                 # acc, fv, fv2, dg2, subfv, nit (the command line's --solver wins)
+    limitslopes = true           # any other key is a .par word: true writes the bare word,
+    facerule = "slope"           # false leaves it out, a value writes "word value"
+
+    [terrain]                    # conditioning: not run by `boann run` yet (refused, not ignored)
+
+Relative paths are relative to the TOML file's folder. An unknown table or key is an error, so a
+typing slip does not run a different case. The schema follows the earlier clean-room core's
+case file ([domain] / [time] / [sources] / [output], plus [terrain]); `roughness` there
+defaults to 0.05 here too.
+"""
+import math
+import os
+import re
+
+TABLES = ("domain", "time", "sources", "output", "solver", "terrain")
+
+# (table, key) -> .par keyword; a path is written relative to the .par (or absolute).
+PATHS = {("domain", "dem"): "DEMfile", ("domain", "roughness_file"): "manningfile",
+         ("domain", "start"): "startfile", ("sources", "bci"): "bcifile",
+         ("sources", "bdy"): "bdyfile", ("sources", "rain"): "rainfall",
+         ("sources", "breach"): "breachfile", ("sources", "gauges"): "gaugefile",
+         ("sources", "culverts"): "culvertfile", ("sources", "bridges"): "bridgefile",
+         ("output", "pointfile"): "pointfile", ("output", "flowlines"): "flowlines",
+         ("output", "restartfile"): "restartfile"}
+NUMBERS = {("domain", "roughness"): "fpfric", ("domain", "arrival_depth"): "inittm_depth",
+           ("time", "sim_time"): "sim_time", ("time", "initial_tstep"): "initial_tstep",
+           ("time", "cfl"): "cfl", ("time", "theta"): "theta", ("time", "massint"): "massint",
+           ("output", "saveint"): "saveint", ("output", "sampleint"): "sampleint",
+           ("output", "ncint"): "ncint", ("output", "restartint"): "restartint"}
+WORDS = {("output", "dirroot"): "dirroot", ("output", "resroot"): "resroot"}
+FLAGS = {("sources", "physicalinflow"): "physicalinflow"}
+KEPT = {("domain", "crs"), ("domain", "dx_fine"), ("output", "arrival_depths"),
+        ("output", "outputs"), ("output", "extent_depths"), ("output", "arrival_bands")}
+SPECIAL = {("domain", "dem_fine"), ("domain", "r"), ("solver", "name"), ("solver", "backend")}
+
+
+class TomlError(ValueError):
+    pass
+
+
+# ---------------------------------------------------------------- reading the TOML
+
+def _load(path):
+    """The TOML file as a dict: tomllib (Python 3.11+), else tomli, else the small reader below
+    (tables, key = string / number / boolean / array, comments) for older Pythons."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        import tomllib as _t
+    except ImportError:
+        try:
+            import tomli as _t  # type: ignore
+        except ImportError:
+            _t = None
+    if _t is not None:
+        try:
+            return _t.loads(data.decode("utf-8"))
+        except _t.TOMLDecodeError as e:
+            raise TomlError("{}: {}".format(path, e))
+    return _mini_toml(data.decode("utf-8"), path)
+
+
+_KEY = re.compile(r"^([A-Za-z0-9_-]+)\s*=\s*(.*)$")
+
+
+def _strip_comment(s):
+    out, q = [], None
+    for ch in s:
+        if q:
+            out.append(ch)
+            if ch == q:
+                q = None
+        elif ch in "\"'":
+            q = ch
+            out.append(ch)
+        elif ch == "#":
+            break
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+
+def _breaks_a_line(v):
+    """True when a string would not stay one .par line: a comment mark or any control
+    character (a carriage return or line feed would start a new deck line)."""
+    return any(c == "#" or ord(c) < 32 or ord(c) == 127 for c in v)
+
+
+_ESC = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+
+
+def _unescape(body):
+    """A basic string's escapes, as tomllib reads them (\\uXXXX included)."""
+    out, i = [], 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            e = body[i + 1]
+            if e in _ESC:
+                out.append(_ESC[e])
+                i += 2
+                continue
+            if e in "uU":
+                n = 4 if e == "u" else 8
+                out.append(chr(int(body[i + 2:i + 2 + n], 16)))
+                i += 2 + n
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _value(s, where):
+    s = s.strip()
+    if s in ("true", "false"):
+        return s == "true"
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        body = s[1:-1]
+        return _unescape(body) if s[0] == '"' else body
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        parts, depth, q, cur = [], 0, None, []
+        for ch in inner:
+            if q:
+                cur.append(ch)
+                if ch == q:
+                    q = None
+                continue
+            if ch in "\"'":
+                q = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur))
+                cur = []
+                continue
+            cur.append(ch)
+        if "".join(cur).strip():
+            parts.append("".join(cur))
+        return [_value(p, where) for p in parts]
+    try:
+        v = s.replace("_", "")
+        return int(v) if re.fullmatch(r"[+-]?\d+", v) else float(v)
+    except ValueError:
+        raise TomlError("{}: cannot read the value {!r}".format(where, s))
+
+
+def _mini_toml(text, path):
+    out = {}
+    cur = out
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw)
+        if not line:
+            continue
+        where = "{} line {}".format(path, n)
+        if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
+            name = line[1:-1].strip()
+            if name in out:
+                raise TomlError("{}: table [{}] given twice".format(where, name))
+            cur = out.setdefault(name, {})
+            continue
+        m = _KEY.match(line)
+        if not m:
+            raise TomlError("{}: cannot read {!r}".format(where, raw.strip()))
+        if m.group(1) in cur:
+            raise TomlError("{}: key {} given twice".format(where, m.group(1)))
+        cur[m.group(1)] = _value(m.group(2), where)
+    return out
+
+
+# ---------------------------------------------------------------- TOML -> .par
+
+def _num(v, what):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        raise TomlError("{} must be a number, not {!r}".format(what, v))
+    return float(v)
+
+
+def _fmt(v):
+    return repr(float(v)) if not float(v).is_integer() else "{:.1f}".format(float(v))
+
+
+def read_case(path):
+    """(par lines as (keyword, value or None), solver name or None, backend or None, notes).
+    Paths are absolute."""
+    path = os.path.abspath(path)
+    wd = os.path.dirname(path)
+    cfg = _load(path)
+    unknown = [t for t in cfg if t not in TABLES]
+    if unknown:
+        raise TomlError("{}: unknown table(s) {} (known: {})".format(
+            path, ", ".join("[{}]".format(t) for t in unknown), ", ".join(TABLES)))
+    for t in TABLES:
+        if t in cfg and not isinstance(cfg[t], dict):
+            raise TomlError("{}: {} must be a table".format(path, t))
+    if cfg.get("terrain"):
+        raise TomlError("{}: [terrain] (conditioning) is not run by boann yet; condition the DEM "
+                        "first and point [domain] dem at the result".format(path))
+    dom = cfg.get("domain", {})
+    if "dem" not in dom and "dem_fine" not in dom:
+        raise TomlError("{}: [domain] needs dem (or dem_fine)".format(path))
+    lines, notes = [], []
+
+    def p(rel):
+        if not isinstance(rel, str) or not rel or _breaks_a_line(rel):
+            raise TomlError("{}: a file name must be a one-line string without '#'".format(path))
+        return os.path.normpath(os.path.join(wd, rel))
+
+    r = None
+    if "r" in dom:
+        r = _num(dom["r"], "[domain] r")
+        if not r.is_integer() or not 1 <= r <= 16:
+            raise TomlError("[domain] r must be a whole number from 1 to 16")
+        r = int(r)
+    if "dem_fine" in dom:
+        if r is None:
+            raise TomlError("[domain] dem_fine needs r (the sub-grid factor)")
+        lines.append(("DEMfile", p(dom["dem_fine"])))
+        if "dem" in dom:
+            notes.append("[domain] dem is not read when dem_fine is given (Boann runs the fine "
+                         "DEM with subgrid r)")
+    for t, table in cfg.items():
+        if t in ("terrain",):
+            continue
+        for k, v in table.items():
+            key = (t, k)
+            if key in PATHS:
+                if key == ("domain", "dem") and "dem_fine" in dom:
+                    continue
+                lines.append((PATHS[key], p(v)))
+            elif key in NUMBERS:
+                lines.append((NUMBERS[key], _fmt(_num(v, "[{}] {}".format(t, k)))))
+            elif key in WORDS:
+                if not isinstance(v, str) or not v or _breaks_a_line(v):
+                    raise TomlError("[{}] {} must be a plain name".format(t, k))
+                # resroot names files inside dirroot: one plain file name, no folder part, so
+                # the .par and the results cannot land outside the results folder
+                if k == "resroot" and (not re.fullmatch(r"[A-Za-z0-9_.-]+", v)
+                                       or v in (".", "..")):
+                    raise TomlError("[output] resroot must be a plain file name (letters, digits, "
+                                    "'_', '-', '.'), not {!r}".format(v))
+                lines.append((WORDS[key], p(v) if k == "dirroot" else v))
+            elif key in FLAGS:
+                if not isinstance(v, bool):
+                    raise TomlError("[{}] {} must be true or false".format(t, k))
+                if v:
+                    lines.append((FLAGS[key], None))
+            elif key in KEPT:
+                if (k == "crs" and isinstance(v, str)
+                        and os.path.isfile(os.path.join(wd, v))):
+                    lines.append((k, p(v)))          # a .prj or WKT file beside the case
+                else:
+                    lines.append((k, _plain(v, t, k)))
+            elif key in SPECIAL:
+                continue
+            elif t == "solver":
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                    raise TomlError("[solver] {}: not a deck word".format(k))
+                if isinstance(v, bool):
+                    if v:
+                        lines.append((k, None))
+                else:
+                    lines.append((k, _plain(v, t, k)))
+            else:
+                raise TomlError("{}: unknown key [{}] {}".format(path, t, k))
+    if r is not None:
+        lines.append(("subgrid", str(r)))
+    if not any(k == "dirroot" for k, _ in lines):
+        lines.append(("dirroot", os.path.join(wd, "results")))
+    sol = cfg.get("solver", {})
+    name = sol.get("name")
+    backend = sol.get("backend")
+    for what, v in (("name", name), ("backend", backend)):
+        if v is not None and not isinstance(v, str):
+            raise TomlError("[solver] {} must be a string".format(what))
+    return lines, name, backend, notes
+
+
+def _plain(v, t, k):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float)):
+        return _fmt(v)
+    if isinstance(v, list):
+        return " ".join(_plain(x, t, k) for x in v)
+    if isinstance(v, str) and v and not _breaks_a_line(v):
+        return v
+    raise TomlError("[{}] {}: cannot write {!r} into a deck".format(t, k, v))
+
+
+def par_for_run(toml_path):
+    """Write the .par deck of a TOML case into its results folder (<dirroot>/<resroot>.par, so the
+    deck that ran sits with its results) and return (par path, solver, backend, notes)."""
+    lines, _n, _b, _notes = read_case(toml_path)
+    d = dict((k, v) for k, v in lines)
+    folder = d["dirroot"]
+    os.makedirs(folder, exist_ok=True)
+    par = os.path.join(folder, "{}.par".format(d.get("resroot", "run")))
+    name, backend, notes = write_par(toml_path, par)
+    return par, name, backend, notes
+
+
+def write_par(toml_path, par_path):
+    """Write the .par deck for a TOML case; paths relative to the .par's folder where they can
+    be. Returns (solver name or None, backend or None, notes)."""
+    lines, name, backend, notes = read_case(toml_path)
+    here = os.path.dirname(os.path.abspath(par_path))
+    out = ["# written by boann from {}".format(os.path.basename(toml_path))]
+    for k, v in lines:
+        if v is not None and os.path.isabs(v):
+            try:
+                rel = os.path.relpath(v, here)
+                v = rel if not rel.startswith("..") else v
+            except ValueError:            # another drive on Windows
+                pass
+        out.append(k if v is None else "{} {}".format(k, v))
+    with open(par_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    return name, backend, notes

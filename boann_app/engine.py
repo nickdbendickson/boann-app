@@ -2,9 +2,9 @@
 (`python -m boann.hydro run case.toml`), in a child process, so a run can be cancelled and the
 app never depends on Boann's insides.
 
-Boann is found as an installed package (`pip install` of the boann repo), else in the folder
-named by BOANN_HOME (a clone of the boann repo), else in a `boann` folder beside this app's
-folder.
+Which Boann runs, in this order: the folder BOANN_HOME names (a clone of the boann repo, for
+trying another version), else the copy this app ships in vendor/boann (pinned in BOANN.lock),
+else an installed `boann` package.
 """
 import importlib.util
 import json
@@ -17,20 +17,29 @@ import time
 
 from . import checks
 
-LOCK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "BOANN.lock")
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCK = os.path.join(APP_ROOT, "BOANN.lock")
+VENDOR = os.path.join(APP_ROOT, "vendor", "boann")
+
+
+def _has_boann(folder):
+    return bool(folder) and os.path.isfile(os.path.join(folder, "boann", "hydro", "cli.py"))
 
 
 def boann_root():
-    """The folder that holds the boann package (None when it is installed as a package)."""
+    """The folder that holds the boann package to run (None: the installed package)."""
+    env = os.environ.get("BOANN_HOME")
+    if env:
+        if not _has_boann(env):
+            raise RuntimeError("BOANN_HOME={} holds no boann package".format(env))
+        return os.path.abspath(env)
+    if _has_boann(VENDOR):
+        return VENDOR
     if importlib.util.find_spec("boann") is not None:
         return None
-    for cand in (os.environ.get("BOANN_HOME"),
-                 os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-                     os.path.abspath(__file__)))), "boann")):
-        if cand and os.path.isfile(os.path.join(cand, "boann", "hydro", "cli.py")):
-            return os.path.abspath(cand)
-    raise RuntimeError("Boann is not installed. Install it (pip install <boann repo folder>) or "
-                       "set BOANN_HOME to a clone of the boann repo.")
+    raise RuntimeError("Boann is not here: this copy of the app has no vendor/boann folder and no "
+                       "boann package is installed (or set BOANN_HOME to a clone of the boann "
+                       "repo).")
 
 
 def _env():
@@ -80,7 +89,7 @@ PROGRESS = re.compile(r"t = ([0-9.]+) h of ([0-9.]+) h")
 class Run(object):
     """One Boann run in a child process: its log, progress and outcome."""
 
-    def __init__(self, case, solver, cells):
+    def __init__(self, case, solver, cells, on_done=None):
         self.case = case
         self.folder = os.path.dirname(case)
         self.solver = solver
@@ -93,6 +102,7 @@ class Run(object):
         self.ended = None
         self.error = None
         self.stats = None
+        self.on_done = on_done
         stats_json = os.path.join(self.folder, "results", "app_stats.json")
         os.makedirs(os.path.dirname(stats_json), exist_ok=True)
         self.stats_json = stats_json
@@ -122,6 +132,13 @@ class Run(object):
         if self.state == "cancelling":
             self.state = "cancelled"
             return
+        if rc == 0 and self.on_done is not None:
+            try:
+                self.on_done()
+            except Exception as e:                 # the outputs could not be put back
+                self.state = "failed"
+                self.error = "the run finished but its outputs could not be finished: {}".format(e)
+                return
         if rc == 0:
             self.state = "done"
             try:

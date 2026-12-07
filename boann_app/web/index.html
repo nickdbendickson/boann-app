@@ -53,7 +53,7 @@
           <!-- terrain -->
           <div class="step" data-step="terrain">
             <h3>Terrain (DEM)</h3>
-            <p class="muted">A GeoTIFF (.tif) or ESRI ASCII grid (.asc), projected in metres. Bare-earth LiDAR is best.</p>
+            <p class="muted">A GeoTIFF (.tif) or ESRI ASCII grid (.asc) in a projected system, in metres or feet (UTM, State Plane). Bare-earth LiDAR is best.</p>
             <label class="file">Upload a DEM <input type="file" id="demFile" accept=".tif,.tiff,.asc"></label>
             <div class="or">or use a file on this computer</div>
             <div class="row"><input id="demPath" placeholder="/path/to/dem.tif"><button id="demPathBtn">Use</button></div>
@@ -82,6 +82,13 @@
                     <option value="nit">nit - sub-grid local inertial</option>
                     <option value="fv2">fv2 - second-order FV (second opinion)</option>
                     <option value="dg2">dg2 - discontinuous Galerkin (second opinion)</option>
+                  </select>
+                </label>
+                <label>DEM heights in
+                  <select id="zUnits">
+                    <option value="auto">same as its coordinates</option>
+                    <option value="m">metres</option>
+                    <option value="ft">feet</option>
                   </select>
                 </label>
               </div>
@@ -137,6 +144,7 @@
             <h3>Results</h3>
             <div id="noResults" class="muted">No results yet. Run the study first.</div>
             <div id="resBox" hidden>
+              <div class="row"><a id="reportLink" class="button primary" target="_blank">Open the PDF report</a></div>
               <div id="layerBtns" class="layer-btns"></div>
               <div id="legend" class="legend"></div>
               <p class="muted small">Click the map to read the values at a point.</p>
@@ -160,8 +168,14 @@
             <button id="zoomIn" title="Zoom in">+</button>
             <button id="zoomOut" title="Zoom out">-</button>
             <button id="zoomFit" title="Fit">Fit</button>
+            <select id="basemapSel" title="Basemap">
+              <option value="topo">Topo</option>
+              <option value="imagery">Aerial</option>
+              <option value="">No basemap</option>
+            </select>
           </div>
           <div id="coords" class="coords small"></div>
+          <div id="attrib" class="attrib small"></div>
         </section>
       </div>
     </div>

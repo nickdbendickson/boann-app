@@ -77,10 +77,13 @@ def run_checks(study):
         out.append(("stop", "The DEM is in latitude/longitude degrees. Boann needs a projected "
                     "DEM in metres (for example UTM). Reproject it first, e.g. in QGIS: "
                     "Raster > Projections > Warp."))
-    elif src.units == "ft":
-        out.append(("stop", "The DEM's coordinates are in feet. This version of the app needs a "
-                    "DEM in metres (for example UTM NAD83). Reproject it first; feet support "
-                    "is planned."))
+    elif raster.is_feet(src.units):
+        out.append(("ok", "DEM coordinate system {} in {}: the app runs Boann in metres and puts "
+                    "the results back on the DEM's grid. Heights are taken as {} (change this "
+                    "under Advanced). Depths, levels and speeds are reported in metres.".format(
+                        "EPSG:{}".format(src.epsg) if src.epsg else "(no EPSG code)",
+                        "US survey feet" if src.units == "ftUS" else "feet",
+                        "metres" if study.zk == 1.0 else "feet")))
     elif src.epsg is None:
         out.append(("warn", "The DEM does not say its coordinate system. Results will have no "
                     "coordinate system; check the DEM is in metres."))
@@ -100,23 +103,25 @@ def run_checks(study):
     if nd > 0.25:
         out.append(("warn", "{:.0f}% of the study area has no ground height; water cannot enter "
                     "those cells.".format(100 * nd)))
-    zr = (float(np.nanmin(g.z)), float(np.nanmax(g.z)))
+    zk = study.zk
+    zr = (float(np.nanmin(g.z)) * zk, float(np.nanmax(g.z)) * zk)
     if zr[1] - zr[0] > 3000 or zr[0] < -500 or zr[1] > 9000:
-        out.append(("warn", "Ground heights run from {:.0f} to {:.0f}: check the DEM's vertical "
-                    "units are metres.".format(*zr)))
+        out.append(("warn", "Ground heights run from {:.0f} to {:.0f} m: check the DEM's height "
+                    "units (Advanced).".format(*zr)))
     # cells, memory, time
     cell = study.cell
     want = c["cell"] or PRESETS[c["preset"]]["cell"]
+    k = study.k
     if cell > want:
         out.append(("warn", "The DEM's cells are {:.2f} m, coarser than the {:.2f} m the "
                     "{} setting asks for; the model uses {:.2f} m.".format(
-                        src.dx, want, PRESETS[c["preset"]]["label"], cell)))
+                        src.dx * k, want, PRESETS[c["preset"]]["label"], cell)))
     if cell > 30:
         out.append(("warn", "Cells of {:.0f} m are coarse: small channels, roads and embankments "
                     "will be smoothed away.".format(cell)))
-    w = g.nx * g.dx
-    h = g.ny * g.dx
-    nx, ny = int(w // cell), int(h // cell)
+    w = g.nx * g.dx * k
+    h = g.ny * g.dx * k
+    nx, ny = int(w / cell + 1e-4), int(h / cell + 1e-4)
     cells = nx * ny
     summary["cells"] = cells
     summary["grid"] = [ny, nx]
@@ -167,7 +172,7 @@ def run_checks(study):
             out.append(("warn", "Inflow {} runs to hour {:g} but the run stops at hour {:g}."
                         .format(name, ts[-1], sim_h)))
         r, cc = g.cell_of(q["x"], q["y"])
-        edge = min(r, cc, g.ny - 1 - r, g.nx - 1 - cc) * g.dx
+        edge = min(r, cc, g.ny - 1 - r, g.nx - 1 - cc) * g.dx * k
         if edge < 5 * cell and c["edges"]:
             out.append(("warn", "Inflow {} is within {:.0f} m of the model's edge, where water "
                         "can leave.".format(name, edge)))

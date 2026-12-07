@@ -7,23 +7,39 @@ map. It is for flood studies in general: dam breaks, flow hydrographs and rain o
 The app runs on your own computer. `boann-app` starts a small local web server (Python's own
 library) and opens the page in your web browser. Nothing goes over the internet.
 
+**Most people:** download the zip for your computer from the `bundle` workflow's Artifacts (or a
+release), unzip it, and double-click **Boann.bat** (Windows) or **Boann.app** (Mac; the first
+time, right-click > Open, because the app is not signed yet). The zip holds its own Python and
+Boann with its CPU kernels built in, so nothing else needs installing.
+
+**From the source:**
+
 ```
-pip install <boann repo folder>     # the engine (or set BOANN_HOME to a clone of the boann repo)
-pip install .                       # this app
-boann-app                           # opens the app; studies go in ~/Boann Studies
+python -m boann_app                 # from this folder; studies go in ~/Boann Studies
+pip install . && boann-app          # or installed (this installs the bundled boann package too)
 boann-app --workspace D:\floods --port 8800 --no-browser
 python tests/run_tests.py           # the tests
+python tools/build_bundle.py        # the double-click bundle for this computer's system
+python tools/vendor_boann.py ../boann   # take a newer Boann from a boann clone (BOANN.lock)
 ```
 
-Python 3.9+ and numpy. Without `pip install`, `python -m boann_app` from this folder works too,
-and a `boann` clone in the folder beside this one is found by itself.
+Python 3.9+ and numpy. Boann ships inside the app in `vendor/boann`, copied by
+`tools/vendor_boann.py` from the boann repo and checked against its `FILES.json`. Set
+`BOANN_HOME` to a boann clone to run another version. From the source, Boann's CPU kernels
+build on first use with the computer's C++ compiler. On a Mac with Apple silicon it runs on the
+GPU (Metal).
 
 ## The steps
 
 1. **Terrain**: upload a DEM or point at one on disk. GeoTIFF (none, deflate or LZW
-   compression, strips or tiles, BigTIFF) or an ESRI ASCII grid with a `.prj`. It must be
-   projected in metres (for example UTM). Feet and latitude/longitude are refused with a
-   pointer to reproject.
+   compression, strips or tiles, BigTIFF) or an ESRI ASCII grid with a `.prj`. It must be in a
+   projected system, in **metres or feet** (UTM, State Plane). Latitude/longitude is refused
+   with a pointer to reproject. A feet DEM runs in metres: the app scales the grid's
+   coordinates and heights by the foot for Boann, then puts every output back on the DEM's
+   feet grid. Heights are taken to be in the coordinates' units; Advanced can change that.
+   Depths, levels and speeds are always in metres. North Dakota's State Plane (EPSG 2265 /
+   2266) is in international feet; the app knows which State Plane zones use international
+   feet and which use US survey feet.
 2. **Area and accuracy**: drag a box for the area to model, and pick one of three settings:
 
    | Setting | Solver | Cells |
@@ -42,7 +58,17 @@ and a `boann` clone in the folder beside this one is found by itself.
    and a Cancel button.
 6. **Results**: peak depth, peak speed, depth x velocity, arrival time and peak water surface
    on the map. Click the map to read the values at a point. You also get the volume check,
-   gauge charts, the run record and every output file (GeoTIFF, GeoJSON, CSV) to download.
+   gauge charts, the run record, every output file (GeoTIFF, GeoJSON, CSV) to download, and a
+   **two-page PDF report**: inputs, peak-depth and arrival maps, results, gauges, wet area over
+   time and how to repeat the run. It is written as `run_report.pdf` after each run.
+
+**Basemap.** The map can show USGS The National Map tiles under the flood: Topo or Aerial,
+public domain. Pick "No basemap" to turn it off. Tiles are fetched by the app, not the page,
+kept in `~/.boann-app/tiles`, and reused offline. They are placed in the DEM's own coordinate
+system, so the DEM is never warped. Projections built in: UTM (NAD83 and WGS 84), North Dakota
+State Plane (metres and feet), US Albers (5070), Web Mercator, and Transverse Mercator /
+Lambert conformal conic / Albers read from a `.prj`. With `pyproj` installed, any EPSG code
+works. All of them are checked against GDAL to under a centimetre.
 
 ## The checks
 
@@ -73,7 +99,7 @@ A red item stops the run. An amber one is a warning to read first.
 The TOML case is the record. The app only talks to Boann through its command line
 (`python -m boann.hydro run case.toml`) and runs it as a child process. That lets a run be
 cancelled, and the app never depends on Boann's internals. `BOANN.lock` names the Boann version
-the app was tested with, and the app's header says when the installed one differs.
+the app ships and was tested with, and the app's header says when the one running differs.
 
 ## Safety
 
@@ -91,17 +117,28 @@ the app was tested with, and the app's header says when the installed one differ
 | `boann_app/checks.py` | The pre-run checks and the run-time estimate. |
 | `boann_app/engine.py` | Finds Boann, runs it, follows progress and the live mass log, and cancels. |
 | `boann_app/results.py` | Result layers, point values, gauges, the mass balance and the run record. |
+| `boann_app/basemap.py` | Projections (TM, LCC, Albers), basemap tile placement and the tile cache. |
+| `boann_app/report.py`, `pdf.py` | The PDF report and a small PDF writer (standard fonts, images). |
 | `boann_app/server.py` | The local server and its JSON API. |
+| `tools/` | `vendor_boann.py`, `prebuild_boann.py` (the CPU kernels for a bundle), `build_bundle.py`. |
 | `boann_app/web/` | The page: plain HTML, CSS and JavaScript, with the map drawn on a canvas in the DEM's own coordinates. |
 
 All of it was written for this app. It has no third-party JavaScript and no Python dependency
-except numpy, so it carries no GPL code. It can take whatever licence Boann ends up with.
+except numpy (pyproj optional), so it carries no GPL code. It can take whatever licence Boann ends up with.
 
-## Not in v1 (planned)
+## The bundles
 
-- A street or aerial basemap. That needs reprojection to web map tiles; the map is drawn over
-  a hillshade of the DEM for now.
-- DEMs in feet, done by converting them on the way in.
+`.github/workflows/bundle.yml` builds four bundles: Windows x64, Mac Apple silicon, Mac Intel
+and Linux x64. Each one holds
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone) CPython 3.12,
+numpy, the app, and Boann with its CPU kernels prebuilt (OpenMP plus a one-core fallback). On
+Windows the kernels are built with MinGW `-static`. On a Mac, Metal does the work and the CPU
+build is the fallback; the Mac OpenMP build needs `libomp` on the computer, and without it Boann
+uses the one-core build. The bundles are not signed: Windows SmartScreen and macOS Gatekeeper ask
+once.
+
+## Not yet (planned)
+
 - Hazard classes, breakline and embankment editing, culverts and bridges in the UI, and a
   quadtree mesh UI once the engine has one.
-- An ensembles UI, a PDF report, and installers (a double-click app for Windows and Mac).
+- An ensembles UI, results in feet, a basemap in the PDF, and signed installers.

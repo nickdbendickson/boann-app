@@ -15,7 +15,7 @@ import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import checks, engine, raster, results
+from . import basemap, checks, engine, raster, report, results
 from .study import PRESETS, Study, StudyError, breach_series, safe_name
 from .version import APP_VERSION
 
@@ -105,8 +105,20 @@ class App(object):
                 raise StudyError("fix these first: " + " ".join(stop))
             s.clear_results()
             case = s.write_model()
-            self.runs[sid] = engine.Run(case, s.solver, summary.get("cells"))
+            self.runs[sid] = engine.Run(case, s.solver, summary.get("cells"),
+                                        on_done=lambda: _finish(s))
             return self.runs[sid].status()
+
+
+def _finish(s):
+    """After a run: outputs back on a feet DEM's grid, then the PDF report (a report that fails
+    is reported in the log, not as a failed run)."""
+    s.reframe_results()
+    try:
+        report.write(s)
+    except Exception as e:
+        import sys
+        print("the report could not be written: {}".format(e), file=sys.stderr)
 
 
 def _json_default(o):
@@ -134,7 +146,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (headers or {}):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
                          "style-src 'self' 'unsafe-inline'")
@@ -228,6 +241,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"series": breach_series(b.get("peak"), b.get("tp"),
                                                             b.get("duration"),
                                                             b.get("base", 0.0))})
+        if len(parts) == 5 and parts[0] == "tile":
+            try:
+                z, x, y = int(parts[2]), int(parts[3]), int(parts[4])
+            except ValueError:
+                raise LookupError("no such tile")
+            data = basemap.get_tile(parts[1], z, x, y)
+            if data is None:
+                raise LookupError("tile not available (offline?)")
+            return self._send(200, data, "image/png" if data[:4] == b"\x89PNG" else "image/jpeg",
+                              {"Cache-Control": "max-age=86400"})
         if parts == ["studies"]:
             if method == "GET":
                 return self._send(200, a.list_studies())
@@ -250,6 +273,24 @@ class Handler(BaseHTTPRequestHandler):
         if what == "terrain.png":
             g = s.source_dem()
             return self._send(200, raster.terrain_png(g), "image/png")
+        if what == "basemap":
+            src = q.get("src", "topo")
+            if src not in basemap.SOURCES:
+                raise StudyError("unknown basemap")
+            g = s.source_dem()
+            proj = basemap.projection_for(g.epsg, g.wkt)
+            if proj is None:
+                return self._send(200, {"tiles": [], "error": "No basemap for this DEM's "
+                                        "coordinate system ({}); the hillshade is shown.".format(
+                                            "EPSG:{}".format(g.epsg) if g.epsg else "none given")})
+            box = [float(q[k]) for k in ("x0", "y0", "x1", "y1")]
+            mpp = float(q.get("mpp", 10.0))
+            try:
+                tiles = basemap.tiles_for(proj, box, mpp)
+            except basemap.ProjectionError as e:
+                return self._send(200, {"tiles": [], "error": str(e)})
+            return self._send(200, {"tiles": tiles, "attribution": basemap.SOURCES[src][1],
+                                    "src": src})
         if what == "checks":
             findings, summary = checks.run_checks(s)
             return self._send(200, {"findings": [{"level": l, "text": t} for l, t in findings],
@@ -275,6 +316,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"layers": results.available(s), "mass": results.mass(s),
                                     "record": results.record(s), "files": results.files(s),
                                     "gauges": results.gauges(s), "folder": s.folder})
+        if what == "report.pdf":
+            out = report.write(s)
+            with open(out, "rb") as f:
+                return self._send(200, f.read(), "application/pdf", {
+                    "Content-Disposition": 'inline; filename="{}_report.pdf"'.format(sid)})
         if what == "layer" and len(rest) == 2:
             key = rest[1].replace(".png", "")
             return self._send(200, results.layer_png(s, key), "image/png")

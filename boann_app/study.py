@@ -7,7 +7,13 @@ study.json
     preset (screen / everyday / final), cell (m, or None = the preset's), solver (None = the
     preset's), roughness, hours, edges ("NSEW" = water leaves at every edge),
     inflows [{name, x, y, series: [[hour, m3/s], ...]}], rain ([[hour, mm/h], ...] or None),
-    gauges [{name, x, y}]
+    gauges [{name, x, y}], z_units ("auto", "m" or "ft": the DEM's height units)
+
+Points and the study area are kept in the DEM's own coordinates. A DEM in feet is run in metres:
+the model's grid is the DEM's grid with its coordinates and heights times the foot (Boann's
+physics is in metres), and when the run ends every output is put back on the DEM's feet grid
+(reframe_results), so the GeoTIFFs and GeoJSON sit where the DEM does. Depths, levels and
+speeds stay in metres.
 """
 import json
 import math
@@ -32,7 +38,7 @@ PRESETS = {
 SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday", "cell": None,
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
-            "rain": None, "gauges": []}
+            "rain": None, "gauges": [], "z_units": "auto"}
 
 
 class StudyError(ValueError):
@@ -124,6 +130,8 @@ class Study(object):
                            "x": _number(g["x"], "x"), "y": _number(g["y"], "y")})
         c["gauges"] = gauges
         c["name"] = str(c["name"] or "Study")[:120]
+        if c["z_units"] not in ("auto", "m", "ft"):
+            raise StudyError("height units must be auto, m or ft")
         self.cfg = c
 
     @property
@@ -132,13 +140,32 @@ class Study(object):
 
     @property
     def cell(self):
-        """The model's cell size: the one asked for, else the preset's, never finer than the
-        DEM."""
+        """The model's cell size in metres: the one asked for, else the preset's, never finer
+        than the DEM."""
         want = self.cfg["cell"] or PRESETS[self.cfg["preset"]]["cell"]
         g = self.source_dem() if self.cfg["dem"] else None
-        if g is not None and g.dx > want:
-            return g.dx
+        if g is not None and g.dx * self.k > want:
+            return g.dx * self.k
         return float(want)
+
+    @property
+    def k(self):
+        """Metres in one of the DEM's horizontal units (1 for a DEM in metres)."""
+        if not self.cfg["dem"]:
+            return 1.0
+        return raster.to_metres(self.source_dem().units)
+
+    @property
+    def zk(self):
+        """Metres in one of the DEM's height units: as the person set it, else the horizontal
+        units' (a state-plane feet DEM has heights in feet)."""
+        z = self.cfg.get("z_units", "auto")
+        if z == "m":
+            return 1.0
+        if z == "ft":
+            u = self.source_dem().units if self.cfg["dem"] else None
+            return raster.to_metres(u if raster.is_feet(u) else "ftUS")
+        return self.k
 
     # ------------------------------------------------------------ the DEM
 
@@ -161,7 +188,10 @@ class Study(object):
         return g
 
     def model_dem(self):
-        return raster.resample(self.area_dem(), self.cell)
+        """The grid Boann runs, in metres (coordinates and heights)."""
+        k = self.k
+        g = raster.resample(self.area_dem(), self.cell / k)
+        return raster.scale_grid(g, k, self.zk) if (k != 1.0 or self.zk != 1.0) else g
 
     # ------------------------------------------------------------ writing the model
 
@@ -177,9 +207,10 @@ class Study(object):
         raster.write_asc(os.path.join(self.model, "dem.asc"), g)
         sim_s = self.cfg["hours"] * 3600.0
         xmin, ymin, xmax, ymax = g.bounds
+        k = self.k
         bci = []
         for q in self.cfg["inflows"]:
-            bci.append("P {:.3f} {:.3f} QVAR {}".format(q["x"], q["y"], q["name"]))
+            bci.append("P {:.3f} {:.3f} QVAR {}".format(q["x"] * k, q["y"] * k, q["name"]))
         for e in self.cfg["edges"]:
             lo, hi = (xmin, xmax) if e in "NS" else (ymin, ymax)
             bci.append("{} {:.3f} {:.3f} FREE".format(e, lo, hi))
@@ -215,7 +246,7 @@ class Study(object):
             with open(os.path.join(self.model, "points.csv"), "w") as f:
                 f.write("name,x,y\n")
                 for p in self.cfg["gauges"]:
-                    f.write("{},{:.3f},{:.3f}\n".format(p["name"], p["x"], p["y"]))
+                    f.write("{},{:.3f},{:.3f}\n".format(p["name"], p["x"] * k, p["y"] * k))
             output["pointfile"] = "points.csv"
             output["sampleint"] = max(30.0, min(600.0, sim_s / 500.0))
         domain = {"dem": "dem.asc", "roughness": self.cfg["roughness"]}
@@ -232,18 +263,64 @@ class Study(object):
             if not table:
                 continue
             lines.append("[{}]".format(title))
-            for k, v in table.items():
-                lines.append("{} = {}".format(k, _toml(v)))
+            for key, v in table.items():
+                lines.append("{} = {}".format(key, _toml(v)))
             lines.append("")
+        if k != 1.0 or self.zk != 1.0:
+            lines.insert(3, "# the DEM is in feet: this model is it in metres (coordinates x {:.10g}, "
+                         "heights x {:.10g}); the app puts the outputs back on the DEM's grid"
+                         .format(k, self.zk))
+        with open(os.path.join(self.model, "app_frame.json"), "w", encoding="utf-8") as f:
+            json.dump({"k": k, "zk": self.zk, "epsg": g.epsg}, f)
         case = os.path.join(self.model, "case.toml")
         with open(case, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         return case
 
+    def reframe_results(self):
+        """After a run of a feet DEM: every output's coordinates back on the DEM's grid (values
+        stay metres). Writes results/app_reframed.json so it is done once."""
+        p = os.path.join(self.model, "app_frame.json")
+        res = os.path.join(self.model, "results")
+        if not os.path.isfile(p) or not os.path.isdir(res):
+            return
+        with open(p, encoding="utf-8") as f:
+            frame = json.load(f)
+        k = float(frame.get("k", 1.0))
+        mark = os.path.join(res, "app_reframed.json")
+        if k == 1.0 or os.path.exists(mark):
+            return
+        done = []
+        for n in sorted(os.listdir(res)):
+            q = os.path.join(res, n)
+            if not os.path.isfile(q) or n.startswith("app_"):
+                continue
+            low = n.lower()
+            if low.endswith((".tif", ".tiff")):
+                raster.patch_geotiff_frame(q, k)
+            elif low.endswith(".geojson"):
+                raster.reframe_geojson(q, k)
+            elif _is_asc(q):
+                raster.reframe_asc(q, k)
+            else:
+                continue
+            done.append(n)
+        with open(mark, "w", encoding="utf-8") as f:
+            json.dump({"k": k, "files": done, "note": "coordinates divided by k to sit on the "
+                       "DEM's feet grid; depths, levels and speeds are metres"}, f, indent=1)
+
     def clear_results(self):
         p = os.path.join(self.model, "results")
         if os.path.isdir(p):
             shutil.rmtree(p)
+
+
+def _is_asc(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(5).lower() == b"ncols"
+    except OSError:
+        return False
 
 
 def _number(v, what):

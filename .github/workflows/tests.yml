@@ -18,21 +18,10 @@ jobs:
           - os: windows-latest
             python: "3.9"
     runs-on: ${{ matrix.os }}
-    env:
-      BOANN_TOKEN: ${{ secrets.BOANN_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: pip install numpy
-      # The engine test needs Boann. The boann repo is private, so CI fetches it only when a
-      # BOANN_TOKEN secret (read access to it) is set; without one that test says it skipped.
-      - name: Fetch Boann (pinned in BOANN.lock)
-        if: ${{ env.BOANN_TOKEN != '' }}
-        shell: bash
-        run: |
-          ref=$(awk '{print $3}' BOANN.lock)
-          git clone -q "https://x-access-token:${BOANN_TOKEN}@github.com/nickdbendickson/boann.git" ../boann
-          git -C ../boann checkout -q "$ref"      # found as the folder beside this one
       - run: python tests/run_tests.py

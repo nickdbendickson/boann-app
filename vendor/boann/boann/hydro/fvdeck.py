@@ -1,0 +1,490 @@
+"""The deck reader of the shock-capturing solvers (FV1, FV2, DG2) and sub-grid FV.
+
+A .par deck and the files it names, read onto the grid. Boundaries (.bci edge and point lines with
+their .bdy series) come from bc9, the boundary loader written from the Boann 9 spec; the rest of
+the deck (DEM, Manning n, start depth, rain, gauges) comes from deckio. TerrainBreach lowers the
+Runner's breach notch into the bed between batches.
+
+Edge cells: a .bci edge line covers the valid edge cells whose centre lies in its range (bc9). A
+side with any FREE cell is a FREE side for these solvers, whose kernels take FREE per side.
+Water-level (HFIX / HVAR) edge faces go to the kernels as edge positions (W: row, E: ny + row,
+N: 2 ny + column, S: 2 ny + nx + column) with one level series each, relative to the bed
+reference; every other position holds WL_NONE."""
+import json
+import math
+import os
+
+import numpy as np
+
+from . import bc9
+from . import culvert as cv
+from . import deckio as bl
+
+EngineError = bl.EngineError
+Cancelled = bl.Cancelled
+NODATA = bl.NODATA
+# the FV family's Courant number when the deck names none (their kernels cap it lower still)
+CFL_DEFAULT = 0.6
+WL_NONE = -1.0e30          # kernels' MF_WL_NONE: an edge position with no water level
+_FREE_BITS = {"N": 1, "S": 2, "E": 4, "W": 8}
+
+
+def _f(st, k):
+    return float(st[k:k + 1].view(np.float32)[0])
+
+
+def _setf(st, k, v):
+    st[k:k + 1].view(np.float32)[0] = v
+
+
+class Deck:
+    """The inputs of one .par file."""
+
+    def __init__(self, par_path):
+        wd = os.path.dirname(os.path.abspath(par_path))
+        par = bl.read_par(par_path)
+        self.par = par
+
+        def path(key):
+            return os.path.join(wd, str(par[key]))
+
+        def has(key):
+            return key in par and par[key] is not True
+
+        for key in ("demfile", "sim_time"):
+            if key not in par:
+                raise EngineError("the .par file has no '{}'".format(key))
+        z, xll, yll, dx, nod = bl._load("DEM file", bl._read_asc, path("demfile"))
+        z = np.where(z == nod, np.nan, z)
+        self.ny, self.nx = z.shape
+        self.xll, self.yll, self.dx = xll, yll, dx
+
+        def num(key, default):
+            v = par.get(key, default)
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                raise EngineError("the .par file's '{}' is not a number ({!r})".format(key, v))
+        self.sim = num("sim_time", None)
+        self.massint = num("massint", 300.0)
+        self.saveint = num("saveint", self.sim + 10.0)
+        self.arr_depth = num("inittm_depth", 0.0)
+        self.dt0 = float(par.get("initial_tstep", 10.0))
+        n_def = num("fpfric", 0.05)
+        n = np.full(z.shape, n_def)
+        if "manningfile" in par:
+            ng, _, _, _, nn = bl._load("Manning's n file", bl._read_asc, path("manningfile"),
+                                       z.shape)
+            n = np.where((ng == nn) | ~np.isfinite(ng) | (ng <= 0), n_def, ng)
+        h0 = np.zeros(z.shape)
+        if "startfile" in par:
+            s, _, _, _, sn = bl._load("start-depth file", bl._read_asc, path("startfile"),
+                                      z.shape)
+            h0 = np.where((s == sn) | ~np.isfinite(s), 0.0, s)
+        self.valid = np.isfinite(z) & (z != NODATA)
+        self.z = np.where(self.valid, z, 0.0)
+        self.n = np.where(self.valid, n, 0.0)
+        self.h0 = np.where(self.valid, np.maximum(h0, 0.0), 0.0)
+        grid = bc9.Grid(self.nx, self.ny, dx, xll, yll, self.valid)
+        try:
+            b = bc9.load_boundaries(path("bcifile") if has("bcifile") else None,
+                                    path("bdyfile") if has("bdyfile") else None, grid)
+        except bc9.DeckError as e:
+            raise EngineError(str(e))
+        except OSError as e:
+            raise EngineError("cannot read a boundary file: {}".format(e))
+        self.bounds = b
+        self._points(b, dx)
+        self.free = {s for s in bc9.SIDES if np.any(b.edge_kind[s] == bc9.FREE)}
+        self.gauges = bl._load("gauge file", bl.read_gauges, path("gaugefile")) \
+            if "gaugefile" in par else []
+        self.rain = bl._load("rainfall (.rain) file", bl.read_rain, path("rainfall")) \
+            if "rainfall" in par else None
+        self.cfl = num("cfl", CFL_DEFAULT)
+        self.theta = num("theta", 1.0)
+        if not (0.0 < self.cfl <= 1.0 and 0.0 < self.theta <= 1.0):
+            raise EngineError("cfl and theta must be in (0, 1] (cfl {}, theta {})".format(
+                self.cfl, self.theta))
+        self.fric2d = "1dfriction" not in par
+        self.dg2_limiter = "nolimitslopes" not in par
+        res = os.path.join(wd, str(par.get("dirroot", "results")))
+        os.makedirs(res, exist_ok=True)
+        self.root = os.path.join(res, str(par.get("resroot", "run")))
+        self.breach = TerrainBreach.read(self, path("breachfile")) if "breachfile" in par else None
+        # bridges (bridge.py) run on ACC only so far: stop rather than run the deck as open sky
+        if has("bridgefile"):
+            raise EngineError("the .par file has a bridgefile, which Boann's FV-family engines do "
+                              "not run yet. Use the ACC engine for bridges.")
+        # culverts (culvert.py): FV1 runs them; the other FV-family engines refuse them
+        self.grid = grid
+        self.culverts, self.culvert_settings = [], None
+        if has("culvertfile"):
+            try:
+                self.culvert_settings, self.culverts = cv.load(path("culvertfile"), grid,
+                                                               self.z, par)
+            except cv.CulvertError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the culvert file: {}".format(e))
+
+    def _points(self, b, dx):
+        """Point inflows: one series per .bdy name (m3/s per cell = q * dx), in the order the
+        names first appear, and the cells grouped by name in deck order."""
+        by_name = {}
+        for pt in b.points:
+            if pt.kind != "QVAR":
+                raise EngineError("a point water level ({} at cell {}, {}) is not supported by "
+                                  "the shock-capturing solvers; use an edge line".format(
+                                      pt.kind, pt.j, pt.i))
+            by_name.setdefault(b.series_list[pt.series_index].name, []).append(
+                (pt.j, pt.i, b.series_list[pt.series_index]))
+        self.series = []                  # [(name, t_s, q m3/s per cell)]
+        self.src_cells = []               # [(row, col, series index)]
+        for name, cells in by_name.items():
+            ser = cells[0][2]
+            k = len(self.series)
+            self.series.append((name, np.asarray(ser.t, float), np.asarray(ser.v, float) * dx))
+            for r, c, _ in cells:
+                self.src_cells.append((r, c, k))
+
+
+def wl_faces(d):
+    """[(side, row, col, kind, level or None, series index or -1)] of every water-level edge
+    face, sides in N, S, E, W order."""
+    b = getattr(d, "bounds", None)
+    if b is None:
+        return []
+    out = []
+    for s in bc9.SIDES:
+        kind = b.edge_kind[s]
+        for k in np.nonzero((kind == bc9.HFIX) | (kind == bc9.HVAR))[0]:
+            j, i = b.grid.edge_cell(s, int(k))
+            out.append((s, j, i, int(kind[k]), float(b.edge_level[s][k]),
+                        int(b.edge_series[s][k])))
+    return out
+
+
+def wl_pos(side, r, c, ny, nx):
+    """Edge position of the face of edge cell (r, c) on side N / S / E / W."""
+    return {"W": r, "E": ny + r, "N": 2 * ny + c, "S": 2 * ny + nx + c}[side]
+
+
+def _wl_keys(d):
+    """One kernel series per HFIX level value and per HVAR series, in face order."""
+    keys = []
+    for _, _, _, kind, lev, si in wl_faces(d):
+        key = ("HFIX", lev) if kind == bc9.HFIX else ("HVAR", si)
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def wl_series(d, zref):
+    """Kernel series entries (name, t, level - zref) for the water-level faces."""
+    out = []
+    for kind, v in _wl_keys(d):
+        if kind == "HFIX":
+            out.append(("HFIX", np.zeros(1), np.full(1, v - zref)))
+        else:
+            ser = d.bounds.series_list[v]
+            out.append((ser.name, np.asarray(ser.t, float), np.asarray(ser.v, float) - zref))
+    return out
+
+
+def wl_setup(eng, d, a, base):
+    """Write the water-level faces into the source arrays past the point sources (s_cell = edge
+    position, s_series = level series, base = index of the first level series) and set every
+    edge position's level slot to WL_NONE. Returns the faces' (rows, cols)."""
+    faces = wl_faces(d)
+    if not faces:
+        return np.zeros(0, int), np.zeros(0, int)
+    keys = _wl_keys(d)
+    n_src, cells = len(d.src_cells), d.ny * d.nx
+    a["src"][cells:cells + 2 * (d.nx + d.ny)] = WL_NONE
+    for j, (s, r, c, kind, lev, si) in enumerate(faces):
+        key = ("HFIX", lev) if kind == bc9.HFIX else ("HVAR", si)
+        a["s_cell"][n_src + j] = wl_pos(s, r, c, d.ny, d.nx)
+        a["s_series"][n_src + j] = base + keys.index(key)
+    return (np.array([f[1] for f in faces], int), np.array([f[2] for f in faces], int))
+
+
+def refuse_levels(deck, engine):
+    """The sub-grid engines have no water-level boundary yet: stop rather than run the edge as a
+    wall and silently drop the boundary."""
+    if wl_faces(deck):
+        raise EngineError(
+            "the .bci file holds a water-level boundary (HFIX or HVAR), which Boann's {} engine "
+            "does not support yet. Use Boann ACC, FV1, FV2 or DG2.".format(engine))
+
+
+def refuse_rain(deck, engine):
+    """FV2, DG2 and sub-grid FV do not add rainfall yet: stop rather than silently drop it."""
+    if getattr(deck, "rain", None) is not None:
+        raise EngineError("the .par file asks for rainfall ('rainfall'), which Boann's {} engine "
+                          "does not add yet; run it with Boann ACC or FV1".format(engine))
+
+
+def refuse_culverts(deck, engine):
+    """Only ACC, NIT and FV1 run culvert links so far: stop rather than run the fill as a wall."""
+    if getattr(deck, "culverts", None):
+        raise EngineError(
+            "the .par file has a culvertfile, which Boann's {} engine does not run yet. Use the "
+            "ACC, NIT or FV1 engine for culverts.".format(engine))
+
+
+def refuse_breach(deck, engine):
+    """The sub-grid solvers build their tables from the bed at the start, so a bed that keeps
+    falling would not be the bed they solved. Stop rather than ignore the file."""
+    if getattr(deck, "breach", None) is not None:
+        raise EngineError(
+            "the .par file has a breachfile, which Boann's {} engine does not lower into the bed. "
+            "Use the ACC engine or a shock-capturing engine (FV1, FV2 or DG2).".format(engine))
+
+
+def _need(spec, key, kind):
+    if key not in spec:
+        raise EngineError("the breach file has no '{}'".format(key))
+    v = spec[key]
+    if kind is float:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise EngineError("the breach file's '{}' is not a number ({!r})".format(key, v))
+        if not math.isfinite(f):
+            raise EngineError("the breach file's '{}' is not a finite number ({!r})".format(key, v))
+        return f
+    return v
+
+
+class TerrainBreach:
+    """A trapezoid notch lowered into the bed between batches. The host writes the bed; the
+    kernels read it every step and keep no copy. With no breach file this class is never built,
+    and the run is unchanged.
+
+    The notch follows the same linear weir opening the Runner routes: the invert falls from
+    invert_start_m to invert_final_m and the bottom width grows from 0, both linear in time.
+    frac = clamp((t - start_s) / formation_s, 0, 1), and frac = 1 once t >= start_s when
+    formation_s is 0. At along-crest distance a, zt = invert + max(0, |a| - half) / side_slope_h
+    with half = 0.5 * bottom_width_final_m * frac. A non-positive side slope is a vertical cut:
+    zt = invert where |a| <= half, and the cell is not cut otherwise. The new bed is
+    min(current, max(invert_final_m, zt)): it only falls, and never below the final invert.
+    """
+
+    def __init__(self, deck, spec, cells, pool):
+        self.start_s = _need(spec, "start_s", float)
+        self.formation_s = _need(spec, "formation_s", float)
+        self.invert_start = _need(spec, "invert_start_m", float)
+        self.invert_final = _need(spec, "invert_final_m", float)
+        self.bottom_w = _need(spec, "bottom_width_final_m", float)
+        self.slope = _need(spec, "side_slope_h", float)
+        self.update_s = _need(spec, "update_s", float)
+        if self.formation_s < 0:
+            raise EngineError("the breach file's formation_s is negative")
+        if self.update_s <= 0:
+            raise EngineError("the breach file's update_s must be positive")
+        if self.invert_final > self.invert_start:
+            raise EngineError("the breach file's invert_final_m is above invert_start_m")
+        if self.bottom_w < 0:
+            raise EngineError("the breach file's bottom_width_final_m is negative")
+        ny, nx = deck.ny, deck.nx
+        rows, cols, along = [], [], []
+        seen = set()
+        for i, item in enumerate(cells):
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                raise EngineError("breach cell {} is not [row, col, along_m]".format(i))
+            try:
+                r, c, a = int(item[0]), int(item[1]), float(item[2])
+            except (TypeError, ValueError, OverflowError):
+                raise EngineError("breach cell {} is not [row, col, along_m]".format(i))
+            if not math.isfinite(a):
+                raise EngineError("breach cell {} has an along_m that is not finite".format(i))
+            if not (0 <= r < ny and 0 <= c < nx) or not deck.valid[r, c]:
+                raise EngineError("breach cell {} ({}, {}) is outside the grid or NoData".format(
+                    i, r, c))
+            if (r, c) in seen:
+                raise EngineError("breach cell ({}, {}) is listed twice".format(r, c))
+            seen.add((r, c))
+            rows.append(r)
+            cols.append(c)
+            along.append(abs(a))
+        if not rows:
+            raise EngineError("the breach file lists no cells")
+        self.rows = np.asarray(rows, np.int64)
+        self.cols = np.asarray(cols, np.int64)
+        self.idx = self.rows * nx + self.cols
+        self.along = np.asarray(along, np.float64)
+        self.z0 = np.asarray(deck.z, np.float64).ravel()[self.idx].copy()
+        self.zcur = self.z0.copy()
+        self.grid_z = np.asarray(deck.z, np.float64)
+        self.dx = float(deck.dx)
+        self.pool_idx = pool
+        self.times = self._times()
+        self._k = 0
+        self.next_u = self.times[0]
+        self.updates = 0
+        self.last_t = None
+        # Peak water level (datum) on the breach cells over the bed periods already closed.
+        # The bed is constant between updates and only falls; hmax only rises. For a period k
+        # with bed z_k whose peak depth so far is H_k at its end, the highest water level in
+        # it is H_k + z_k when hmax rose in that period, and at most that otherwise, which is
+        # then no higher than an earlier period's value (same H, higher bed). So the max over
+        # wet periods of (H_k + z_k) is the exact peak water level; one array, O(cells).
+        self.wse_peak = np.full(self.idx.size, -np.inf)
+        self._pool_f = None
+        self._pool_t = None
+        self._pool_v = None
+        self._dvin = 0.0
+
+    @classmethod
+    def read(cls, deck, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                spec = json.load(f)
+        except (OSError, ValueError) as e:
+            raise EngineError("cannot read the breach file {}: {}".format(path, e))
+        if not isinstance(spec, dict):
+            raise EngineError("the breach file must be a JSON object")
+        if int(spec.get("version", 0)) != 1:
+            raise EngineError("the breach file's version must be 1")
+        cells = spec.get("cells")
+        if not isinstance(cells, list):
+            raise EngineError("the breach file's cells must be a list")
+        pool = None
+        name = spec.get("pool_mask")
+        if name:
+            mask_path = name if os.path.isabs(name) else os.path.join(os.path.dirname(path), name)
+            data, _, _, _, nod = bl._load("pool mask", bl._read_asc, mask_path,
+                                          (deck.ny, deck.nx))
+            pool = np.flatnonzero((data != nod) & (data != 0) & np.isfinite(data))
+            if pool.size == 0:
+                raise EngineError("the pool mask has no pool cells")
+            if getattr(deck, "rain", None) is not None:
+                # the pool file's outflow is the pool's volume change plus what flowed in; rain
+                # on the pool is not counted in that, so it would show as less outflow
+                raise EngineError("the breach file's pool mask cannot be used with rainfall: the "
+                                  "pool outflow would not count the rain on the pool")
+        return cls(deck, spec, cells, pool)
+
+    def _times(self):
+        start, form, upd = self.start_s, self.formation_s, self.update_s
+        end = start + max(form, 0.0)
+        if form <= 0.0:
+            return [start]
+        times = []
+        k = 0
+        while True:
+            u = start + k * upd
+            if u >= end - 1e-9:
+                times.append(end)
+                break
+            times.append(u)
+            k += 1
+            if k > 10000000:
+                raise EngineError("the breach update grid is too long")
+        return times
+
+    def _frac(self, t):
+        if t < self.start_s:
+            return 0.0
+        if self.formation_s <= 0.0:
+            return 1.0
+        return min(1.0, (t - self.start_s) / self.formation_s)
+
+    def candidate(self, t):
+        """Notch bed (m, datum) at time t, float64. +inf where a vertical cut does not reach."""
+        frac = self._frac(t)
+        invert = self.invert_start - frac * (self.invert_start - self.invert_final)
+        half = 0.5 * self.bottom_w * frac
+        if self.slope <= 0.0:
+            zt = np.where(self.along <= half, invert, np.inf)
+        else:
+            zt = invert + np.maximum(0.0, self.along - half) / self.slope
+        return np.maximum(self.invert_final, zt)
+
+    def lowest_final(self):
+        """Lowest bed on the footprint at the end of formation, for the reference level."""
+        end = self.start_s + max(self.formation_s, 0.0)
+        return float(np.minimum(self.z0, self.candidate(end)).min())
+
+    def apply(self, eng):
+        """Lower the bed to the notch at next_u. Depth is left alone, so volume is unchanged."""
+        # close the period on the current bed: its peak water level is hmax-so-far + its bed
+        h = np.asarray(eng.a["hmax"][self.idx], dtype=np.float64)
+        self.wse_peak = np.where(h > 0, np.maximum(self.wse_peak, h + self.zcur), self.wse_peak)
+        self.zcur = np.minimum(self.zcur, self.candidate(self.next_u))
+        eng.a["z"][self.idx] = (self.zcur - eng.zref).astype(np.float32)
+        self.updates += 1
+        self.last_t = self.next_u
+        self._k += 1
+        self.next_u = self.times[self._k] if self._k < len(self.times) else None
+
+    def catch_up(self, eng, t):
+        applied = False
+        while self.next_u is not None and t >= self.next_u - 1e-6:
+            self.apply(eng)
+            applied = True
+        # A row at the model time of each bed update, and then at least every update_s while
+        # the pool drains (the time-to-empty is read from these rows; the mass-interval rows
+        # alone, 300 s by default, would put it up to a whole interval late). The run loop
+        # adds the mass-interval rows and the last one.
+        if applied or (self._pool_t is not None and t >= self._pool_t + self.update_s - 1e-6):
+            self.pool_row(eng, t)
+
+    def note_in(self, vin):
+        self._dvin += float(vin)
+
+    def pool_row(self, eng, t):
+        if self.pool_idx is None or self._pool_f is None:
+            return
+        # A time that is not later than the last row is dropped. Writing it would put the
+        # time column backwards, or repeat t = 0 after the file is opened. The cursor stays.
+        if self._pool_t is not None and t <= self._pool_t + 1e-6:
+            return
+        vol = float(eng.h2().flat[self.pool_idx].sum(dtype=np.float64)) * self.dx * self.dx
+        if self._pool_t is None:
+            q = 0.0
+        else:
+            q = (self._pool_v - vol + self._dvin) / (t - self._pool_t)
+        self._pool_f.write("{:.6f},{:.6f},{:.6f}\n".format(t, vol, q))
+        self._pool_f.flush()
+        self._pool_t = t
+        self._pool_v = vol
+        self._dvin = 0.0
+
+    def open_pool(self, root, eng):
+        if self.pool_idx is None:
+            return
+        self._pool_f = open(root + ".pool", "w", encoding="utf-8")
+        self._pool_f.write("time_s,pool_volume_m3,outflow_m3s\n")
+        self.pool_row(eng, 0.0)
+
+    def close_pool(self):
+        if self._pool_f is not None:
+            self._pool_f.close()
+            self._pool_f = None
+
+    def final_bed(self):
+        bed = self.grid_z.copy()
+        flat = bed.ravel()
+        flat[self.idx] = self.zcur
+        return bed
+
+    def mxe(self, hmax_buf):
+        """Peak water level (datum) for the .mxe grid. Off the notch: bed + peak depth, as with
+        no breach file. On a breach cell: the highest of (peak depth so far + bed) over the bed
+        periods, the last one closed with the final peak depth, i.e. max over time of h + z(t).
+        The peak depth alone with any single bed can be too low: the water may stand highest
+        over the intact crest before the cut and be deepest over the lowered bed after it."""
+        hmax = np.asarray(hmax_buf, dtype=np.float64)
+        out = self.grid_z + hmax.reshape(self.grid_z.shape)
+        hf = hmax[self.idx]
+        wse = np.where(hf > 0, np.maximum(self.wse_peak, hf + self.zcur), self.wse_peak)
+        out.ravel()[self.idx] = wse
+        return out
+
+    def stats(self):
+        frac = self._frac(self.last_t) if self.last_t is not None else 0.0
+        invert = self.invert_start - frac * (self.invert_start - self.invert_final)
+        return {"updates": self.updates,
+                "final_invert_m": float(invert),
+                "final_bottom_width_m": float(self.bottom_w * frac)}

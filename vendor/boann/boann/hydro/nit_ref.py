@@ -1,0 +1,402 @@
+"""NIT sub-grid local inertial: the float64 NumPy reference step (Boann 9.0.0).
+
+The source of truth the compiled kernels (kernels_nit.metal) are tested against. Written from the
+Boann 9.0 clean-engine spec, sections "NIT sub-grid solver", "Dry cells, positivity and continuity",
+"Boundaries" and "Time series, sources and step order", and from Segais's clean-room NIT
+(segais/kernel), after Nithila Devi & Kuiry (2024) [N24], with the compound conveyance of
+van Ormondt et al. (2025) [vO25] and the local-inertial update of Bates et al. (2010) [B10].
+
+Grid (spec "Grid, state and constants"): cell (j, i), row 0 north; qx[j, i] is the face west of
+cell (j, i), positive east, shape (ny, nx + 1); qy[j, i] the face north of cell (j, i), positive
+south, shape (ny + 1, nx). Each cell holds one level eta and the volume V(eta) of its table.
+
+Face update (spec, NIT "Face update"), between cells L and R (L west or north):
+  eta_f = max(eta_L, eta_R) - d. Rule "slope" (default): d = half the fall of zmean from the
+          upstream (higher-surface; L on a tie) cell to the downstream one, limited to
+          [0, |eta_L - eta_R| / 2]. Rule "subedge": d = 0.
+  d_k = max(eta_f - z_k, 0) over the r sub-edges; A = sum(d_k) dx_f; A <= 1e-9 m2 is dry (q = 0).
+  h = A / dx;  K = sum(d_k^(5/3)) dx_f / dx [vO25];  S = (eta_R - eta_L) / dx;  n_f the face mean.
+  q_new = (q - g h dt S) / (1 + g dt n_f^2 |q| h / K^2)            [B10 with the NIT conveyance]
+No [A12] weighting and no H_MAX cap (spec decision 5). On a face wet across its width at one depth
+h / K^2 = h^(-7/3): the ACC update with theta = 1.
+
+Options (10.5.0, ported from Segais's clean-room NIT, segais #24 / #25; both off unless the deck asks):
+  * theta_min > 0, adaptive theta blend: the q in the numerator is theta q + (1 - theta) q_nb, q_nb
+    the old discharge of the parallel face one cell upstream by the sign of q, theta =
+    1 - (dt / dx) min(|q| / h, sqrt(g h)) held at or above theta_min (de Almeida et al. 2012
+    weighting, theta after Sridharan et al. 2020 as in [N24] Eq. 7-8). Friction keeps |q|.
+  * slope_gate (lo, hi): the slope rule's drop d is multiplied by gate(|zmean_L - zmean_R| / dx),
+    0 at or below bed slope lo, 1 at or above hi, linear between, so gentle faces fall back toward
+    the subedge rule.
+
+Spec gaps decided here (and reported to the spec owner):
+  * K has a floor of 1e-10 m (Segais's value), so a face whose sub-edge depths underflow in float32
+    cannot divide by zero. It changes nothing on any face deeper than about 1e-6 m.
+  * The FREE and water-level edge face of a cell uses the cell's own n (spec "Boundaries": "Friction
+    uses the cell's own n") and the cell's own outer sills; its level is max(eta_c, eta_g) with no
+    slope drop (the ghost has the cell's own mean bed, so d = 0).
+  * The cell speed for the time step and .maxVc counts an edge face at the cell's own level.
+  * "The cell's bed" for NIT is zbed (the lowest sub-cell): FREE's ghost level when the inner
+    neighbour is missing, and the water-level edge's "below the bed" outfall test.
+  * The storage limit runs over inner faces only (an edge's ghost cell has no plan area).
+"""
+import numpy as np
+
+G = 9.81
+H_DRY = 1e-3
+H_VEL = 0.01
+A_DRY = 1e-9           # m2: a face with less wet area carries no flow
+K_MIN = 1e-10          # m: conveyance-depth floor (see the gaps above)
+CFL_MAX = 0.7
+
+FACE_RULES = ("slope", "subedge")
+RULE_CODE = {"slope": 0, "subedge": 1}
+
+# edge kinds (spec "Edge kinds")
+CLOSED, FREE, HFIX, HVAR = 0, 1, 2, 3
+SIDES = ("N", "S", "W", "E")
+
+
+def gate_weight(s0, lo, hi):
+    """Bed-slope gate weight: 0 at or below bed slope lo, 1 at or above hi, linear between (a step
+    at lo when hi <= lo). Works on scalars or arrays."""
+    s0 = np.asarray(s0, np.float64)
+    if hi <= lo:
+        return np.where(s0 >= lo, 1.0, 0.0)
+    return np.clip((s0 - lo) / (hi - lo), 0.0, 1.0)
+
+
+def edge_index(side, k, nx, ny):
+    """Position of edge cell k on a side in the edge arrays: N 0..nx-1, S nx.., W 2nx.., E 2nx+ny.."""
+    return {"N": 0, "S": nx, "W": 2 * nx, "E": 2 * nx + ny}[side] + k
+
+
+def series_at(series, t):
+    """Linear interpolation, held at the end values outside the knots (spec "Time series")."""
+    ts, vs = series
+    if len(ts) == 0:
+        return 0.0
+    return float(np.interp(t, ts, vs))
+
+
+def next_knot(series, t, eps=1e-9):
+    """The first knot after t, or None."""
+    ts = np.asarray(series[0], np.float64)
+    k = ts[ts > t + eps]
+    return float(k[0]) if k.size else None
+
+
+class Model:
+    """One NIT model state and its float64 step.
+
+    tables   nit_tables.Tables
+    ok       (ny, nx) bool, False = no-data cell (holds no water; every face touching it is 0)
+    n        (ny, nx) Manning n per cell (sinuosity already folded in)
+    series   [(t_s array, value array)]: every time series of the deck (QVAR q in m2/s, HVAR level m)
+    points   [(j, i, kind, series index or None, value)] in deck order; kind "QVAR", "HFIX", "HVAR"
+    ekind, elev, eser   edge arrays (length 2 (nx + ny), see edge_index): kind, HFIX level, series
+    rain     None or (t_s, rate m/s): one rate over the grid
+    """
+
+    def __init__(self, tables, ok, n, series=(), points=(), ekind=None, elev=None, eser=None,
+                 rain=None, face_rule="slope", cfl=0.7, dt_max=10.0, eta0=None, theta_min=0.0,
+                 slope_gate=None):
+        t = self.t = tables
+        if face_rule not in FACE_RULES:
+            raise ValueError("face rule must be one of {}".format(FACE_RULES))
+        self.rule = face_rule
+        self.theta_min = float(theta_min)
+        self.gate = None if (slope_gate is None or face_rule != "slope") else \
+            (float(slope_gate[0]), float(slope_gate[1]))
+        self.ny, self.nx = t.nyc, t.nxc
+        ny, nx = self.ny, self.nx
+        self.ok = np.asarray(ok, bool)
+        self.n = np.where(self.ok, np.asarray(n, np.float64), 0.0)
+        self.series = [(np.asarray(a, np.float64), np.asarray(b, np.float64)) for a, b in series]
+        self.points = list(points)
+        ne = 2 * (nx + ny)
+        self.ekind = np.zeros(ne, np.int64) if ekind is None else np.asarray(ekind, np.int64)
+        self.elev = np.zeros(ne) if elev is None else np.asarray(elev, np.float64)
+        self.eser = np.full(ne, -1, np.int64) if eser is None else np.asarray(eser, np.int64)
+        self.rain = None if rain is None else (np.asarray(rain[0], np.float64),
+                                               np.asarray(rain[1], np.float64))
+        self.alpha = min(float(cfl), CFL_MAX)
+        self.dt_max = float(dt_max)
+        self.eta = np.where(self.ok, t.zbed if eta0 is None else np.maximum(eta0, t.zbed), t.zbed)
+        self.V = np.where(self.ok, t.volume(self.eta), 0.0)
+        self.qx = np.zeros((ny, nx + 1))
+        self.qy = np.zeros((ny + 1, nx))
+        self.time = 0.0
+        self.vol_in = self.vol_out = self.vol_rain = self.vol_clipped = 0.0
+        self.V0 = self.volume()
+
+    # -- geometry --------------------------------------------------------------------------
+
+    def volume(self):
+        return float(np.sum(np.where(self.ok, self.V, 0.0)))
+
+    def _drop(self, eL, eR, zL, zR):
+        if self.rule != "slope":
+            return np.zeros_like(eL)
+        d = np.where(eL >= eR, 0.5 * (zL - zR), 0.5 * (zR - zL))
+        cap = 0.5 * np.abs(eL - eR)
+        d = np.where(d > cap, cap, d)
+        d = np.where(d > 0.0, d, 0.0)
+        if self.gate is not None:
+            d = d * gate_weight(np.abs(zL - zR) / self.t.dx, *self.gate)
+        return d
+
+    def _inner_x(self, eta):
+        """(face level, sub-edge depths, wet top level max(eL, eR)) on the inner x faces 1..nx-1."""
+        t = self.t
+        eL, eR = eta[:, :-1], eta[:, 1:]
+        top = np.maximum(eL, eR)
+        ef = top - self._drop(eL, eR, t.zmean[:, :-1], t.zmean[:, 1:])
+        d = np.maximum(ef[..., None] - t.sx[:, 1:-1, :], 0.0)
+        return ef, d, top
+
+    def _inner_y(self, eta):
+        t = self.t
+        eL, eR = eta[:-1, :], eta[1:, :]
+        top = np.maximum(eL, eR)
+        ef = top - self._drop(eL, eR, t.zmean[:-1, :], t.zmean[1:, :])
+        d = np.maximum(ef[..., None] - t.sy[1:-1, :, :], 0.0)
+        return ef, d, top
+
+    def _hk(self, d):
+        """(wet area A, mean depth h, conveyance depth K) of faces with sub-edge depths d."""
+        t = self.t
+        A = np.cumsum(d, axis=-1)[..., -1] * t.dxf
+        K = np.maximum(np.cumsum(d ** (5.0 / 3.0), axis=-1)[..., -1] * t.dxf / t.dx, K_MIN)
+        return A, A / t.dx, K
+
+    def _q(self, q, d, S, nf, dt, q_up=None, q_dn=None):
+        A, h, K = self._hk(d)
+        qb = q
+        if self.theta_min > 0.0 and q_up is not None:       # inner faces only
+            hs = np.where(A > A_DRY, h, 1.0)
+            c = np.minimum(np.abs(q) / hs, np.sqrt(G * hs))
+            th = np.maximum(1.0 - dt / self.t.dx * c, self.theta_min)
+            qb = th * q + (1.0 - th) * np.where(q >= 0.0, q_up, q_dn)
+        qn = (qb - G * h * dt * S) / (1.0 + G * dt * nf * nf * np.abs(q) * h / (K * K))
+        return np.where(A > A_DRY, qn, 0.0)
+
+    # -- edges -----------------------------------------------------------------------------
+
+    def _edge_cells(self, side):
+        """(rows, cols, sills (k, r), inner rows, inner cols, outward sign) of a side's edge cells."""
+        t, ny, nx = self.t, self.ny, self.nx
+        if side == "N":
+            j, i = np.zeros(nx, int), np.arange(nx)
+            return j, i, t.sy[0], np.minimum(j + 1, ny - 1), i, -1.0
+        if side == "S":
+            j, i = np.full(nx, ny - 1), np.arange(nx)
+            return j, i, t.sy[ny], np.maximum(j - 1, 0), i, 1.0
+        if side == "W":
+            j, i = np.arange(ny), np.zeros(ny, int)
+            return j, i, t.sx[:, 0], j, np.minimum(i + 1, nx - 1), -1.0
+        j, i = np.arange(ny), np.full(ny, nx - 1)
+        return j, i, t.sx[:, nx], j, np.maximum(i - 1, 0), 1.0
+
+    def _edge_faces(self, eta, q_prev, side, dt, levels):
+        """New discharge (east/south positive) of one side's edge faces."""
+        t = self.t
+        j, i, sill, jn, inn, sgn = self._edge_cells(side)
+        k0 = edge_index(side, 0, self.nx, self.ny)
+        kind = self.ekind[k0:k0 + len(j)]
+        lev = levels[k0:k0 + len(j)]
+        ec = eta[j, i]
+        one_wide = (self.nx == 1) if side in ("W", "E") else (self.ny == 1)
+        inner_ok = self.ok[jn, inn] & (not one_wide)
+        ein = np.where(inner_ok, eta[jn, inn], t.zbed[j, i])
+        eg = np.where(kind == FREE, ec - np.abs(ec - ein), lev)
+        ef = np.maximum(ec, eg)
+        d = np.maximum(ef[:, None] - sill, 0.0)
+        qo_prev = sgn * q_prev                                   # outward previous discharge
+        q0 = np.where(kind == FREE, np.abs(qo_prev), qo_prev)
+        S = (eg - ec) / t.dx                                     # outward surface slope
+        qo = self._q(q0, d, S, self.n[j, i], dt)
+        out_only = (kind == FREE) | (lev < t.zbed[j, i])
+        qo = np.where(out_only & (qo < 0.0), 0.0, qo)
+        qo = np.where((kind != CLOSED) & self.ok[j, i], qo, 0.0)
+        return sgn * qo
+
+    # -- one step ---------------------------------------------------------------------------
+
+    def cell_speed(self):
+        """(u_x, u_y) per cell: the larger |q| / h_f of each axis's two faces, faces with
+        h_f <= H_VEL counting 0 (spec "Outputs and maxima" / "Time step")."""
+        eta = self.eta
+        ny, nx = self.ny, self.nx
+        ux = np.zeros((ny, nx))
+        uy = np.zeros((ny, nx))
+
+        def spd(q, d):
+            _A, h, _K = self._hk(d)
+            out = np.zeros(q.shape)
+            np.divide(np.abs(q), h, out=out, where=h > H_VEL)
+            return out
+        if nx > 1:
+            _ef, d, _top = self._inner_x(eta)
+            v = spd(self.qx[:, 1:-1], d)
+            v = np.where(self.ok[:, :-1] & self.ok[:, 1:], v, 0.0)
+            ux[:, :-1] = np.maximum(ux[:, :-1], v)
+            ux[:, 1:] = np.maximum(ux[:, 1:], v)
+        if ny > 1:
+            _ef, d, _top = self._inner_y(eta)
+            v = spd(self.qy[1:-1, :], d)
+            v = np.where(self.ok[:-1, :] & self.ok[1:, :], v, 0.0)
+            uy[:-1, :] = np.maximum(uy[:-1, :], v)
+            uy[1:, :] = np.maximum(uy[1:, :], v)
+        # edge faces at the cell's own level
+        for side, q, a in (("W", self.qx[:, 0], ux), ("E", self.qx[:, nx], ux),
+                           ("N", self.qy[0, :], uy), ("S", self.qy[ny, :], uy)):
+            j, i, sill, _jn, _in, _s = self._edge_cells(side)
+            d = np.maximum(eta[j, i][:, None] - sill, 0.0)
+            a[j, i] = np.maximum(a[j, i], np.where(self.ok[j, i], spd(q, d), 0.0))
+        return ux, uy
+
+    def depth(self):
+        return np.where(self.ok, np.maximum(self.eta - self.t.zbed, 0.0), 0.0)
+
+    def stable_dt(self):
+        """dt <= alpha dx / max_wet(sqrt(g h) + |u|), <= alpha sqrt(A_store / (g h_f)) on every wet
+        inner face, <= dt_max; a dry grid steps dt_max (spec ACC "Time step" + NIT storage limit)."""
+        t = self.t
+        h = self.depth()
+        wet = h > H_DRY
+        dt = self.dt_max
+        if not wet.any():
+            return dt
+        ux, uy = self.cell_speed()
+        u = np.maximum(ux, uy)
+        sig = np.where(wet, np.sqrt(G * h) + u, 0.0).max()
+        if sig > 0.0:
+            dt = min(dt, self.alpha * t.dx / sig)
+        rate = 0.0
+        for inner, sl, sr, okp in ((self._inner_x, t.s[:, :-1], t.s[:, 1:],
+                                    self.ok[:, :-1] & self.ok[:, 1:]),
+                                   (self._inner_y, t.s[:-1, :], t.s[1:, :],
+                                    self.ok[:-1, :] & self.ok[1:, :])):
+            if okp.size == 0:
+                continue
+            _ef, d, top = inner(self.eta)
+            _A, hf, _K = self._hk(d)
+            aL = np.sum(sl < top[..., None], axis=-1) * t.asub
+            aR = np.sum(sr < top[..., None], axis=-1) * t.asub
+            a = np.maximum(np.minimum(aL, aR), t.asub)
+            r = np.where(okp & (hf > H_DRY), np.sqrt(G * hf / a), 0.0)
+            if r.size:
+                rate = max(rate, float(r.max()))
+        if rate > 0.0:
+            dt = min(dt, self.alpha / rate)
+        return dt
+
+    def series_dt_cut(self, dt):
+        """dt cut so the step ends on the next knot of any series (spec "Time step")."""
+        t0 = self.time
+        allser = list(self.series) + ([self.rain] if self.rain is not None else [])
+        for s in allser:
+            k = next_knot(s, t0)
+            if k is not None and k - t0 < dt:
+                dt = k - t0
+        return dt
+
+    def step(self, dt):
+        """One step of the spec's order ("One step, in order", items 2-10). dt is already cut."""
+        t, ny, nx = self.t, self.ny, self.nx
+        dx = t.dx
+        tm = self.time + 0.5 * dt
+        samp = [series_at(s, tm) for s in self.series]
+        rain_rate = series_at(self.rain, tm) if self.rain is not None else 0.0
+        levels = self.elev.copy()
+        hv = self.ekind == HVAR
+        if hv.any():
+            levels[hv] = [samp[k] for k in self.eser[hv]]
+        eta, ok = self.eta, self.ok
+        # 3. inner faces from the old state (Jacobi)
+        qx = np.zeros_like(self.qx)
+        qy = np.zeros_like(self.qy)
+        if nx > 1:
+            _ef, d, _top = self._inner_x(eta)
+            S = (eta[:, 1:] - eta[:, :-1]) / dx
+            nf = 0.5 * (self.n[:, :-1] + self.n[:, 1:])
+            q = self._q(self.qx[:, 1:-1], d, S, nf, dt, self.qx[:, :-2], self.qx[:, 2:])
+            qx[:, 1:-1] = np.where(ok[:, :-1] & ok[:, 1:], q, 0.0)
+        if ny > 1:
+            _ef, d, _top = self._inner_y(eta)
+            S = (eta[1:, :] - eta[:-1, :]) / dx
+            nf = 0.5 * (self.n[:-1, :] + self.n[1:, :])
+            q = self._q(self.qy[1:-1, :], d, S, nf, dt, self.qy[:-2, :], self.qy[2:, :])
+            qy[1:-1, :] = np.where(ok[:-1, :] & ok[1:, :], q, 0.0)
+        # 4. open edge faces
+        qx[:, 0] = self._edge_faces(eta, self.qx[:, 0], "W", dt, levels)
+        qx[:, nx] = self._edge_faces(eta, self.qx[:, nx], "E", dt, levels)
+        qy[0, :] = self._edge_faces(eta, self.qy[0, :], "N", dt, levels)
+        qy[ny, :] = self._edge_faces(eta, self.qy[ny, :], "S", dt, levels)
+        # 5. positivity limiter: available water = held + this step's point inflow and rain
+        avail = np.where(ok, self.V, 0.0)
+        src = np.zeros((ny, nx))
+        for k, (j, i, kind, si, _v) in enumerate(self.points):
+            if kind == "QVAR":
+                src[j, i] += max(samp[si], 0.0) * dx * dt
+        avail = avail + src + np.where(ok, rain_rate * dt * dx * dx, 0.0)
+        out = (np.maximum(qx[:, 1:], 0.0) + np.maximum(-qx[:, :-1], 0.0)
+               + np.maximum(qy[1:, :], 0.0) + np.maximum(-qy[:-1, :], 0.0)) * dt * dx
+        lim = np.ones((ny, nx))
+        np.divide(avail, out, out=lim, where=out > avail)
+        # each face takes its donor's factor; an inbound edge face has no donor in the grid
+        f = qx[:, 1:-1]
+        qx[:, 1:-1] = f * np.where(f > 0.0, lim[:, :-1], lim[:, 1:])
+        f = qy[1:-1, :]
+        qy[1:-1, :] = f * np.where(f > 0.0, lim[:-1, :], lim[1:, :])
+        qx[:, 0] = np.where(qx[:, 0] < 0.0, qx[:, 0] * lim[:, 0], qx[:, 0])
+        qx[:, nx] = np.where(qx[:, nx] > 0.0, qx[:, nx] * lim[:, nx - 1], qx[:, nx])
+        qy[0, :] = np.where(qy[0, :] < 0.0, qy[0, :] * lim[0, :], qy[0, :])
+        qy[ny, :] = np.where(qy[ny, :] > 0.0, qy[ny, :] * lim[ny - 1, :], qy[ny, :])
+        # edge volumes
+        e_out = (np.maximum(-qx[:, 0], 0.0).sum() + np.maximum(qx[:, nx], 0.0).sum()
+                 + np.maximum(-qy[0, :], 0.0).sum() + np.maximum(qy[ny, :], 0.0).sum())
+        e_in = (np.maximum(qx[:, 0], 0.0).sum() + np.maximum(-qx[:, nx], 0.0).sum()
+                + np.maximum(qy[0, :], 0.0).sum() + np.maximum(-qy[ny, :], 0.0).sum())
+        self.vol_out += float(e_out) * dt * dx
+        self.vol_in += float(e_in) * dt * dx
+        # 6. continuity on volume, then clamp at 0
+        dV = dt * dx * ((qx[:, :-1] - qx[:, 1:]) + (qy[:-1, :] - qy[1:, :]))
+        V = np.where(ok, self.V + dV, 0.0)
+        clip = np.where(V < 0.0, -V, 0.0)
+        self.vol_clipped += float(clip.sum())
+        V = np.maximum(V, 0.0)
+        # 7. point inflows, in deck order
+        for (j, i, kind, si, _v) in self.points:
+            if kind != "QVAR":
+                continue
+            add = samp[si] * dx * dt
+            if V[j, i] + add < 0.0:
+                add = -V[j, i]
+            V[j, i] += add
+            self.vol_in += add
+        # 8. rainfall
+        if rain_rate > 0.0:
+            r = np.where(ok, rain_rate * dt * dx * dx, 0.0)
+            V = V + r
+            self.vol_rain += float(r.sum())
+            self.vol_in += float(r.sum())
+        # 9. point levels
+        for (j, i, kind, si, v) in self.points:
+            if kind == "QVAR":
+                continue
+            lev = samp[si] if kind == "HVAR" else v
+            vt = float(np.cumsum(np.maximum(max(lev, t.zbed[j, i]) - t.s[j, i], 0.0))[-1]
+                       * t.asub)
+            self.vol_in += vt - V[j, i]
+            V[j, i] = vt
+        # a cell whose volume did not change keeps its level bit for bit (so a lake at rest stays
+        # exactly at rest: re-inverting an unchanged volume can move eta by one rounding)
+        self.eta = np.where(ok, np.where(V != self.V, t.invert(V), self.eta), t.zbed)
+        self.V = V
+        self.qx, self.qy = qx, qy
+        self.time += dt
+
+    def mass_error(self):
+        return self.volume() - self.V0 - self.vol_in + self.vol_out

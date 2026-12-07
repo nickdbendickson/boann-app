@@ -5,7 +5,8 @@
 const $ = (id) => document.getElementById(id);
 const S = { info: null, studies: [], cur: null, step: "terrain", tool: null, results: null,
             layer: "depth", poll: null, terrainImg: null, layerImg: null, layerKey: null,
-            view: null, drag: null, findings: null };
+            view: null, drag: null, findings: null,
+            base: { src: localStorage.getItem("boann.basemap") ?? "topo", tiles: [], imgs: new Map(), key: "", note: "" } };
 
 async function api(method, path, body, raw) {
   const opt = { method, credentials: "same-origin", headers: {} };
@@ -117,12 +118,13 @@ function fillForms() {
   $("demInfo").innerHTML = !d ? "" : d.error ? `<b>Cannot read the DEM:</b> ${esc(d.error)}` :
     `<b>${esc(d.file)}</b><br>${fmt(d.cols, 0)} x ${fmt(d.rows, 0)} cells of ${fmt(d.dx, 3)} ${esc(d.units || "?")}` +
     `<br>Coordinate system: ${d.epsg ? "EPSG:" + d.epsg : "not given"}` +
-    `<br>Area: ${fmt((d.bounds[2] - d.bounds[0]) / 1000, 2)} x ${fmt((d.bounds[3] - d.bounds[1]) / 1000, 2)} km`;
+    `<br>Area: ${fmt((d.bounds[2] - d.bounds[0]) * unitM() / 1000, 2)} x ${fmt((d.bounds[3] - d.bounds[1]) * unitM() / 1000, 2)} km` +
+    (d.units === "ft" || d.units === "ftUS" ? "<br>In feet: the app runs Boann in metres and puts the results back on this grid." : "");
   // area
   $("presets").innerHTML = Object.entries(S.cur.presets).map(([k, p]) =>
     `<div class="preset ${c.preset === k ? "on" : ""}" data-k="${k}"><b>${esc(p.label)}</b><span class="small muted">${esc(p.about)}</span></div>`).join("");
   $("hours").value = c.hours; $("roughness").value = c.roughness;
-  $("cell").value = c.cell ?? ""; $("solver").value = c.solver ?? "";
+  $("cell").value = c.cell ?? ""; $("solver").value = c.solver ?? ""; $("zUnits").value = c.z_units || "auto";
   document.querySelectorAll("[data-edge]").forEach((cb) => (cb.checked = c.edges.includes(cb.dataset.edge)));
   // water
   renderInflows();
@@ -135,8 +137,9 @@ function refreshNotes() {
   const c = S.cur.cfg;
   document.querySelectorAll(".preset").forEach((p) => p.classList.toggle("on", p.dataset.k === c.preset));
   $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> cells` +
-    (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) / 1000, 2)} km).` : " over the whole DEM.") : "";
+    (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") : "";
 }
+function unitM() { const u = S.cur && S.cur.dem && S.cur.dem.units; return u === "ftUS" ? 1200 / 3937 : u === "ft" ? 0.3048 : 1; }
 
 // terrain inputs
 $("demFile").onchange = async () => {
@@ -157,6 +160,7 @@ $("hours").onchange = () => change({ hours: $("hours").value });
 $("roughness").onchange = () => change({ roughness: $("roughness").value });
 $("cell").onchange = () => change({ cell: $("cell").value || null });
 $("solver").onchange = () => change({ solver: $("solver").value || null });
+$("zUnits").onchange = () => change({ z_units: $("zUnits").value });
 document.querySelectorAll("[data-edge]").forEach((cb) => (cb.onchange = () =>
   change({ edges: [...document.querySelectorAll("[data-edge]")].filter((x) => x.checked).map((x) => x.dataset.edge).join("") })));
 $("drawArea").onclick = () => setTool("area", "Drag a box over the area to model");
@@ -333,6 +337,7 @@ async function loadResults() {
   const rec = r.record || {};
   $("recordBox").innerHTML = Object.entries(rec).filter(([k]) => k !== "outputs").map(([k, v]) =>
     `<div><b>${esc(k)}</b>: ${esc(typeof v === "object" ? JSON.stringify(v) : v)}</div>`).join("");
+  $("reportLink").href = "/api/study/" + S.cur.id + "/report.pdf?" + Date.now();
   $("resFolder").textContent = r.folder + "/model/results";
   $("files").innerHTML = r.files.map((f, i) => (i && f.kind !== r.files[i - 1].kind ? '<li class="muted small">The engine\'s own grids and logs (ASCII):</li>' : "") +
     `<li><a href="/api/study/${S.cur.id}/file/${encodeURIComponent(f.name)}">${esc(f.name)}</a><span class="muted">${fmt(f.bytes / 1e6, 2)} MB</span></li>`).join("");
@@ -386,7 +391,7 @@ function resize() { const r = cv.getBoundingClientRect(); const dpr = window.dev
 window.addEventListener("resize", resize);
 function fit() { const b = bounds(); if (!b) return; const r = cv.getBoundingClientRect();
   const s = Math.min(r.width / (b[2] - b[0]), r.height / (b[3] - b[1])) * 0.95;
-  S.view = { s, x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2 }; resize(); }
+  S.view = { s, x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2 }; S.base.key = ""; resize(); }
 function w2s(x, y) { const r = cv.getBoundingClientRect(); return [(x - S.view.x) * S.view.s + r.width / 2, r.height / 2 - (y - S.view.y) * S.view.s]; }
 function s2w(px, py) { const r = cv.getBoundingClientRect(); return [S.view.x + (px - r.width / 2) / S.view.s, S.view.y - (py - r.height / 2) / S.view.s]; }
 function drawImg(img, b) { if (!img || !img.complete || !img.naturalWidth) return;
@@ -395,7 +400,8 @@ function draw() {
   const r = cv.getBoundingClientRect(); cx.clearRect(0, 0, r.width, r.height);
   const b = bounds();
   if (!b || !S.view) { cx.fillStyle = "#66717e"; cx.font = "14px system-ui"; cx.fillText(S.cur ? "Pick a DEM to see the map" : "", 20, 30); return; }
-  drawImg(S.terrainImg, b);
+  const baseOn = drawBasemap();
+  cx.save(); cx.globalAlpha = baseOn ? 0.35 : 1; drawImg(S.terrainImg, b); cx.restore();
   if (S.layerImg && S.step === "results" && S.layerKey) drawImg(S.layerImg, S.layerKey.bounds);
   const c = S.cur.cfg;
   if (c.area) { const [x0, y0] = w2s(c.area[0], c.area[3]), [x1, y1] = w2s(c.area[2], c.area[1]);
@@ -407,7 +413,7 @@ function draw() {
   c.gauges.forEach((g) => marker(g.x, g.y, "#1f5f99", g.name, "dot"));
   if (S.probe) marker(S.probe[0], S.probe[1], "#000", "", "cross");
   // scale bar
-  const m = niceLen(120 / S.view.s); const px = m * S.view.s;
+  const um = unitM(); const m = niceLen(120 / S.view.s * um); const px = m / um * S.view.s;
   cx.fillStyle = "rgba(255,255,255,.85)"; cx.fillRect(r.width - px - 30, r.height - 30, px + 20, 22);
   cx.fillStyle = "#1d2733"; cx.fillRect(r.width - px - 20, r.height - 14, px, 3); cx.font = "11px system-ui";
   cx.fillText(m >= 1000 ? m / 1000 + " km" : m + " m", r.width - px - 20, r.height - 18);
@@ -469,6 +475,63 @@ function zoomAt(p, f) { const w = s2w(...p); S.view.s *= f; const w2 = s2w(...p)
 $("zoomIn").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1.5); } };
 $("zoomOut").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1 / 1.5); } };
 $("zoomFit").onclick = fit;
+
+// ------------------------------------------------------------------ basemap
+$("basemapSel").value = S.base.src;
+$("basemapSel").onchange = () => { S.base.src = $("basemapSel").value; localStorage.setItem("boann.basemap", S.base.src);
+  S.base.key = ""; S.base.tiles = []; draw(); };
+let baseTimer = null;
+function wantTiles() {
+  // the tiles for the view, asked for a moment after the view stops moving
+  if (!S.base.src || !S.view || !bounds()) return;
+  const r = cv.getBoundingClientRect();
+  const [x0, y1] = s2w(0, 0), [x1, y0] = s2w(r.width, r.height);
+  const b = bounds();
+  const box = [Math.max(x0, b[0]), Math.max(y0, b[1]), Math.min(x1, b[2]), Math.min(y1, b[3])];
+  if (box[2] <= box[0] || box[3] <= box[1]) return;
+  const mpp = unitM() / S.view.s;
+  const key = [S.cur.id, S.base.src, ...box.map((v) => Math.round(v)), mpp.toFixed(2)].join("/");
+  if (key === S.base.key) return;
+  clearTimeout(baseTimer);
+  baseTimer = setTimeout(async () => {
+    S.base.key = key;
+    try {
+      const q = `src=${S.base.src}&x0=${box[0]}&y0=${box[1]}&x1=${box[2]}&y1=${box[3]}&mpp=${mpp}`;
+      const r = await api("GET", "study/" + S.cur.id + "/basemap?" + q);
+      S.base.tiles = r.tiles; S.base.note = r.error || r.attribution || "";
+      for (const t of r.tiles) {
+        const id = `${S.base.src}/${t.z}/${t.x}/${t.y}`;
+        if (!S.base.imgs.has(id)) {
+          const img = new Image(); img.onload = () => draw(); img.onerror = () => {};
+          img.src = "/api/tile/" + id; S.base.imgs.set(id, img);
+          if (S.base.imgs.size > 600) S.base.imgs.delete(S.base.imgs.keys().next().value);
+        }
+      }
+      draw();
+    } catch (e) { S.base.note = "Basemap: " + e.message; }
+  }, 250);
+}
+function drawBasemap() {
+  $("attrib").textContent = S.base.src ? S.base.note : "";
+  if (!S.base.src) return false;
+  wantTiles();
+  let any = false;
+  const dpr = window.devicePixelRatio || 1;
+  for (const t of S.base.tiles) {
+    const img = S.base.imgs.get(`${S.base.src}/${t.z}/${t.x}/${t.y}`);
+    if (!img || !img.complete || !img.naturalWidth) continue;
+    const p0 = w2s(...t.p0), p1 = w2s(...t.p1), p2 = w2s(...t.p2);
+    const n = img.naturalWidth, f = 1.004;      // a hair larger so tile seams do not show
+    cx.save();
+    cx.setTransform(dpr * (p1[0] - p0[0]) / n * f, dpr * (p1[1] - p0[1]) / n * f,
+                    dpr * (p2[0] - p0[0]) / n * f, dpr * (p2[1] - p0[1]) / n * f, dpr * p0[0], dpr * p0[1]);
+    cx.imageSmoothingEnabled = true;
+    cx.drawImage(img, 0, 0);
+    cx.restore();
+    any = true;
+  }
+  return any;
+}
 
 resize();
 start();

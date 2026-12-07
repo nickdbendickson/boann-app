@@ -1,0 +1,43 @@
+name: bundle
+# The double-click app for Windows, Mac (Apple silicon and Intel) and Linux: its own Python,
+# numpy, the app and Boann with prebuilt CPU kernels. Download the zips from the run's
+# Artifacts. Runs on pull requests that touch the app, by hand, and on v* tags.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: OpenMP runtime for the Mac build
+        if: runner.os == 'macOS'
+        run: brew install libomp || true
+      - name: The C++ compiler Boann's CPU kernels are built with
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ] && ! command -v g++ >/dev/null; then
+            echo "C:\\mingw64\\bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        shell: bash
+        run: python tools/build_bundle.py --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boann-app-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            !dist/python-*.tar.gz
+          retention-days: 30
