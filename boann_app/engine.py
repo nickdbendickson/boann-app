@@ -1,0 +1,211 @@
+"""Finding Boann and running it. The app talks to Boann only through its command line
+(`python -m boann.hydro run case.toml`), in a child process, so a run can be cancelled and the
+app never depends on Boann's insides.
+
+Which Boann runs, in this order: the folder BOANN_HOME names (a clone of the boann repo, for
+trying another version), else the copy this app ships in vendor/boann (pinned in BOANN.lock),
+else an installed `boann` package.
+"""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from . import checks
+
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCK = os.path.join(APP_ROOT, "BOANN.lock")
+VENDOR = os.path.join(APP_ROOT, "vendor", "boann")
+
+
+def _has_boann(folder):
+    return bool(folder) and os.path.isfile(os.path.join(folder, "boann", "hydro", "cli.py"))
+
+
+def boann_root():
+    """The folder that holds the boann package to run (None: the installed package)."""
+    env = os.environ.get("BOANN_HOME")
+    if env:
+        if not _has_boann(env):
+            raise RuntimeError("BOANN_HOME={} holds no boann package".format(env))
+        return os.path.abspath(env)
+    if _has_boann(VENDOR):
+        return VENDOR
+    if importlib.util.find_spec("boann") is not None:
+        return None
+    raise RuntimeError("Boann is not here: this copy of the app has no vendor/boann folder and no "
+                       "boann package is installed (or set BOANN_HOME to a clone of the boann "
+                       "repo).")
+
+
+def _env():
+    env = dict(os.environ)
+    root = boann_root()
+    if root:
+        env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"          # Boann's log decodes the same on every system
+    return env
+
+
+def boann_cmd(*args):
+    return [sys.executable, "-m", "boann.hydro"] + list(args)
+
+
+def call(*args, timeout=120):
+    p = subprocess.run(boann_cmd(*args), env=_env(), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def info():
+    """Boann's version, solvers and the device a run would use."""
+    out = {"pinned": None}
+    if os.path.isfile(LOCK):
+        with open(LOCK, encoding="utf-8") as f:
+            out["pinned"] = f.read().strip()
+    try:
+        rc, so, se = call("version")
+        out["version"] = so.strip() if rc == 0 else None
+        m = re.match(r"boann (\S+)", so or "")
+        out["boann"] = m.group(1) if m else None
+        pin = (out["pinned"] or "").split()
+        if len(pin) >= 2 and out["boann"] and pin[1] != out["boann"]:
+            out["pin_note"] = ("This app was tested with Boann {}; this computer has {}."
+                               .format(pin[1], out["boann"]))
+        rc, so, se = call("check")
+        out["device"] = (so or se).strip()
+    except Exception as e:                       # Boann missing or broken: say so in the app
+        out["error"] = str(e)
+    return out
+
+
+PROGRESS = re.compile(r"t = ([0-9.]+) h of ([0-9.]+) h")
+
+
+class Run(object):
+    """One Boann run in a child process: its log, progress and outcome."""
+
+    def __init__(self, case, solver, cells, on_done=None):
+        self.case = case
+        self.folder = os.path.dirname(case)
+        self.solver = solver
+        self.cells = cells
+        self.log = []
+        self.t_h = 0.0
+        self.sim_h = None
+        self.state = "starting"
+        self.started = time.time()
+        self.ended = None
+        self.error = None
+        self.stats = None
+        self.on_done = on_done
+        stats_json = os.path.join(self.folder, "results", "app_stats.json")
+        os.makedirs(os.path.dirname(stats_json), exist_ok=True)
+        self.stats_json = stats_json
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(
+            boann_cmd("run", case, "--progress", "--stats-json", stats_json),
+            cwd=self.folder, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
+        self.state = "running"
+        self._t = threading.Thread(target=self._read, daemon=True)
+        self._t.start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                line = line.rstrip()
+                m = PROGRESS.match(line)
+                if m:
+                    self.t_h, self.sim_h = float(m.group(1)), float(m.group(2))
+                    continue
+                self.log.append(line)
+                if len(self.log) > 400:
+                    del self.log[:100]
+        except Exception as e:                     # never leave a run looking alive
+            self.log.append("(the app stopped reading Boann's log: {})".format(e))
+        rc = self.proc.wait()
+        self.ended = time.time()
+        if self.state == "cancelling":
+            self.state = "cancelled"
+            return
+        if rc == 0 and self.on_done is not None:
+            try:
+                self.on_done()
+            except Exception as e:                 # the outputs could not be put back
+                self.state = "failed"
+                self.error = "the run finished but its outputs could not be finished: {}".format(e)
+                return
+        if rc == 0:
+            self.state = "done"
+            try:
+                with open(self.stats_json, encoding="utf-8") as f:
+                    self.stats = json.load(f)
+                checks.record_rate(self.solver, self.cells, int(self.stats.get("steps") or 0),
+                                   float(self.stats.get("wall_s") or 0.0))
+            except (OSError, ValueError):
+                pass
+        else:
+            self.state = "failed"
+            errs = [ln for ln in self.log if "ERROR" in ln or "error" in ln.lower()]
+            self.error = errs[-1] if errs else "Boann stopped (exit code {})".format(rc)
+
+    def cancel(self):
+        if self.proc.poll() is None:
+            self.state = "cancelling"
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def status(self):
+        mass = read_mass_tail(os.path.join(self.folder, "results", "run.mass"))
+        return {"state": self.state, "t_h": self.t_h, "sim_h": self.sim_h,
+                "elapsed_s": (self.ended or time.time()) - self.started,
+                "log": self.log[-40:], "error": self.error, "mass": mass,
+                "stats": _small(self.stats)}
+
+
+def _small(stats):
+    if not stats:
+        return None
+    keep = ("wall_s", "steps", "mass_error_m3", "backend", "device", "solver", "boann_version",
+            "cells", "min_dt")
+    return dict((k, stats[k]) for k in keep if k in stats)
+
+
+def read_mass_tail(path, n=400):
+    """The live mass log's time, wet area and volume, so the app can draw them during a run."""
+    if not os.path.isfile(path):
+        return None
+    rows = []
+    try:
+        with open(path) as f:
+            head = f.readline().split()
+            for line in f:
+                p = line.split()
+                if len(p) == len(head):
+                    rows.append(p)
+    except OSError:
+        return None
+    if not rows:
+        return None
+    idx = {k: i for i, k in enumerate(head)}
+
+    def col(name):
+        i = idx.get(name)
+        return [float(r[i]) for r in rows] if i is not None else []
+
+    step = max(1, len(rows) // n)
+    t = col("Time")[::step]
+    return {"time_h": [x / 3600.0 for x in t], "area_m2": col("Area")[::step],
+            "volume_m3": col("Vol")[::step], "qin": col("Qin")[::step],
+            "qout": col("Qout")[::step]}

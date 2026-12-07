@@ -1,0 +1,472 @@
+# Boann — GPU flood engine
+
+**Boann** (the Irish river goddess) is a 2-D flood engine: GPU compute kernels for the Apple GPU
+(Metal) and OpenCL, with a CPU build of the same kernels.
+
+Solvers (`--solver`):
+
+1. **ACC** (`engine_acc9.py`, `kernels_acc9.metal`) — the local-inertial scheme (Bates et al.
+   2010, de Almeida et al. 2012), written clean-room for Boann 9.
+2. **Shock-capturing FV** (`engine_fv.py`, `kernels_fv.metal`) — a well-balanced,
+   positivity-preserving **HLLC finite-volume** solver of the full 2-D shallow-water equations
+   (FV1, MUSCL FV2, RKDG2 DG2). It resolves hydraulic jumps and dam-break fronts the ACC scheme
+   diffuses, at the cost of a shorter time step.
+3. **Sub-grid** — sub-grid FV (`engine_subfv.py`) and NIT (`engine_nit.py`, the sub-grid
+   local-inertial scheme; the old `subli` words run it).
+
+It reads a `.par` deck (`.par`, `.dem.asc`, `.bci`, `.bdy`, optional `.n.asc`, `.start`,
+`.gauge`, `.rain`, breach file) and writes ESRI ASCII result grids (`.max`, `.maxVc`, `.maxDV`,
+`.inittm`, `.maxtm`, `.mxe`, `-NNNN.wd`) plus `.mass`, `.discharge` and, only when a breach file is
+set, `.bed` and `.pool`.
+
+On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of the same kernels
+(a C++ compiler, or a prebuilt library). `DAMSAFETY_MF_BACKEND=metal|opencl|cpu` forces one.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `kernels_acc9.metal`, `cpu_kernels_acc9.cpp`, `cpu_kernels_acc9_f32.cpp`, `acc9_backend.py`, `engine_acc9.py` | The ACC (local-inertial) engine: one kernel source for Metal/OpenCL (float32) and the CPU (float64, and float32 to check the GPU arithmetic). See the ACC section below. `engine.py` is an alias of `engine_acc9.py` for old callers. |
+| `kernels_fv.metal` | The shock-capturing HLLC finite-volume scheme (FV1/FV2/DG2), as Metal kernels. |
+| `mf_shim.h`, `cpu_kernels_fv.cpp` | The CPU build of `kernels_fv.metal`, compiled as C++, and the fast ASCII grid writer. |
+| `backends.py` | `MetalBackend` / `CpuBackend`, parameterised by a `Spec`: one Metal/`ctypes` and one C++ build path. |
+| `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
+| `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
+| `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT and FV1 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
+| `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. |
+| `bc9.py` | The boundary loader (edges, points, series, gauges, breach notch), written fresh from the Boann 9 spec. |
+| `cases.py` | Synthetic valley decks for the tests and the speed test. |
+| `bench.py` | The speed test (GPU, CPU build, and another program with `--ref-exe`), with `--profile`. |
+| `cli.py`, `boann.py`, `version.py` | The standalone command line, its launcher, and Boann's own version number. |
+
+Nothing to install on a Mac: Metal compiles the kernel source at run time, and the framework is
+called with `ctypes` (no PyObjC, no Xcode). It needs a Mac with a Metal GPU (Apple silicon; no
+float atomics are used, so the paravirtual GPU of a macOS virtual machine works too). The CPU build needs a C++ compiler (`c++`, `clang++` or
+`g++`); it is compiled once into `~/Library/Caches/DamSafety/metalflood` (macOS) or
+`~/.cache/DamSafety/metalflood`.
+
+## Run it
+
+**As a program of its own (Runner 3.62.0, Boann 1.0.0)** - no QGIS, only Python 3 and numpy:
+
+```
+python3 boann.py run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend auto|metal|cpu]
+                              [--no-limiter] [--progress] [--quiet] [--stats-json stats.json]
+                              [--profile]
+python3 boann.py run CASE.toml [--solver ...] [--backend ...]   # a TOML case (Boann 10.1.0)
+python3 boann.py convert CASE.toml [-o DECK.par]                # the .par a TOML case runs as
+python3 boann.py check        # the device a run would use here
+python3 boann.py solvers      # the solvers and the Runner engine words that pick each
+python3 boann.py version      # Boann's version (version.py) and each solver's
+```
+
+`boann.py` loads this folder as a package named `boann`; nothing here imports from outside it
+(`cli.py`, `tests/test_boann_cli.py`). The sub-grid-channel solver (`sgc`) was retired in Boann
+8.8.0; `--solver sgc` now stops with a pointer to the sub-grid local-inertial solver. Boann's version is recorded in the Runner's `run_manifest.json`
+as `software.boann`.
+
+From inside a plugin (and the older ACC-only form):
+
+```
+<python with numpy> -m nd_breach_runner.core.metalflood run.par [-backend metal|cpu] [-v]
+<python with numpy> -m nd_breach_runner.core.metalflood.engine_fv run.par [-backend metal|cpu] [-v]
+<python with numpy> -m nd_breach_runner.core.metalflood.bench [--size small|medium|large]
+```
+
+(`nd_breach_runner` is the repository's test alias for `DamSafety_Runner`; inside QGIS it is
+`DamSafety_Runner.core.metalflood`.)
+
+## Standalone products (Boann 10.2.0)
+
+`boann.py run` writes these beside the engine's result grids (`outputs.py`, numpy and the standard
+library only). The engine's own files do not change.
+
+| File | What it holds |
+|---|---|
+| `<resroot>_peak_depth.tif`, `_peak_speed.tif`, `_peak_depth_x_velocity.tif`, `_arrival_time.tif`, `_time_of_peak.tif`, `_peak_wse.tif` (and `_final_bed.tif`, `_coarse_*.tif` when the run writes those grids) | Tiled, deflate-compressed float32 GeoTIFF with the coordinate system, nodata -9999 and units; BigTIFF past 4 GB. |
+| `<resroot>_mass.csv` | The mass log with headers, running inflow / outflow / rain totals and the cumulative volume error in per cent. |
+| `<resroot>_extent.geojson` | Polygons of the peak depth by class (`extent_depths`, default 0.001 0.3 0.6 1 2 3 m). |
+| `<resroot>_arrival.geojson` | Polygons of arrival-time bands (`arrival_bands`, default 0.25 0.5 1 2 4 8 12 24 48 h). |
+| `<resroot>_results.nc` | Only when asked for (`nc`): the peak grids in one CF-1.8 NetCDF (classic, 64-bit offsets). |
+| `<resroot>_run.json` | Always: Boann and solver versions, device, command, the case's settings, every input file with its SHA-256, every output with its SHA-256, the CRS, the mass balance, the smallest time step and when, and warnings (volume error over 1 %, clipped water over 0.1 %, no coordinate system). |
+
+Case keys: `crs` (`EPSG:26914`, `26914`, WKT, or a path to a .prj; without it a `.prj` beside the
+DEM is used), `outputs` (`tif`, `csv`, `geojson`, `nc`, `all` or `none`; default
+`tif csv geojson`), `extent_depths`, `arrival_bands`. `--outputs` on the command line overrides
+`outputs`. The GeoJSON polygons are traced cell by cell (cells that touch only at a corner are
+separate polygons; every ring is simple) in the case's own coordinates, named in the file's `crs`
+member. The NetCDF names its CRS with WKT, built in for WGS 84 / NAD83 geographic and their UTM
+zones, or taken from the `crs` key's WKT or .prj.
+
+## Time-sampled products (Boann 10.3.0)
+
+While `boann run` writes products, the ACC, FV1 / FV2 / DG2 and NIT engines hand their state to
+`tracker.py` at the first batch end at or after every `sampleint` seconds (default 60). Sampling
+never shortens a step or a batch, so the engine's own files are byte for byte the same; the times
+below are good to the larger of `sampleint` and one batch (at most 64 steps), and run.json gives
+the largest gap. Sub-grid FV does not sample.
+
+| File | What it holds |
+|---|---|
+| `<resroot>_arrival_<d>m.tif`, `_duration_<d>m.tif`, `_recession_<d>m.tif` | For each depth d of `arrival_depths` (default 0.001 0.3 0.6 m): first time at or over d, time spent at or over d (trapezoid between samples), and the time it fell back under d for the last time (NODATA while still over at the end); hours. |
+| `<resroot>_results.nc` | With `nc`: depth, water surface, east and north velocity every `ncint` s (default `saveint`, else about 96 frames), plus the peak grids; CF-1.8. |
+| `<resroot>_points.csv` | `pointfile` (`name, x, y` per line): depth, water surface, u, v and speed at each point's cell. |
+| `<resroot>_flowlines.csv` | `flowlines` (GeoJSON LineStrings with a `name`, or text lines `name x1 y1 x2 y2 ...`): discharge across each line, positive from its left to its right as drawn. The line is snapped to cell edges and sums the engine's own face fluxes, so it books the water the engine moves (on the test valley it matches the engine's section gauge within 0.2 %). NIT's lines follow its coarse cells. |
+
+Velocity is the cell's discharge over its depth (none under 1 cm); NIT's is the coarse cell's,
+spread over its fine cells, while depths are the fine grid's.
+
+## Restart files and ensembles (Boann 10.4.0)
+
+`restartint <s>` in the case makes ACC, FV1 / FV2 / DG2 and NIT write `<resroot>.restart.npz`
+every that many simulated seconds (written whole, then renamed, so a crash never leaves half a
+file). `boann run CASE --restart results/run.restart.npz` (or `restartfile` in the case) picks the
+run up there: the result files, the logs and the time-sampled products are byte for byte those of
+an uninterrupted run. The file records Boann's version, the solver, the grid and the SHA-256 of
+the case file, and is refused for anything else. Runs with a breach file do not write one.
+
+`boann ensemble CASE --vary nscale=0.8,1,1.2 --vary qscale=0.75,1,1.25 --solver fv` runs every
+combination (or the rows of `--members members.csv`), each member in `<out>/<name>/` with its own
+case file. `nscale` multiplies every Manning n (fpfric and the manningfile grid), `qscale` every
+QVAR inflow series; any other key replaces that case key. Then, with every member weighted the
+same:
+
+| File | What it holds |
+|---|---|
+| `ensemble_prob_<d>m.tif` | Share of members whose peak depth reaches d, for each `--depths` (default 0.001 0.3 0.6 m). |
+| `ensemble_peak_depth_p10 / p50 / p90 / max.tif` | Percentiles and envelope of peak depth (dry = 0). |
+| `ensemble_arrival_p10 / p50 / p90.tif` | Percentiles of arrival time in hours; a member that never wets the cell counts as never (NODATA). |
+| `ensemble.json` | The members, their settings, wall time, mass error and wet area, and every map with its SHA-256. |
+
+## Where the time goes (Runner 3.80.0, Boann 5.2.0)
+
+`--profile` on `boann.py run` and on the speed test (or `DAMSAFETY_MF_PROFILE=1` for a run from
+the plugin) reports where a run's time went. It changes no result: every result file is byte
+for byte the same with it on (`tests/test_boann_profile.py`, on the CPU build and on the GPU).
+
+```
+python3 boann.py run DECK.par --profile --stats-json stats.json
+python3 -m nd_breach_runner.core.metalflood.bench --size medium --case diagonal --profile
+```
+
+| Number | What it is | What it decides |
+|---|---|---|
+| Python encoding, s and us a step | Wall time building and committing each batch's command buffer. The GPU is idle for it. | Whether to overlap encoding with GPU work, or encode less (fewer dispatches a step). |
+| GPU's own time, us a step | `GPUEndTime - GPUStartTime` of each batch's command buffer. | The base every GPU-side change is measured against. |
+| GPU time by kernel | The first 2 steps of each batch go one kernel per command buffer (Apple GPUs sample counters at pass boundaries only). Each buffer costs the GPU a fixed time whatever it holds (on the CI Mac, more than a whole batched step), so read the **net** columns: the time above the cheapest one-thread kernel's. | Which kernels a fusion would be worth. |
+| The window's share of the grid | The wet bounding box plus its margin, over the grid. | |
+| Wet share of the window | Cells holding water, of the cells the kernels run. | How much any dry skip could save at best. |
+| Tiles 16 / 32 / 64 | Cells in the tiles that hold water or touch a tile that does. | What a dry-tile skip on the GPU would still run, by tile size. |
+| Row ranges | Cells in each row's column range under the CPU dry-cell skip's rule (an estimate from the water alone: 14.6% against the 13.5% the real skip ran on the speed test's small diagonal valley). | What the CPU dry-cell skip would still run, for the solvers that do not have it. |
+| Dry-cell skip ran (CPU build, ACC) | The cell updates the kernels really ran, over the window's. | What the skip of Runner 3.76.0 saves on this deck. |
+
+The host's times are kept on every run (`stats["profile"]`, mode `basic`); the GPU's times and the
+wet shares only with the profile on (mode `full`), since they cost a little: the split steps add
+command buffers, and the wet look reads the window (it is skipped while it would cost more than
+2% of the run). The speed test's `--case diagonal` (a corner-to-corner valley: the window is
+mostly dry ground) and `--case compact` (a breach on a closed plain: the window is mostly water)
+are the two ends.
+
+`DAMSAFETY_MF_TG=WxH` sets the Metal threadgroup size of every kernel in place of the default
+(the execution width by up to 8 rows), for A/B speed tests. The kernels use no threadgroup
+memory, so the grids do not change; the outflow and clipped totals are summed per SIMD group
+before rounding, so the `.mass` file's totals can move by a rounding unit.
+
+## The ACC engine (local inertial, `--solver acc`, Boann 9.0.0)
+
+The ACC engine, written clean-room from the signed Boann 9.0 clean-engine spec, Segais's
+clean-room core and the papers it cites (Bates, Horritt & Fewtrell 2010; de Almeida, Bates, Freer &
+Souvignet 2012). It came in beside the 8.x ACC as `--solver acc9` (Boann 8.7.0) and replaced it
+in Boann 9.0.0, when the 8.x ACC kernels were deleted. `acc9` still names it.
+`python3 boann.py run DECK.par [--solver acc] [--backend cpu|metal|opencl]`.
+
+- **One kernel source, three builds.** `kernels_acc9.metal` runs on Metal and OpenCL in float32,
+  and is compiled as C++ in float64 (`cpu_kernels_acc9.cpp`), which is the reference and the CPU
+  engine, and in float32 (`cpu_kernels_acc9_f32.cpp`) to check the GPU arithmetic without a GPU.
+  On the CPU every total is summed per row, then in row order, so a run is the same bit for bit on
+  any number of cores. On a GPU the totals use fixed-point atomics.
+- **Step** (spec order): dt from the last state, alpha dx / max(sqrt(g h) + |u|), cut to land
+  on the next knot, snapshot, bed update or sim_time; every series at mid-step; every face from the
+  old state ([A12] weighting, semi-implicit Manning friction, no flow up the surface gradient,
+  FREE / HFIX / HVAR edges); the positivity limiter with the step's point inflow and rain counted
+  as the cell's water; continuity; point inflows in deck order; rain; the clamp at 0 (reported);
+  point levels; maxima and arrival.
+- **Deck keywords** as the Runner writes them. A deck without `theta` runs theta 1 (the Runner
+  writes the line only for theta < 1); cfl defaults to 0.7 and is capped there. `advection` and
+  `sourcecfl` are not part of this engine (noted in the log).
+- **Window.** Each batch runs on the box of wet cells (plus sources and level edges) grown by the
+  batch's step count; it only grows. Rain runs the whole grid.
+- **Dry-tile skip** (every backend). The grid is cut into 8 x 8 tiles; `k_obs` stamps a tile
+  when one of its cells is wet, and a step runs only the tiles whose 3 x 3 block was wet in the
+  step's starting state or the one before it (`k_tiles`). A face carries water only when the cell
+  on its higher side is wet, so a skipped tile's faces are the 0 a full step would write: the
+  result is the same bit for bit with the skip off (`DAMSAFETY_ACC9_SKIP=0`; tested). Tiles with
+  a point source or a level edge always run; rain runs every tile. The CPU build leaves skipped
+  tiles out of the loop entirely, hands rows to cores a few at a time, and stores a row total
+  only where it is not 0. The friction power h^(-7/3) is a division-free Newton inverse cube
+  root. DWR-2801 30 m 24 h on 4 cloud cores: 81 s before, 30 s now (Boann 8.4 `acc` 27 s; acc9
+  takes 17 % more steps because its time step counts the flow speed).
+- **Six GPU launches a step** (`k_head`, `k_tiles`, `k_faces`, `k_scale`, `k_update`, `k_obs`).
+  On an Intel Arc under Windows a launch costs more than the work in it (about 50 us), so the
+  step's single-thread end and start share `k_head`, and everything a cell does after the limiter
+  (face scaling, continuity, its point inflows, rain, clamp, point levels) is `k_update`; point
+  volumes go through `sdh` and are summed in deck order, so the results are the same bits as the
+  eleven-launch version. A batch is sized to the next event or mass row, so few steps are
+  launched past its end.
+- **Checked** (`DamSafety_Runner/tests/test_boann_acc9.py`, and black-box DWR-2801 30 m 24 h
+  against Boann 8.4: max depth P99 1 mm, P99 3 mm beyond 300 m of the breach, breach inflow cells
+  the same at cfl 0.5 and 0.7).
+
+## Culverts (`culvertfile`; ACC Boann 10.6.0, NIT and FV1 10.7.0)
+
+A culvert is a link that moves water from one patch of cells to another; the embankment it runs
+under stays in the DEM, so water that tops the embankment flows over it in 2-D as before.
+Each culvert's two rating tables are solved when the deck loads (a few seconds per culvert) and
+kept in Boann's cache folder (`DAMSAFETY_MF_CACHE`, `culvert_tables/`), so later passes and runs
+reuse them (Boann 10.7.1).
+Hydraulics from FHWA HDS-5 (inlet control: unsubmerged form 1 / submerged equations with the
+straight line between; outlet control: full barrel, or a backwater profile in a part-full
+barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (2020), whose
+"model 2" (patches as wide as the opening) keeps the result from depending on the cell size.
+
+- **Deck.** `culvertfile FILE` in the .par; one culvert a line:
+  `name x_up y_up x_dn y_dn shape=box|pipe span=.. rise=.. inv_up=.. inv_dn=.. [barrels=1]
+  [length=end-to-end] [n=0.013] [ke=from inlet] [inlet=box_wingwall_30_75|...] [wall=0.15]`
+  (metres, map coordinates; the ends are just outside the embankment toes; `rise` is the pipe
+  diameter). An empty file changes nothing. Optional .par keys: `culvert_coupling patch|cell`
+  (default patch; cell = one cell each end, for comparison only), `culvert_sense` (m from each
+  patch to the cells the levels are read on; default the rise, at least one cell; 0 = the
+  patches themselves), `culvert_relax` (s, default 10), `culvert_drawcap` (default 0.5),
+  `culvert_patch_depth` (m, default one layer), `culvert_eqcap` (default 0, off).
+- **Tables.** At load `culvert.py` solves Q for 96 headwater x 48 head-difference nodes (both
+  square-root spaced) by bisection on HDS-5, both directions; the kernel interpolates Q^2. The
+  head the table implies is within 2 mm of the direct solve.
+- **Each step** (`k_head`, one thread): the mean level over the wet level cells at each end, the
+  table's Q for that headwater and head difference, Q relaxed toward it over `culvert_relax`
+  seconds (the water in the barrel speeds up, slows or turns round no faster: a hard stop when a
+  passing wave flips the head for a moment sets the pools ringing), and at most `culvert_drawcap`
+  of the water the giving patch holds per step. The giving patch's cells give in proportion to
+  their water and the limiter keeps that water in them; the other patch's cells get equal shares.
+  Volume moves cell to cell, so mass is exact.
+- **Levels one rise out.** Read on the patches themselves the levels include the drawdown at the
+  inlet and the mound at the outlet, which the HDS-5 entrance and exit losses already count:
+  the flat-channel pool then sits 6-7 cm above the HDS-5 headwater at every cell size. Read one
+  rise further out they are the pool levels HDS-5 means: 0.0 cm.
+- **Outputs.** `<resroot>.culvert`: per mass row, each culvert's Q (m3/s, + downstream) and the
+  two levels; the run log and stats carry each culvert's peak Q and levels.
+- **Not yet.** GPU runs (Metal/OpenCL compile the same source but are not yet run against the
+  CPU build; `tools/boann_culvert_gpu_check.py` does that on a GPU computer), FV2, DG2 and
+  sub-grid FV (they stop with a message on a culvert deck), blockage, momentum at the outlet.
+- **NIT and FV1 (Boann 10.7.0).** The same culvert file, keys, tables and limits.
+  - *NIT* places each culvert on its coarse cells: patches and level cells on the coarse grid (a
+    coarse cell qualifies when its lowest pixel is below the soffit), the fill height read on the
+    deck's own DEM. A culvert whose two ends fall in one coarse cell joins that cell to itself and
+    is left out with a note. `k_begin_nit` plans each patch cell's volume (kept in `pval` and, for
+    the step, in the cell's `R_LVL` reduction slot; patch cells carry bit 2 of `ok`); the limiter
+    sees it through `src`, and `k_cont_nit` adds it with continuity, before the clamp, so nothing
+    is clipped and the link is mass-exact; `k_point_nit` books it.
+  - *FV1* adds the plan as a source rate (m3/s) in `src`, as the point inflows are; a drawing
+    cell's momentum falls with its depth (the water drawn carries its share), the outlet gets
+    mass only. Culvert entries follow the sources and level faces in `s_cell` (after a header word
+    holding the block's offset in `ser_q`), with one float each at the end of `src`; patch cells
+    seed the dry-tile skip and widen the run window.
+  - *Checked*: closed box levels both sides, exact mass on NIT (float32 rounding on FV1), still
+    at rest; flat channel (FV1, 3.3, 1 and 0.37 m cells: the opening 1 to 9.5 cells wide) within 1 mm of the HDS-5 headwater; road-fill
+    valley (2.4 x 1.8 m box, 25 m3/s): peak culvert Q / pool NIT 2 m r = 1 and r = 4 11.27 /
+    11.058 m, NIT 4 m r = 2 11.32 / 11.058, FV1 4 m 11.28 / 11.053, ACC 2 m 11.27 / 11.058
+    (an independent 2-D model's culvert, 4 m cells: 11.23 / 11.060; see docs/CHANGELOG.md). NIT on the flat 0.008-n channel rings (as ACC does at theta 1; NIT
+    has no theta), so its pool there is 8-14 cm above HDS-5: use the valley numbers for NIT.
+    Every output of decks without culverts is byte-identical to the base on NIT (float64 and
+    float32), FV1, FV2 and DG2.
+- **Checked** (`DamSafety_Runner/tests/test_boann_culvert.py`): table vs direct solve; reader
+  errors; a closed box split by a wall levels both sides with exact mass and stays still at rest
+  (float64 and float32); an empty culvert file is bit for bit no file; the flat channel holds the
+  HDS-5 headwater within 3 cm at 1 m cells (float32 within 5 mm of float64).
+
+## Bridges (`bridgefile`; ACC, Boann 10.8.0)
+
+A bridge stays a terrain opening (bare-earth LiDAR already leaves the deck out). The faces that
+cross the bridge's upstream deck edge, between the abutments, take extra rules (`bridge.py`,
+`a9_bridge` in kernels_acc9.metal):
+
+- **Below the low chord:** pier drag as a form loss in the face's implicit friction,
+  head loss = Cd (pier frontal area / flow area) V^2 / 2g, i.e. Cd beta' q|q| / (2 h dx) on one
+  face (beta' = the piers' share of the opening width, times the share of the depth that is
+  below the chord).
+- **Above the low chord** (`bridge_rules full`, the default): a cap on discharge running from the
+  higher level to the lower: flow through the opening under the deck less the piers, the smaller
+  of free sluice flow Cd_free a sqrt(2g (eta_up - bed - Z/2)) and submerged orifice flow
+  Cd_sub a sqrt(2g (eta_up - eta_down)) (a = Z (1 - beta), Z = low chord - bed);
+- **above the deck top**, plus deck weir flow C H^1.5, drowned once the downstream head passes M H
+  (q = C H^1.5 min(1, s sqrt(1 - s) / (M sqrt(1 - M))), equal to the free weir at s = M). The cap
+  never raises or turns a discharge round, so a pool at rest stays at rest.
+  `bridge_rules drag` keeps only the pier drag (design candidate B1).
+- **Deck.** `bridgefile FILE`; one bridge a line: `name x1 y1 x2 y2 [deck_top=..]
+  [low_chord=..] [deck_depth=1.0] [piers=0] [pier_width=0.6] [pier_cd=1.2] [cd_free=0.5]
+  [cd_sub=0.8] [weir_c=1.6] [modular=0.5]`, the line being the upstream deck edge from one
+  abutment to the other (map coordinates). No deck_top: the road crest at the approaches (the
+  lower of the highest beds within 3 cells of each end). **No low_chord: deck top - 1.0 m,
+  marked ASSUMED in the log and in stats["bridges"]** (an engineer's default). The piers' share
+  is their total width over the opening the line crosses on the grid. An empty file changes
+  nothing.
+- **Kernel.** Bridge faces carry bit 8 (x face east) / 16 (y face south) of `ok` on the cell west
+  / north of them; their entries (12 reals, sorted by face key) follow the culvert block in
+  `ser_ab` at `Params.bbase`, found by binary search. Decks without a bridge file run the same
+  arithmetic as before (byte-identical, float64 and float32).
+- **Checked** (`DamSafety_Runner/tests/test_boann_bridge.py`, B1 channel 200 x 20 m, 3 piers 1 m,
+  low chord 3 m, deck 4 m): low flow (80 m3/s, 2 m tail) extra drop over the open cut = the pier
+  loss within 3 mm; pressure flow (160 m3/s, 2.5 m) and overtopping (280 m3/s) upstream levels on
+  the rules' own equations within 2 cm at 2 and 4 m cells (1, 2 and 4 m cells agree within 2 mm);
+  mass exact; a pool over the deck stays still; float32 within 1 cm. Not yet checked against an
+  independent model with a bridge (needs the PC).
+- **Not yet.** NIT and the FV family (they stop with a message on a bridge deck), blockage.
+
+## NIT, the sub-grid local-inertial scheme (`--solver nit`, Boann 8.6.0)
+
+The local-inertial scheme run on **coarse cells that keep the DEM's detail**, after Nithila Devi
+and Kuiry (2024, *Water Resources Research* 60, e2023WR035334), written clean-room from the Boann
+9.0 clean-engine spec and Segais's NIT. It replaced the 3.79-8.4 sub-grid local inertial in 8.6.0:
+`--solver subli` and the Runner's `gpu-subli` now run NIT (the CLI prints a deprecation note).
+The deck's DEM is the fine grid; `subgrid <r>` (1 to 16, default 4) makes each solver cell r x r
+DEM cells.
+
+- **Volume tables.** A cell's volume is `a_f sum max(eta - s_k, 0)` over its sorted fine beds; the
+  level is the exact inverse (no fit), so a lake at rest stays at rest bit for bit in float64.
+- **Faces.** Each of a face's r sub-edges has a sill, the higher of the two pixels across it. The
+  face level is the higher cell level, lowered on a slope by half the upstream cell's mean-bed fall
+  (`facerule slope`, default; `facerule subedge` = no drop). Conveyance is the sum over the
+  sub-edges, `K = sum d^(5/3) w / dx`, with the semi-implicit Manning friction.
+- **Hidden barriers** (on; `nitcrests 0` turns it off): a road or levee crest a sub-cell path
+  climbs over between two coarse cells is raised into the face sills when it stands 0.15 m or more
+  above the lowest path (`nitcrestheight`).
+- **Channel sinuosity** (off; `nitsinuosity 1`): n x sinuosity^1.5 in channel cells. Off by default
+  because on Lake Delhi it raised the surveyed marks by 0.45 ft (the fine pixels already hold the
+  meander).
+- **Face options** (off; Boann 10.5.0, from Segais's clean-room NIT): `nittheta T` blends the
+  upstream face's old discharge into each inner face's update, theta = 1 - (dt/dx) min(|q|/h,
+  sqrt(g h)) held at or above T (Segais uses 0.7); `nitslopegate LO HI` weights the slope rule's
+  drop by the two cells' mean-bed slope, 0 at or below LO and 1 at or above HI (Segais uses
+  0.002 0.005), so gentle faces fall back toward `subedge`. Off is bit-identical to 10.3.0. In
+  Segais the pair improved 8 of 9 Soukup / Absaraka CSI cells against FV1; whether Boann turns
+  them on by default waits on the Lake Delhi gate.
+- **Time step** `alpha dx / max(sqrt(g h) + |u|)`, alpha = min(cfl, 0.7), also held by each wet
+  face's storage; the step's inflow counts as available water, so a breach cell's depth does not
+  depend on cfl. Not for in-terrain breaches (`breachfile` is refused).
+- One kernel source (`kernels_nit.metal`) runs float32 on the Apple GPU and float64 on the CPU
+  (`cpu_kernels_nit.cpp`; `cpu_kernels_nit_f32.cpp` is the float32 CPU build the tests compare).
+  Reductions run row by row, so the CPU build equals one core bit for bit at any thread count.
+
+| File | What it is |
+|---|---|
+| `nit_tables.py` | Volume tables, face sills and crests from the fine DEM. |
+| `nit_ref.py` | The float64 reference step (the kernels equal it to 1e-10 m). |
+| `kernels_nit.metal`, `cpu_kernels_nit.cpp`, `cpu_kernels_nit_f32.cpp` | The kernels. |
+| `nit_backend.py` | Params, buffer layout, dispatch plan; Metal float32, CPU float64. |
+| `nit_terrain.py`, `cpu_nit_flow.cpp` | Hidden-barrier scan and channel sinuosity. |
+| `engine_nit.py` | The driver: reads an ordinary deck, writes the usual result files at the DEM cell. |
+
+**Outputs** are the usual files at the deck's own cell: depth and level per fine pixel from the
+coarse cell's highest level; arrival per fine pixel (the first time the coarse level stands
+`inittm_depth` over that pixel); velocity and time of peak of the coarse cell. `nitcoarse` also
+writes the coarse `.coarse.max` / `.coarse.inittm`.
+
+**Checks (cloud, CPU build, 2026-12-04).** Lake Delhi 2010, 30 m deck, r = 4, n 0.06, 48 h,
+observed breach; model minus surveyed at the 8 marks below the dam (feet):
+
+| Run | Mean | Mean size | Largest |
+|---|---|---|---|
+| old SGC | +1.20 | | |
+| old sub-grid local inertial (8.4) | +1.60 | 1.60 | +3.29 |
+| NIT (8.6.0 defaults) | +1.39 | 1.43 | +3.20 |
+| NIT with sinuosity on | +1.84 | 1.93 | +3.82 |
+| NIT, crests and sinuosity off, `subedge` | +1.18 | 1.26 | +2.89 |
+
+At n 0.05 (the CI gate's case) NIT scores +0.56 mean, 0.86 mean size (old: +0.76, 0.94).
+
+DWR-2801 (Absaraka) 30 m deck, 12 h, against Boann FV1 on the same 30 m deck (CSI at 0.1 ft /
+1 ft, median arrival difference): plain ACC 0.742 / 0.865, +21 min; old sub-grid local inertial
+r = 4 0.657 / 0.731, -52 min; NIT r = 4 0.611 / 0.718, +7 min; NIT `subedge` 0.689 / 0.776,
+-69 min. NIT wets less than FV1 at 30 m (1,904 vs 2,472 ha) where the old engine wet more
+(2,653). FV1 at 30 m over-wets this plain about twice against FV1 at 10 m (Segais, 2026-12-04),
+so the 10 m reference is the one to judge by; it has not been run for NIT yet.
+
+The
+spec gates are tests in `DamSafety_Runner/tests/test_boann_nit.py`: lake at rest with every edge
+kind, closed-box mass, FREE / HFIX / HVAR / inflow / rain balance, breach cell depth at cfl 0.5 vs
+0.7, Manning normal depth at r = 1, kernel = reference, 1 vs 4 cores bit for bit, float32 within
+1 cm of float64, and the Metal GPU against the CPU build (macOS CI).
+
+## Not done (phase 2 and later)
+
+- Speed: one command buffer per batch, six dispatches per step encoded from Python; an
+  indirect command buffer or kernel fusion would cut the host cost on small grids.
+- The CPU build runs on several cores with OpenMP where the compiler has it (on a Mac, the
+  performance cores only by default, Runner 3.89.0; `DAMSAFETY_MF_THREADS=N` picks N, 0 = every
+  core). The thread count never changes a result. It exists to run the kernels where there is no
+  Apple GPU.
+- Shock-capturing finite-volume scheme for steep dam-break fronts.
+
+## The shock-capturing FV scheme
+
+The full 2-D shallow-water equations in conserved form (`h`, `hu`, `hv`), first order in space,
+forward Euler in time:
+
+- **Audusse et al. (2004) hydrostatic reconstruction** at each face
+  (`h*_L = max(0, η_L − z_face)`, `h*_R = max(0, η_R − z_face)`, `z_face = max(z_L, z_R)`): this is
+  what keeps a lake at rest and keeps depths non-negative across a wet/dry front.
+- **HLLC** approximate Riemann flux (Toro) with Einfeldt-style wave speeds; the tangential
+  momentum rides the contact (HLL would smear the shear).
+- The **Audusse bed source** `½ g (h² − h*²)` added per face so still water stays still.
+- **Surface reconstruction for thin films on slopes (FV1, Boann 10.0.0)**, the surface
+  reconstruction method of Xia, Liang, Ming & Hou (2017, *Water Resources Research* 53:3730,
+  section 4.2), written clean-room from the paper (`mf_srm`, `mf_srm_bed`). At each face the lower
+  water level is lifted toward the higher one by at most the part of the bed step the two cells'
+  minmod-limited bed slopes explain (eq. 24), so a sheet thinner than the bed step between two
+  cells meets its neighbour at full depth instead of dropping off a cliff (the paper's "waterfall
+  effect"). The face bed stays `max(z_L, z_R)`; the bed term of the lifted side is
+  `½ g (h + h*)(z_face − Δb − z)`, where the local face-bed lowering `Δb` cuts a genuine step (a
+  road fill, a bank) at the side's own surface and leaves a smooth slope's force alone (eqs. 32-34).
+  Project rules on top: the lift fades out in still deep water (shallower side 3-6 face bed steps
+  deep and Froude 0.1-0.05), so float32 rounding cannot random-walk a still pond over pits; below a
+  bank the bed term blends from the paper's wet-neighbour form to the wall form by the depth ratio
+  (a lake against a thin beach film meets a wall, sheet flow keeps the slope force); a flat face, a
+  lake at rest and any side the reconstruction leaves alone take the Audusse float form bit for
+  bit; a film at or below `MF_HVEL` takes no slope force. A sheet down a 2 % or 30 % plane sits at
+  Manning normal depth to 0.1 % (plain Audusse: −43 % to +159 %); a pond whose surface is below a
+  neighbour's bed still meets a wall. The face kernel stores both sides' normal momentum flux plus
+  bed term (`fxhu`/`fxs` on x faces, `fyhv`/`fys` on y faces).
+- **Implicit Manning friction (Boann 8.9.0)**, also in FV2, DG2 and sub-grid FV: the friction
+  factor solves `cf² − cf = a` with `a = g n² dt |u*| / h^(4/3)`, i.e. `cf = (1 + √(1 + 4a))/2`.
+  The old semi-implicit `cf = 1 + a` took the speed from the friction-free predictor, so it
+  over-damped whenever friction was strong (thin films on slopes, long steps). Unconditionally
+  stable as before. A velocity desingularisation floor far finer than the 1 mm output "dry" keeps
+  a dam-break film's momentum at the front.
+- **FV2 friction inside each RK2 stage (Boann 8.11.0)**: `U* = F(U^n + dt L(U^n))`,
+  `U^{n+1} = ½ U^n + ½ F(U* + dt L(U*))`. With friction only on the blended step, the frictionless
+  predictor drove a thin sheet on a slope 10–20× past its steady speed and the corrector's fluxes
+  broke the CFL limit: an inflow-fed sheet of 1–50 mm sat 50–85 % too shallow and never settled.
+  Now within 0.1 % of Manning normal depth on 2 % and 30 % planes (1, 5 and 10 m cells).
+- `dt = min(initial_tstep, cfl · dx / max_cell(|u|+c, |v|+c))`, `cfl` capped at 0.45 (the 2-D
+  explicit stability limit), computed on the GPU every step. FREE edges are transmissive; closed
+  edges are reflective walls.
+
+Same float32 care as the ACC scheme (bed relative to the lowest cell; host volumes in float64),
+same wet-window batching, same fixed-point atomic reductions.
+
+**Validation (CPU build of the kernels, 2026-11-18):**
+
+| Case | Result |
+|---|---|
+| Lake at rest, 20×20 bumpy bed, closed, 200 s | surface drift 7×10⁻⁷ m, spurious velocity 2×10⁻⁶ m/s (float32 round-off): well balanced |
+| Ritter dry-bed dam break, 801 cells, 8 s | matches a textbook float64 HLLC bit-close; depth at the dam 0.458 m (Ritter 4h₀/9 = 0.444); front a few cells behind the exact h=0 front, as any first-order scheme |
+| Closed valley with inflow | mass error under 10⁻³ of the volume injected |
+
+## Not done (phase 2 and later)
+
+- Speed: one command buffer per batch, dispatches per step encoded from Python; an indirect
+  command buffer or kernel fusion would cut the host cost on small grids.
+- The CPU build runs on several cores with OpenMP where the compiler has it (on a Mac, the
+  performance cores only by default, Runner 3.89.0; `DAMSAFETY_MF_THREADS=N` picks N, 0 = every
+  core). The thread count never changes a result. It exists to run the kernels where there is no
+  Apple GPU.
+- FV: a head-to-head of the FV scheme against an independent FV code on a steep dam-break.
