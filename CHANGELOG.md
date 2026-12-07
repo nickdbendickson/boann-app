@@ -17,6 +17,10 @@
   CSV counts its running rain volume as a rate).
 - GeoTIFFs placed by a ModelTransformation tag read; the app writes GeoTIFFs too.
 - Mac bundles are signed and notarized when the repository has the signing secrets.
+- A QGIS plugin (qgis_plugin/boann_qgis): a study dock and two Processing tools (run a study,
+  find a watershed), studies shared with the app, results loaded as styled layers; built with
+  kernels for every system by the qgis-plugin workflow.
+- Inside QGIS, Boann runs with QGIS's own Python (engine.python_exe).
 
 ## 0.1.0
 

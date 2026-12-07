@@ -180,6 +180,33 @@ secrets, and built unsigned (right-click > Open the first time) when it does not
 `build_bundle.py` signs every binary inside `Boann.app` with the hardened runtime, sends the app
 to Apple's notary service, staples the ticket and packs it with `ditto`.
 
+## The QGIS plugin
+
+`qgis_plugin/boann_qgis/` is the same app as a QGIS plugin (QGIS 3.28 or later), for people who
+set up studies in QGIS:
+
+- **A Boann dock** (toolbar button or Plugins > Boann): pick or make a study, choose the DEM
+  layer, set the area from the map view or by drawing, find a watershed by clicking its outlet,
+  pick Screen / Everyday / Final, place a breach on the map and/or add rain, take culverts,
+  bridges and gauges from line and point layers, Check, Run (in the background, with progress
+  and Cancel), and get the results as styled layers (peak depth, speed, arrival time, hazard
+  class, flood extent) and the PDF report.
+- **Processing tools** (Boann > Run a flood study, Find the watershed above a point) for models,
+  batch runs and scripts.
+
+Culvert lines run from the upstream end to the downstream end; fields used when present:
+`name, shape, span, rise` (or `diameter`), `barrels, inv_up, inv_dn, n, inlet`. Bridge lines run
+along the upstream deck edge; fields `name, deck_top, low_chord, piers, pier_width`. All metres.
+
+Studies are the same folders as the app's (`~/Boann Studies`), so a study made in QGIS opens in
+the app and the other way round. A DEM layer the app cannot read directly (a VRT, a JPEG-compressed
+GeoTIFF, a web layer) is written into the study as a GeoTIFF, cut to the study area. Boann runs
+as a separate process with the Python that comes with QGIS.
+
+`tools/build_qgis_plugin.py` builds the zip (Plugins > Manage and Install Plugins > Install from
+ZIP). The `qgis-plugin` workflow builds Boann's CPU kernels on Windows, both Macs and Linux, puts
+them all in one zip, tests it in a headless QGIS, and leaves the zip as the run's artifact.
+
 ## Not yet (planned)
 
 - Breakline and embankment editing and a quadtree mesh UI (both wait for the Boann release

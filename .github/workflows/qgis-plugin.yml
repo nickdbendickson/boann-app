@@ -1,0 +1,64 @@
+name: qgis-plugin
+# The QGIS plugin zip, with Boann's CPU kernels prebuilt on each system so the plugin needs no
+# compiler anywhere, and a headless QGIS test of the Processing tools and the dock.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  kernels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy
+      - name: OpenMP runtime for the Mac build
+        if: runner.os == 'macOS'
+        run: brew install libomp || true
+      - name: The C++ compiler
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ] && ! command -v g++ >/dev/null; then
+            echo "C:\\mingw64\\bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build the kernels
+        shell: bash
+        run: python tools/prebuild_boann.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-${{ matrix.os }}
+          path: vendor/boann/boann/hydro/prebuilt/
+          retention-days: 7
+  plugin:
+    needs: kernels
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kernels-*
+          path: kernels
+      - name: QGIS (headless) for the test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qgis python3-qgis g++ >/dev/null
+      - name: Build the plugin zip
+        run: python3 tools/build_qgis_plugin.py --out dist --prebuilt kernels/*
+      - name: Test it in QGIS
+        run: |
+          mkdir -p /tmp/plugin && cd /tmp/plugin && unzip -q "$GITHUB_WORKSPACE"/dist/boann_qgis-*.zip
+          cd "$GITHUB_WORKSPACE" && QT_QPA_PLATFORM=offscreen python3 tests/qgis_plugin_test.py /tmp/plugin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boann-qgis-plugin
+          path: dist/boann_qgis-*.zip
+          retention-days: 30
