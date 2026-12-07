@@ -28,6 +28,7 @@ import numpy as np
 from . import acc9_backend as ab
 from . import bc9
 from . import bridge as br
+from . import breakline as bl
 from . import culvert as cv
 from . import restart
 from . import tracker
@@ -35,7 +36,7 @@ from . import deckio as dio
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC (local inertial)"
-VERSION = "11.0.0"   # 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
+VERSION = "11.1.0"   # 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
 
 G = 9.81                 # spec constant g
 H_DRY = 1.0e-3
@@ -182,6 +183,16 @@ class Deck:
                 raise EngineError(str(e))
             except OSError as e:
                 raise EngineError("cannot read the bridge file: {}".format(e))
+        # breaklines (breakline.py): crest elevations on the faces a line runs along
+        self.crest = {}
+        lf = path("breaklinefile")
+        if lf:
+            try:
+                self.crest = bl.load(lf, self.grid, self.z, par, self.wd)
+            except bl.BreaklineError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the breakline file: {}".format(e))
 
     def snapshot_times(self):
         if not (0.0 < self.saveint <= self.sim_time):
@@ -268,8 +279,9 @@ class Engine:
         self.rain = rain
         bblock, bbits = (br.kernel_pack(d.bridges, d.bridge_settings) if d.bridges
                          else (np.zeros(0), []))
+        zblock, zbits = (bl.kernel_pack(d.crest, d.nx) if d.crest else (np.zeros(0), []))
         lay = ab.layout(d.ny, d.nx, len(s_cell), len(series), self.real,
-                        n_cblock=cblock.size + bblock.size)
+                        n_cblock=cblock.size + bblock.size + zblock.size)
         a = backend.allocate(lay)
         self.a = a
         cells = d.ny * d.nx
@@ -281,6 +293,8 @@ class Engine:
                 continue
             ok[int(c)] |= ab.OK_QVAR if k in (ab.QVAR, ab.CULV) else ab.OK_LEVEL
         for c, bit in bbits:                       # bridge faces, on the cell west / north
+            ok[int(c)] |= np.uint8(bit)
+        for c, bit in zbits:                       # breakline faces, on the cell west / north
             ok[int(c)] |= np.uint8(bit)
         a["ok"][:cells] = ok
         a["h"][:cells] = d.h0.ravel()
@@ -309,6 +323,10 @@ class Engine:
         self.bbase = 2 * len(series) + cblock.size
         if self.n_bface:
             a["ser_ab"][self.bbase:self.bbase + bblock.size] = bblock
+        self.n_zface = zblock.size // bl.BLOCK
+        self.zbase = self.bbase + bblock.size
+        if self.n_zface:
+            a["ser_ab"][self.zbase:self.zbase + zblock.size] = zblock
         self.always = _always_cells(d, s_cell, ekind)
         # dry-tile skip (kernels_acc9.metal): the step counter starts at 2 so a never-wet tile's
         # stamp 0 is always old; tiles with a point source or a level edge run every step, and
@@ -326,6 +344,7 @@ class Engine:
         p.n_src, p.n_series = len(s_cell), len(series)
         p.n_culv = self.n_culv
         p.n_bface, p.bbase = self.n_bface, self.bbase
+        p.n_zface, p.zbase = self.n_zface, self.zbase
         p.fric2d = 1 if d.fric2d else 0
         p.rain = rain
         p.dx, p.dt_max, p.alpha, p.g = d.dx, d.dt_max, d.alpha, G
@@ -657,6 +676,10 @@ def _run(d, bk, progress, cancel, say):
         stats["culverts"] = culverts_out
     if d.bridges:
         stats["bridges"] = br.summary(d.bridges, d.bridge_settings, say)
+    if d.crest:
+        stats["breaklines"] = bl.summary(d.crest, d.z, d.nx, d.dx)
+        say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
+            "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if trk is not None:
         stats.update(trk.finish(root))

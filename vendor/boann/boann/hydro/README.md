@@ -410,6 +410,127 @@ cross the bridge's upstream deck edge, between the abutments, take extra rules (
   `n_bface` / `bbase` were the never-read `src_cfl` / `advect` words.
 - **Not yet.** FV2, DG2 and sub-grid FV (they stop with a message on a bridge deck), blockage.
 
+## Quadtree FV1 (`--solver fvq`, alias `quadtree`; Boann 11.2.0, mesh builder 11.3.0)
+
+The FV1 shock-capturing scheme on a static block quadtree: fine cells where the ground or the
+deck needs them, cells of 2, 4 or 8 fine cells a side elsewhere. The deck is the uniform FV1's;
+the mesh comes from the `.par`'s `qt_*` words, or a TOML case's `[mesh]` table (Boann 11.3.0,
+qtbuild.py). Each tile takes the finest level any rule asks for:
+
+| `.par` word | `[mesh]` key | rule | default |
+|---|---|---|---|
+| - | `kind = "quadtree"` | run FV1 on the quadtree (solver `fvq`), or ACC with `[solver] name = "acc"` (solver `accq`) | `"uniform"` |
+| `qt_finest M` | `finest` | must equal the DEM's cell (checked) | the DEM's cell |
+| `qt_coarsest M` | `coarsest` | coarsest cell, m (or `qt_maxlevel K`, 0..3) | 8x finest |
+| `qt_tol M` | `tol` | relief: the coarsest level whose leaf mean beds stand within M m of every fine bed | 0.10 |
+| `qt_channels` | `refine_channels` | main channels (D4 flow accumulation on the filled DEM over `qt_channel_km2`, plus `qt_channel_buffer` m each side) finest | off; 1.0 km2, 20 m |
+| `qt_line_buffer M` | `line_buffer` | breakline faces and M m each side finest | 20 |
+| `qt_point_radius M` | `point_radius` | inflow points (dam, breach hydrograph) and M m around finest | 300 |
+| `qt_areas FILE` | `refine_areas` | GeoJSON polygons, each at its `cell_m` (default finest) | - |
+| `qt_blockmap STEM` | `block_map` | where the block map goes | `<resroot>_blocks` |
+| `qt_levels FILE` | `levels` | run on a block map (the `.asc` written here, edited) instead of the rules | - |
+| `qt_tile T` | `tile` | tile side in fine cells (a power of two) | 16 |
+
+`boann mesh CASE.toml` (or a `.par`) builds the quadtree and writes the block map without running:
+`STEM.asc` (cell size in metres per tile; edit it in QGIS and give it back as `levels`), `STEM.tif`
+and `STEM.geojson` (one polygon per cell size). Every quadtree run writes it too.
+
+Tiles holding NoData, reaching past the grid's edge, carrying a breakline face, a gauge line or
+an inflow cell, or part wet and part dry at the start stay fine (an inflow cell stays fine even
+on a given `levels` map), then neighbouring tiles are held within one
+level of each other (2:1). A coarse cell's bed is the mean of its fine beds. Each face's flux
+leaves one cell and enters the other, so the volume balances to rounding; at a level jump the face
+is the Audusse hydrostatic reconstruction, between cells of one size the uniform FV1's surface
+reconstruction. One global step, from each cell's own CFL (a coarse cell allows a longer step).
+
+Results are written on the fine grid: a fine cell's own values; a wet coarse cell holds one water
+level over the fine beds under it that keeps its volume (its own level where that clears every
+fine bed; on a shallow cell over rough ground a lower level, its water poured into the low fine
+cells, so the map holds what the mass balance holds). A mesh of fine cells only gives the uniform
+FV1's answer bit for bit (test_boann_fvq.py, gate G0). Culverts run (Boann 11.5.0, below). Not on
+the quadtree yet (refused with a message): bridges, water-level edges, an in-terrain breach,
+restart files. It runs on Metal, OpenCL or the CPU build, like FV1.
+
+## Quadtree ACC (`--solver accq`, alias `acc-quadtree`; Boann 11.4.0)
+
+The local-inertial ACC solver on the same quadtree and mesh words as `fvq` (quadtree design phase
+Q5; engine_accq.py, kernels_accq.metal). The uniform ACC's face, edge and step functions are
+copied word for word (a test keeps them so); what the quadtree changes: a face's slope is taken
+over its centre-to-centre distance (half the two cells' sides), the discharges the face update
+reads around it (behind, ahead, and the transverse ones for the friction speed) are each side's
+length-weighted mean, continuity and the positivity limiter use the cell's own side and area, and
+the wave speed that sets the global step is divided by the cell's side in fine cells. Gauge
+sections and places where an edge boundary changes kind (free / water level / wall) stay fine.
+
+A mesh of fine cells only gives the uniform ACC's answer bit for bit (test_boann_accq.py, gate
+G0, including water-level edges, point levels, theta < 1 and 1-D friction); water-level edges and
+point levels run on the quadtree ACC. Use it for subcritical floodplain and storm flow; on steep
+fast dam-break fronts the local-inertial scheme itself rings (no advection term), and the
+quadtree's level jumps damp that ringing, so peaks come out lower than the uniform ACC's there:
+use `fvq` or FV1 for those. Culverts and bridges run (Boann 11.5.0, below). Not on the quadtree
+ACC yet (refused with a message): an in-terrain breach; no restart files or tracker products.
+CPU (float64, the reference), Metal and OpenCL (float32).
+
+## Culverts and bridges on the quadtree (`culvertfile`: `fvq` and `accq`; `bridgefile`: `accq`; Boann 11.5.0)
+
+The same culvert file and links as the uniform ACC and FV1 (culvert.py; HDS-5 tables, patch
+coupling, relaxation, equalisation and draw limits, blockage). Every culvert inlet and outlet patch
+cell and every level cell is kept a fine cell (the tiles holding them go to level 0, then the 2:1
+rule; also on a block map given back with `qt_levels`), so the link's functions are the uniform
+engines' word for word (a test keeps them so) and read and feed exactly the cells they do there.
+A mesh of fine cells only runs a culvert deck to the uniform engine's bits; on the X1 valley (a
+road fill with a box culvert, 4 m cells, coarse cells away from the fill) the culvert's flow is
+the uniform engine's and the flooded area within CSI 0.99 (test_boann_qt_structures.py). The run
+writes `<resroot>.culvert` and the stats' `culverts` list as the uniform engines do.
+
+Bridges run on the quadtree ACC: both cells of every bridge face are kept fine, so the face's
+update is the uniform ACC's bridge update word for word (slope over dx, pier drag, the energy-level
+sluice / orifice / deck weir cap of 11.0.0), the face found by its quadtree face index. On the B1
+channel the pools up- and downstream of the bridge match the uniform ACC within 1 cm in pressure
+flow and overtopping with 2 m leaves away from the bridge (theta 0.7; at theta 1 the uniform ACC
+itself rings on that 14 m2/s inflow). FV1 bridges stay on the uniform FV1 for now.
+
+## Breaklines (`breaklinefile`; ACC and FV1, Boann 11.1.0)
+
+A model cell holds the mean ground under it, so a road, rail, levee or dam crest narrower than a
+cell is averaged away and a flood sheets across a fill the real ground holds it behind (the
+Absaraka / Casselton gap). A breakline puts the crest on the cell EDGES: each face the line runs
+along gets a crest elevation, and water crosses it only above the crest. The cells keep their own
+ground, so storage does not change. This is phase Q1 of the quadtree design; it needs no quadtree.
+
+```
+breaklinefile fills.geojson     # LineString / MultiLineString features, or text lines name x1 y1 x2 y2 ...
+breaklinedem lidar1m.asc        # optional: where crests come from when the lines carry no z
+breakline_width 6               # m: the transect across the line searched for the top (default 6)
+```
+
+- **Snapping.** The line becomes a staircase of cell edges from corner to corner (the walk the
+  flow lines use), so it is watertight at any angle.
+- **Crest of a face**, in this order: z on the line's vertices (GeoJSON `[x, y, z]`), a `crest_z`
+  property, or the `breaklinedem`: points every quarter cell along the line each take the highest
+  ground across a `breakline_width` transect (a line drawn a few metres off the crest still finds
+  the top), and a face takes the LOWEST of its points, so a gap in the fill wider than the point
+  spacing (a bridge opening, a low spot) stays open. Where two lines share a face the higher crest
+  wins. A face whose crest is not above both cells changes nothing and is dropped.
+- **ACC.** The face's flow depth is measured from the crest (`a9_zface`), and a crest face passes
+  at most critical flow over a broad crest, q = 1.705 H^1.5 with H the upstream level over the
+  crest, drowned past a downstream head of 0.67 H (the bridge deck's weir form; `a9_crest_cap`).
+- **FV1.** The face is reconstructed on the crest (Audusse et al. 2004 with z_face = crest), with
+  the Audusse bed terms on each side; the surface reconstruction is not used on a crest face.
+  The ACC's broad-crest cap acts on the HLLC flux (`mf_crest_cap`): where the mass flux runs
+  downhill faster than 1.705 H^1.5 (drowned past 0.67 H), the mass and both momentum fluxes are
+  scaled by one ratio. A lake under the crest meets a wall; a lake over it stays at rest (no mass
+  flux, no cap). Steady 1 m2/s over a 1 m crest: upstream energy level 1.667 m against the weir's
+  1.701 m (1.602 m without the cap; ACC 1.742 m).
+- **Other engines.** FV2, DG2, sub-grid FV and NIT stop with a message on a breakline deck.
+- **Tests** (tests/test_boann_breakline.py): watertight diagonal; still water held, lake at rest
+  above a crest, levelling over it (ACC, float32 ACC, FV1); a crest below ground is bit for bit no
+  file; crest from a fine DEM with a gap; gate G5: a 1 m road fill (4 m top, 1:3 sides) in a
+  1000 m channel on a 10 m grid holds the pool within 5 cm of the 1 m grid (ACC 0-5 cm, flood at
+  x = 700 m on time; FV1 3-4 cm, 21 % early, which the cap does not change), where the 10 m grid without the line drains it
+  half a metre too low.
+- TOML: `[sources] breaklines` and `breakline_dem`; `breakline_width` goes in `[solver]`.
+
 ## NIT, the sub-grid local-inertial scheme (`--solver nit`, Boann 8.6.0)
 
 The local-inertial scheme run on **coarse cells that keep the DEM's detail**, after Nithila Devi

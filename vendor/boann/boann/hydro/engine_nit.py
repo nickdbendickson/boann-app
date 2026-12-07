@@ -95,6 +95,10 @@ class Deck:
         def path(key):
             v = par.get(key)
             return os.path.join(wd, str(v)) if v and v is not True else None
+        if path("breaklinefile"):
+            raise EngineError("Boann NIT does not run breaklines (breaklinefile) yet: its coarse "
+                              "faces carry sub-grid conveyance tables, not a single crest. Use ACC "
+                              "or FV1 for breaklines.")
         if path("breachfile"):
             raise EngineError("Boann NIT cannot run an in-terrain breach (breachfile): its volume "
                               "tables are built from the bed at the start. Use ACC or FV1 for an "

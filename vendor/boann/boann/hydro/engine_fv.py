@@ -17,6 +17,7 @@ import numpy as np
 
 from . import deckio as bl
 from . import backends as be
+from . import breakline as brk
 from . import bridge as brg
 from . import culvert as cv
 from . import restart
@@ -25,7 +26,7 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.8.0"     # 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.9.0"     # 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV1's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.98.0): FV1 adds
                       # rain on the grid (new input; FV2/DG2 refuse it still). 0.2.0 (Runner 3.93.0):
                       # a face against NoData is a reflecting wall
@@ -91,6 +92,14 @@ class Engine:
             if self.scheme != "fv":
                 mfe.refuse_bridges(d, "FV2 / DG2")
             bblock, bbits = brg.kernel_pack(self.bridges, d.bridge_settings, zshift=self.zref)
+        # breaklines (FV1 only): their crest block after the bridges' in ser_q, on the zref datum
+        self.crest = dict(getattr(d, "crest", {}) or {})
+        zblock, zbits = np.zeros(0), []
+        if self.crest:
+            if self.scheme != "fv":
+                mfe.refuse_breaklines(d, "FV2 / DG2")
+            zblock, zbits = brk.kernel_pack(self.crest, nx, zshift=self.zref)
+        bblock = np.concatenate([bblock, zblock]) if zblock.size else bblock
         n_cb = cpack[3].size if cpack is not None else 0
         if cpack is not None:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
@@ -144,7 +153,7 @@ class Engine:
         if bblock.size:
             a["ser_q"][b0:b0 + bblock.size] = bblock
             okb = a["ok"]
-            for c, bit in bbits:                       # on the cell west / north of the face
+            for c, bit in bbits + zbits:               # on the cell west / north of the face
                 okb[c] |= np.uint8(bit)
         # first step's dt: the still-water wave speed of the deepest cell (velocities start at 0)
         hgrid = self.h2()
@@ -161,8 +170,11 @@ class Engine:
         p.n_src, p.n_series = len(d.src_cells), len(d.series)
         p.n_wl = len(mfe.wl_faces(d))
         p.n_culv = len(self.culverts)
-        if bblock.size:
-            p.n_bface, p.bbase = bblock.size // brg.BLOCK, b0
+        n_bf = len(bbits)
+        if n_bf:
+            p.n_bface, p.bbase = n_bf, b0
+        if zblock.size:
+            p.n_zface, p.zbase = zblock.size // brk.BLOCK, b0 + n_bf * brg.BLOCK
         p.dx, p.dt0, p.alpha, p.g = d.dx, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.rain = int(d.rain is not None)          # FV1 rainfall (ACC-matched); FV2/DG2 refuse it
@@ -271,6 +283,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         mfe.refuse_rain(deck, "FV2 / DG2")
         mfe.refuse_culverts(deck, "FV2 / DG2")
         mfe.refuse_bridges(deck, "FV2 / DG2")
+        mfe.refuse_breaklines(deck, "FV2 / DG2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
             be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
@@ -525,6 +538,10 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, eng.d.bridge_settings, say)
+    if getattr(eng, "crest", None):
+        stats["breaklines"] = brk.summary(eng.crest, eng.d.z, eng.d.nx, eng.d.dx)
+        say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
+            "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
     if trk is not None:
         stats.update(trk.finish(root))
     say("Boann, shock-capturing ({}, {}): {} steps, {:.2f} h simulated in {:.1f} min; volume error {:.3g} m3 "

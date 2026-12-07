@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 (pre-release Boann)
+
+- Boann 11.5.0 from the DWR_Plugins quadtree stack (PRs 665-670, commit 3d499b3), not yet
+  released: BOANN.lock says so. Re-vendor from the boann repo once those PRs merge.
+- Quadtree grid (Area and accuracy > Grid): bigger cells where the ground is flat, at a 10, 25
+  or 50 cm tolerance; acc runs as accq and fv as fvq. Preview grid builds it with `boann mesh`
+  and shows the cell sizes on the map and the cell count. Checks stop quadtree runs on other
+  solvers and bridges on the quadtree fv.
+- Breaklines (Structures and breaklines): draw road and rail fills, levees and dam crests; crest
+  typed or read from the source DEM across the line. acc and fv, uniform or quadtree.
+- QGIS plugin: a breaklines layer (crest_z field), a quadtree option and tolerance, in the dock
+  and in "Run a flood study".
+- Run times are kept apart for the quadtree solvers (fvq, accq).
+
 ## 0.3.0
 
 - Boann 11.0.0 (boann repo 7c24c1f, an export of DWR_Plugins main 7391759), was 10.9.0.

@@ -39,7 +39,8 @@ RW = 8                       # row accumulator words (A9_RW)
 
 CLOSED, FREE, LEVEL = 0, 1, 2          # edge kinds (A9_CLOSED / A9_FREE / A9_LEVEL)
 QVAR, PLEVEL, CULV, CSTATE = 0, 1, 2, 3  # point kinds (A9_QVAR .. A9_CSTATE)
-OK_VALID, OK_QVAR, OK_LEVEL = 1, 2, 4  # bits of ok (A9_OK_*); bridge.OK_BX / OK_BY 8, 16
+OK_VALID, OK_QVAR, OK_LEVEL = 1, 2, 4  # bits of ok (A9_OK_*); bridge.OK_BX / OK_BY 8, 16;
+#                                       breakline.OK_CX / OK_CY 32, 64
 
 
 def _params_cls(real):
@@ -47,7 +48,7 @@ def _params_cls(real):
         """struct Params of kernels_acc9.metal, field for field."""
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
-            "n_culv", "n_bface", "bbase")] + [(n, real) for n in (
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase")] + [(n, real) for n in (
                 "dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max", "theta", "arr_depth",
                 "t_end", "t_soft", "t_base")]
     return Params
@@ -97,6 +98,65 @@ def _plan(p):
 ACC9_SPEC = be.Spec("acc9", KERNEL_SOURCE, be.SHIM, CPU_SOURCE, KERNELS, Params64, _plan)
 ACC9_GPU_SPEC = be.Spec("acc9g", KERNEL_SOURCE, be.SHIM, CPU32_SOURCE, KERNELS, Params32, _plan)
 
+# -- the quadtree ACC (Boann quadtree phase Q5; kernels_accq.metal, engine_accq.py) -------------
+ACCQ_KERNEL_SOURCE = os.path.join(HERE, "kernels_accq.metal")
+ACCQ_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_accq.cpp")
+ACCQ_CPU32_SOURCE = os.path.join(HERE, "cpu_kernels_accq_f32.cpp")
+ACCQ_KERNELS = ("k_head", "k_faces", "k_scale", "k_fscale", "k_cont", "k_obs")
+ACCQ_GW = 256                # threads a row of the list dispatches (Params.gw)
+
+
+def _accq_params_cls(real):
+    class Params(ctypes.Structure):
+        """struct Params of kernels_accq.metal, field for field."""
+        _fields_ = [(n, ctypes.c_uint32) for n in (
+            "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "nc", "nf", "gw", "pad")] + [
+                (n, real) for n in ("dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max",
+                                    "theta", "arr_depth", "t_end", "t_soft", "t_base")]
+    return Params
+
+
+AccqParams64 = _accq_params_cls(ctypes.c_double)
+AccqParams32 = _accq_params_cls(ctypes.c_float)
+
+
+def accq_rows(nc, nf, gw=ACCQ_GW):
+    """rows of the largest list dispatch (the row accumulators hold one more)"""
+    return max(-(-max(nc, 1) // gw), -(-max(nf, 1) // gw))
+
+
+def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0):
+    """[(name, dtype, count)] in the order of kernels_accq.metal's buffer indices 0..28.
+    n_cblock: reals of the culvert block that follows the series in ser_ab."""
+    f, u = real, np.uint32
+    return [("z", f, nc), ("nm", f, nc), ("ok", np.uint8, nc), ("h", f, nc), ("qf", f, nf),
+            ("qfn", f, nf), ("fac", f, nc), ("inq", f, nc), ("hmax", f, nc), ("tmax", f, nc),
+            ("arr", f, nc), ("vmax", f, nc), ("dvmax", f, nc), ("emax", f, nc),
+            ("s_cell", u, n_src), ("s_kind", u, n_src), ("s_ser", u, n_src),
+            ("ser_ab", f, 2 * n_series + n_cblock), ("st", f, S_WORDS), ("ust", u, U_WORDS),
+            ("rows", f, (accq_rows(nc, nf) + 1) * RW), ("sdh", f, n_src), ("sz", f, nc),
+            ("fcn", u, 4 * nf), ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf),
+            ("coff", u, 4 * nc + 1), ("cface", u, nside)]
+
+
+def _accq_plan(p):
+    one = (1, 1, 1)
+    faces = (p.gw, -(-max(p.nf, 1) // p.gw), 1)
+    cells = (p.gw, -(-max(p.nc, 1) // p.gw), 1)
+    if p.mode == 1:
+        return [("k_obs", cells), ("k_head", one)]
+    if p.mode == 2:
+        return [("k_head", one)]
+    return [("k_head", one), ("k_faces", faces), ("k_scale", cells), ("k_fscale", faces),
+            ("k_cont", cells), ("k_obs", cells)]
+
+
+ACCQ_SPEC = be.Spec("accq", ACCQ_KERNEL_SOURCE, be.SHIM, ACCQ_CPU_SOURCE, ACCQ_KERNELS,
+                    AccqParams64, _accq_plan)
+ACCQ_GPU_SPEC = be.Spec("accqg", ACCQ_KERNEL_SOURCE, be.SHIM, ACCQ_CPU32_SOURCE, ACCQ_KERNELS,
+                        AccqParams32, _accq_plan)
+
 
 class Backend:
     """One of the generic backends with this engine's spec, and the real type it runs in."""
@@ -105,8 +165,8 @@ class Backend:
         self.inner = inner
         self.spec = spec
         self.real = real
-        self.kind = {"acc9": "cpu"}.get(spec.name, getattr(inner, "kind", "gpu"))
-        if spec.name == "acc9g" and isinstance(inner, be.CpuBackend):
+        self.kind = {"acc9": "cpu", "accq": "cpu"}.get(spec.name, getattr(inner, "kind", "gpu"))
+        if spec.name in ("acc9g", "accqg") and isinstance(inner, be.CpuBackend):
             self.kind = "cpu32"
         self.device = getattr(inner, "device", "?")
         if self.kind == "cpu":
@@ -144,22 +204,24 @@ class Backend:
         self.inner.close()
 
 
-def make(which="auto", log=None):
+def make(which="auto", log=None, quadtree=False):
+    """quadtree: the quadtree ACC's kernels (kernels_accq.metal) in place of the grid's"""
+    s64, s32 = (ACCQ_SPEC, ACCQ_GPU_SPEC) if quadtree else (ACC9_SPEC, ACC9_GPU_SPEC)
     which = (which or "auto").lower()
     if which == "auto":
         which = (os.environ.get("DAMSAFETY_MF_BACKEND") or "auto").lower()
     if which == "auto":
         if sys.platform == "darwin":
             try:
-                return Backend(be.MetalBackend(ACC9_GPU_SPEC, log), ACC9_GPU_SPEC, np.float32)
+                return Backend(be.MetalBackend(s32, log), s32, np.float32)
             except be.BackendError as e:
                 if log:
                     log("Metal not used ({}); the CPU build runs instead.".format(e))
         which = "cpu"
     if which == "cpu":
-        return Backend(be.CpuBackend(ACC9_SPEC, log), ACC9_SPEC, np.float64)
+        return Backend(be.CpuBackend(s64, log), s64, np.float64)
     if which == "cpu32":
-        return Backend(be.CpuBackend(ACC9_GPU_SPEC, log), ACC9_GPU_SPEC, np.float32)
+        return Backend(be.CpuBackend(s32, log), s32, np.float32)
     if which in ("metal", "opencl"):
-        return Backend(be.make_backend(which, log, spec=ACC9_GPU_SPEC), ACC9_GPU_SPEC, np.float32)
+        return Backend(be.make_backend(which, log, spec=s32), s32, np.float32)
     raise be.BackendError("unknown backend {!r} (auto, cpu, cpu32, metal or opencl)".format(which))

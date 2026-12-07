@@ -83,13 +83,16 @@ class Params(ctypes.Structure):
         "fric2d", "clip_end", "n_culv")] + [(n, ctypes.c_float) for n in (
             "dx", "dt0", "alpha", "g", "dry", "maxhflow", "velmin", "arr_depth", "t0", "t_end",
             "theta")] + [("rain", ctypes.c_uint32), ("n_wl", ctypes.c_uint32),
-                         ("n_bface", ctypes.c_uint32), ("bbase", ctypes.c_uint32)]
+                         ("n_bface", ctypes.c_uint32), ("bbase", ctypes.c_uint32),
+                         ("n_zface", ctypes.c_uint32), ("zbase", ctypes.c_uint32)]
     # "rain" is the rainfall switch (FV1; FV2 / DG2 declare that word
     # as an unused float pad4, left 0 = 0.0f). "n_wl" (Boann 6.8.0) counts the water-level (HFIX /
     # HVAR) boundary faces, listed in s_cell / s_series after the n_src point sources; 0 in every
     # deck without one. "n_bface" / "bbase" (Boann 10.11.0; were the old ACC engine's src_cfl /
     # advect switches, never read by this family): FV1's bridge faces and the offset of their
     # block in ser_q (bridge.kernel_pack); FV2 / DG2 declare them to keep the layout, 0.
+    # "n_zface" / "zbase" (Boann 11.1.0): FV1's breakline crest faces and their block's
+    # offset in ser_q (breakline.kernel_pack); 0 in FV2 / DG2 and in a deck without one.
 
 
 def _wl_counts(ny, nx, n_src, n_wl):
@@ -250,6 +253,52 @@ def _dg2_tile_plan(p):
 
 DG2_SPEC = Spec("dg2", DG2_KERNEL_SOURCE, SHIM, DG2_CPU_SOURCE, DG2_KERNELS, Params, _dg2_plan,
                 tile_plan=_dg2_tile_plan)
+
+
+# -- the quadtree FV1 (Boann quadtree phase Q2; kernels_fvq.metal, qtmesh.py, engine_fvq.py) ----
+FVQ_KERNEL_SOURCE = os.path.join(HERE, "kernels_fvq.metal")
+FVQ_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_fvq.cpp")
+FVQ_KERNELS = ("k_begin_fvq", "k_faces_fvq", "k_cont_fvq", "k_end_fvq")
+FVQ_GW = 256          # threads a row of the 1-D lists' dispatch grid
+
+
+class FvqParams(ctypes.Structure):
+    """struct Params of kernels_fvq.metal, field for field."""
+    _fields_ = [(n, ctypes.c_uint32) for n in (
+        "nc", "nf", "gw", "free_mask", "n_src", "n_series", "clip_end", "rain", "n_culv",
+        "pad")] + [
+        (n, ctypes.c_float) for n in ("dx", "dt0", "alpha", "g", "dry", "arr_depth", "t0",
+                                      "t_end")]
+
+
+def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_cblock=0):
+    """[(name, dtype, count)] in the order of kernels_fvq.metal's buffer indices 0..28 (Params
+    at 29). Cells nc, faces nf, cell-side list entries nside. Culverts (Boann 11.5.0): n_culv_src
+    entries after the point sources and one header word in s_cell, one float each after the
+    cells in src; their block (n_cblock floats) after the series values in ser_q."""
+    f, u = np.float32, np.uint32
+    n_ce = (1 + n_culv_src) if n_culv_src else 0
+    return [("z", f, nc), ("n2", f, nc), ("h", f, nc), ("hu", f, nc), ("hv", f, nc),
+            ("src", f, nc + n_culv_src), ("hmax", f, nc), ("tmax", f, nc), ("arr", f, nc),
+            ("vmax", f, 2 * nc), ("cs", f, nc), ("s_cell", u, n_src + n_ce),
+            ("s_series", u, n_src), ("ser_off", u, n_series + 1), ("ser_t", f, n_values),
+            ("ser_q", f, n_values + n_cblock),
+            ("cursor", u, n_series), ("st", u, S_WORDS), ("fh", f, nf), ("fml", f, nf),
+            ("fmr", f, nf), ("ft", f, nf), ("fcell", u, 2 * nf), ("fnb", u, 2 * nf),
+            ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf), ("coff", u, 4 * nc + 1),
+            ("cface", u, nside)]
+
+
+def _fvq_plan(p):
+    one = (1, 1, 1)
+    gw = max(int(p.gw), 1)
+    faces = (gw, max(-(-int(p.nf) // gw), 1), 1)
+    cells = (gw, max(-(-int(p.nc) // gw), 1), 1)
+    return [("k_begin_fvq", one), ("k_faces_fvq", faces), ("k_cont_fvq", cells),
+            ("k_end_fvq", one)]
+
+
+FVQ_SPEC = Spec("fvq", FVQ_KERNEL_SOURCE, SHIM, FVQ_CPU_SOURCE, FVQ_KERNELS, FvqParams, _fvq_plan)
 
 
 # The C++ flags of every CPU build. -ffp-contract=off: never fuse a * b + c into one FMA. A compiler
