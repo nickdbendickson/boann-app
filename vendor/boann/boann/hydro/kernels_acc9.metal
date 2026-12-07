@@ -79,6 +79,8 @@ typedef float real;
 #define A9_OK_LEVEL 4u
 #define A9_OK_BX 8u      // the x face east of this cell is a bridge face (bridge.py)
 #define A9_OK_BY 16u     // the y face south of this cell is a bridge face
+#define A9_OK_CX 32u     // the x face east of this cell has a breakline crest (breakline.py)
+#define A9_OK_CY 64u     // the y face south of this cell has a breakline crest
 
 // words of st (real)
 #define S_T 0         // time since the batch started (s), at the end of the last step
@@ -135,6 +137,8 @@ struct Params {
     uint n_culv;          // culverts (their block follows the series in ser_ab); 0: none
     uint n_bface;         // bridge faces; 0: none
     uint bbase;           // where the bridge block starts in ser_ab
+    uint n_zface;         // breakline crest faces (Boann 11.1.0); 0: none
+    uint zbase;           // where the crest block starts in ser_ab
     real dx;
     real dt_max;          // initial_tstep
     real alpha;           // min(cfl, CFL_MAX)
@@ -217,13 +221,14 @@ inline uint a9_epos_s(uint c, uint nx) { return nx + c; }
 inline uint a9_epos_w(uint r, uint nx) { return 2u * nx + r; }
 inline uint a9_epos_e(uint r, uint nx, uint ny) { return 2u * nx + ny + r; }
 
-// Interior face (spec: ACC face update, steps 1-8), between cell L (west / north) and R.
+// Interior face (spec: ACC face update, steps 1-8), between cell L (west / north) and R; zf: the
+// face bed, max(zL, zR), or a breakline's crest above both (Boann 11.1.0).
 // q: this face's previous discharge; qa, qb: the previous discharges one face before and after
 // along the flow direction; qp: mean of the four transverse faces touching this face; nf2: the
 // squared mean Manning n of the two cells.
-inline real a9_face(real etaL, real etaR, real zL, real zR, real q, real qa, real qb, real qp,
+inline real a9_face(real etaL, real etaR, real zf, real q, real qa, real qb, real qp,
                     real nf2, real dt, constant Params& p) {
-    real hf = a9_max(etaL, etaR) - a9_max(zL, zR);
+    real hf = a9_max(etaL, etaR) - zf;
     if (hf <= p.h_dry) {
         return RL(0.0);
     }
@@ -287,14 +292,75 @@ inline uint a9_bface(device const real* ser_ab, uint f, uint axis, constant Para
     return A9_NOFACE;
 }
 
-inline real a9_bridge(device const real* ser_ab, uint eo, real etaL, real etaR, real zL, real zR, real q,
+// -- breaklines (Boann quadtree design, phase Q1, 2026-12-07; breakline.py) ---------------------
+//
+// A breakline face carries a crest elevation: the face bed is the crest where it stands above both
+// cells, so water crosses the face only above it, with the face's flow depth measured from it. The
+// cells keep their own ground (storage does not change). Block of A9_ZBLK reals per crest face at
+// ser_ab[p.zbase], sorted by key = 2 f + axis stored as hi, lo (base 4096): key hi, key lo, crest,
+// pad. The face's west / north cell carries ok bit A9_OK_CX (x face) or A9_OK_CY (y face).
+#define A9_ZBLK 4u
+
+// the face bed of interior face (f, axis) between cells L and R: max(zL, zR), or its crest
+inline real a9_zface(device const real* ser_ab, uchar okL, uint f, uint axis, real zL, real zR,
+                     constant Params& p) {
+    real zf = a9_max(zL, zR);
+    if (p.n_zface == 0u || (okL & (axis == 0u ? A9_OK_CX : A9_OK_CY)) == 0) {
+        return zf;
+    }
+    const uint key = 2u * f + axis;
+    const real hi = (real)(key >> 12), lo = (real)(key & 4095u);
+    device const real* blk = ser_ab + p.zbase;
+    uint a = 0u, b = p.n_zface;
+    while (a < b) {
+        uint m = (a + b) >> 1;
+        device const real* e = blk + m * A9_ZBLK;
+        if (e[0] < hi || (e[0] == hi && e[1] < lo)) {
+            a = m + 1u;
+        } else {
+            b = m;
+        }
+    }
+    if (a < p.n_zface) {
+        device const real* e = blk + a * A9_ZBLK;
+        if (e[0] == hi && e[1] == lo) {
+            zf = a9_max(zf, e[2]);
+        }
+    }
+    return zf;
+}
+
+// the crest's free-overflow cap (Boann 11.1.0): a face on a crest above both cells passes at
+// most critical flow over a broad crest, q = C H^1.5 with H the upstream level over the crest
+// (C = sqrt(g) (2/3)^1.5 = 1.705 m^0.5/s), drowned once the downstream head passes M H as
+// q C H^1.5 min(1, s sqrt(1 - s) / (M sqrt(1 - M))), s = H_down / H (the bridge deck's weir
+// form). The cap never raises a discharge or turns one round.
+#define A9_CREST_C RL(1.7046)
+#define A9_CREST_M RL(0.67)
+inline real a9_crest_cap(real qn, real etaL, real etaR, real zf) {
+    const real eu = a9_max(etaL, etaR), ed = a9_min(etaL, etaR);
+    const real sg = etaL > etaR ? RL(1.0) : RL(-1.0);
+    if (!(eu > zf) || qn * sg <= RL(0.0)) {
+        return qn;
+    }
+    const real H = eu - zf, Hd = ed - zf;
+    real w = A9_CREST_C * H * sqrt(H);
+    if (Hd > A9_CREST_M * H) {
+        const real s = Hd / H;
+        w = w * a9_min(RL(1.0), s * sqrt(RL(1.0) - s) /
+                                (A9_CREST_M * sqrt(RL(1.0) - A9_CREST_M)));
+    }
+    return fabs(qn) > w ? sg * w : qn;
+}
+
+inline real a9_bridge(device const real* ser_ab, uint eo, real etaL, real etaR, real zL, real zR,
+                      real zf, real q,
                       real qa, real qb, real qp, real nf2, real dt, constant Params& p) {
-    real hf = a9_max(etaL, etaR) - a9_max(zL, zR);
+    real hf = a9_max(etaL, etaR) - zf;
     if (hf <= p.h_dry) {
         return RL(0.0);
     }
     device const real* e = ser_ab + eo;
-    const real zf = a9_max(zL, zR);
     const real zlow = e[2], ztop = e[3], beta = e[4];
     real hc = a9_min(hf, p.h_max);
     real S = (etaR - etaL) / p.dx;
@@ -737,12 +803,16 @@ kernel void k_faces(A9_ARGS) {
                            qy[(r + 1u) * nx + c]) * RL(0.25);
                 real nf = RL(0.5) * (nm[L] + nm[R]);
                 uint be = (ok[L] & A9_OK_BX) != 0 ? a9_bface(ser_ab, f, 0u, p) : A9_NOFACE;
+                real zf = a9_zface(ser_ab, ok[L], f, 0u, z[L], z[R], p);
                 if (be != A9_NOFACE) {
-                    qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], qx[f],
+                    qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], zf, qx[f],
                                    qx[f - 1u], qx[f + 1u], qp, nf * nf, dt, p);
                 } else {
-                    qn = a9_face(z[L] + h[L], z[R] + h[R], z[L], z[R], qx[f], qx[f - 1u],
+                    qn = a9_face(z[L] + h[L], z[R] + h[R], zf, qx[f], qx[f - 1u],
                                  qx[f + 1u], qp, nf * nf, dt, p);
+                }
+                if (zf > a9_max(z[L], z[R])) {
+                    qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf);
                 }
             }
         } else {
@@ -781,12 +851,16 @@ kernel void k_faces(A9_ARGS) {
                 real qp = (((qx[wf] + qx[wf + 1u]) + qx[sf]) + qx[sf + 1u]) * RL(0.25);
                 real nf = RL(0.5) * (nm[L] + nm[R]);
                 uint be = (ok[L] & A9_OK_BY) != 0 ? a9_bface(ser_ab, f, 1u, p) : A9_NOFACE;
+                real zf = a9_zface(ser_ab, ok[L], f, 1u, z[L], z[R], p);
                 if (be != A9_NOFACE) {
-                    qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], qy[f],
+                    qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], zf, qy[f],
                                    qy[f - nx], qy[f + nx], qp, nf * nf, dt, p);
                 } else {
-                    qn = a9_face(z[L] + h[L], z[R] + h[R], z[L], z[R], qy[f], qy[f - nx],
+                    qn = a9_face(z[L] + h[L], z[R] + h[R], zf, qy[f], qy[f - nx],
                                  qy[f + nx], qp, nf * nf, dt, p);
+                }
+                if (zf > a9_max(z[L], z[R])) {
+                    qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf);
                 }
             }
         } else {

@@ -449,6 +449,81 @@ class EngineTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_quadtree_and_breaklines(self):
+        """Boann 11.5 (pre-release): a breakline across the valley holds the flood back, on acc
+        and fv; the quadtree (fvq, accq) builds fewer cells and runs with it."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, src = valley(tmp)
+            x0, y0 = src
+            wall = [[x0 + 400, y0 - 700], [x0 + 400, y0 + 700]]
+
+            def chan_y(x):                         # the valley's channel at map x (see valley)
+                col = (x - 600000.0) / 4.0
+                centre = 75 + 0.15 * 150 * np.sin(col / 240 * 2.2 * np.pi)
+                return 5200000.0 + 600.0 - (centre + 0.5) * 4.0
+            gx = x0 + 600
+            gy = chan_y(gx)
+
+            def run(name, **kw):
+                s = Study(os.path.join(tmp, name))
+                cfg = {"dem": dem, "hours": 0.5, "preset": "everyday",
+                       "inflows": [{"name": "breach", "x": x0, "y": y0,
+                                    "series": breach_series(40, 0.1, 0.5)}],
+                       "gauges": [{"name": "below", "x": gx, "y": gy}]}
+                cfg.update(kw)
+                s.update(cfg)
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), (name, f))
+                r = engine.Run(s.write_model(), s.engine_solver, summary["cells"])
+                t0 = time.time()
+                while r.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.5)
+                st = r.status()
+                self.assertEqual(st["state"], "done", (name, st["log"]))
+                return s, results.value_at(s, gx, gy)
+
+            def depth(v):
+                return float((v.get("depth") or {}).get("value") or 0.0)
+
+            _s, open_v = run("open")
+            self.assertGreater(depth(open_v), 0.05)
+            for solver in ("acc", "fv"):
+                s, v = run("wall_" + solver, solver=solver,
+                           breaklines=[{"name": "fill", "pts": wall, "crest_z": 412.0}])
+                self.assertLess(depth(v), 0.01, solver)
+                case = open(os.path.join(s.model, "case.toml")).read()
+                self.assertIn('breaklines = "breaklines.geojson"', case)
+            # crest from the DEM (no crest given): crest_dem.asc is written
+            s = Study(os.path.join(tmp, "demcrest"))
+            s.update({"dem": dem, "breaklines": [{"name": "f", "pts": wall}]})
+            s.write_model()
+            self.assertTrue(os.path.isfile(os.path.join(s.model, "crest_dem.asc")))
+            # quadtree: preview, then runs on fv (fvq) and acc (accq)
+            for solver in ("fv", "acc"):
+                s, v = run("qt_" + solver, solver=solver, mesh="quadtree", mesh_tol=0.5)
+                self.assertGreater(depth(v), 0.05, solver)
+                self.assertEqual(s.engine_solver, solver + "q")
+                st = engine.mesh_preview(os.path.join(s.model, "case.toml"))
+                self.assertLess(st["cells"], st["fine_cells"])
+                self.assertEqual(sum(st["by_size"].values()), st["cells"])
+                self.assertTrue(os.path.isfile(os.path.join(s.model, "results",
+                                                            "run_blocks.asc")))
+            # the quadtree fv has no bridges yet: the checks stop it
+            s = Study(os.path.join(tmp, "qtbridge"))
+            s.update({"dem": dem, "preset": "final", "mesh": "quadtree", "rain": [[0, 10], [1, 10]],
+                      "bridges": [{"x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300,
+                                   "y2": y0 + 40}]})
+            stop = checks.blocking(checks.run_checks(s)[0])
+            self.assertTrue(any("quadtree fv" in t for t in stop), stop)
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
     def test_feet_dem_matches_metres(self):
         """The same valley in metres and in US survey feet: the same flood, and the feet run's
         outputs sit on the feet grid."""

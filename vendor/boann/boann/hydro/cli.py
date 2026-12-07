@@ -1,10 +1,11 @@
 """Boann's command line: run a .par deck with any Boann solver, no QGIS needed.
 
-    boann run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend auto|metal|cpu|opencl]
+    boann run DECK.par [--solver acc|accq|fv|fv2|fvq|dg2|subfv|nit] [--backend auto|metal|cpu|opencl]
                        [--no-limiter] [--progress] [--quiet] [--stats-json PATH] [--profile]
                        [--outputs tif,csv,geojson,nc|all|none] [--restart FILE]
     boann ensemble CASE.par --vary nscale=0.8,1,1.2 [--vary qscale=...] [--members CSV]
                        [--solver ...] [--out DIR] [--depths 0.001,0.3,0.6]
+    boann mesh CASE.toml|DECK.par   build the quadtree and write its block map, no run
     boann check          which device a run would use here (Apple GPU, shipped CPU build, compiler)
     boann solvers        the solvers and the Runner engine words that pick each
     boann version        Boann's version and each solver's
@@ -28,6 +29,12 @@ SOLVERS = (
      ("gpu-fv", "shock", "fv1")),
     ("fv2", "engine_fv2", "shock-capturing HLLC finite volume, 2nd order (MUSCL + SSP-RK2)",
      ("gpu-fv2", "fv2")),
+    ("fvq", "engine_fvq", "shock-capturing HLLC finite volume, 1st order, on a block quadtree "
+     "(fine cells where the ground needs them; 'qt_tol' / 'qt_maxlevel' / 'qt_levels' in the "
+     ".par)", ("quadtree", "fv1q", "fv-quadtree")),
+    ("accq", "engine_accq", "local inertial (the acc solver) on a block quadtree (the same mesh "
+     "words as fvq); for subcritical floodplain flow, not steep fast dam-break fronts",
+     ("acc-quadtree", "acc9q", "quadtree-acc")),
     ("dg2", "engine_dg2", "discontinuous Galerkin, 2nd order (RKDG2; slope limiter on by default)",
      ("gpu-dg2", "dg2")),
     ("subfv", "engine_subfv", "sub-grid finite volume (coarse HLLC with fine sub-cells; "
@@ -42,7 +49,7 @@ _KEYS = {k: k for k, _m, _d, _w in SOLVERS}
 for _k, _m, _d, _words in SOLVERS:
     for _w in _words:
         _KEYS[_w] = _k
-COMMANDS = ("run", "convert", "ensemble", "prep", "init", "check", "solvers", "version")
+COMMANDS = ("run", "convert", "ensemble", "prep", "init", "mesh", "check", "solvers", "version")
 OUTPUTS = ((".max", "maximum depth (Depth)"), (".maxVc", "maximum velocity (Velocity)"),
            (".maxDV", "maximum depth x velocity, m2/s, at the same step "
             "(total water depth, not above the arrival depth)"),
@@ -283,7 +290,7 @@ def _parser():
     r.add_argument("par", help="the .par deck (paths in it are relative to its folder) or a .toml "
                                "case (tomldeck.py)")
     r.add_argument("--solver", "-s", default=None,
-                   help="acc (default, or the TOML's [solver] name), fv, fv2, dg2, subfv or nit; "
+                   help="acc (default, or the TOML's [solver] name), accq (ACC on the quadtree), fv, fv2, fvq (quadtree), dg2, subfv or nit; "
                         "the Runner's words "
                         "(gpu, gpu-fv, gpu-fv2, gpu-dg2, gpu-subfv, gpu-subli) work too; "
                         "subli is a deprecated alias of nit")
@@ -333,6 +340,8 @@ def _parser():
                    help="everyday: ACC on 4 m cells (default); final: FV1 on 4 m cells, for a "
                         "result you sign; screen: ACC on 10 m cells")
     i.add_argument("--force", action="store_true", help="overwrite an existing file")
+    mq = sub.add_parser("mesh", help="build a case's quadtree and write its block map, no run")
+    mq.add_argument("par", help="a .par deck or a .toml case (its qt_* words / [mesh] table)")
     sub.add_parser("check", help="which device a run would use here")
     sub.add_parser("solvers", help="list the solvers")
     sub.add_parser("version", help="Boann's version and each solver's")
@@ -426,6 +435,20 @@ def main(argv=None):
         return 0
     from .deckio import EngineError, Cancelled
     from .backends import BackendError
+    if args.cmd == "mesh":
+        from . import qtbuild, qtmesh
+        par = args.par
+        try:
+            if str(par).lower().endswith(".toml"):
+                from . import tomldeck
+                par, _n, _b, notes = tomldeck.par_for_run(par)
+                for n in notes:
+                    print("note: " + n)
+            qtbuild.mesh_command(par)
+        except (EngineError, qtmesh.MeshError, OSError, ValueError) as e:   # TomlError too
+            print("ERROR: {}".format(e), file=sys.stderr)
+            return 1
+        return 0
     if args.cmd == "ensemble":
         from . import ensemble
         try:
