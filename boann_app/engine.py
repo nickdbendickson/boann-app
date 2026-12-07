@@ -16,6 +16,7 @@ import threading
 import time
 
 from . import checks
+from .study import SOLVERS
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = os.path.join(APP_ROOT, "BOANN.lock")
@@ -40,6 +41,28 @@ def boann_root():
     raise RuntimeError("Boann is not here: this copy of the app has no vendor/boann folder and no "
                        "boann package is installed (or set BOANN_HOME to a clone of the boann "
                        "repo).")
+
+
+def _hydro_dir():
+    root = boann_root()
+    if root:
+        return os.path.join(root, "boann", "hydro")
+    spec = importlib.util.find_spec("boann")
+    locs = list(spec.submodule_search_locations or []) if spec else []
+    return os.path.join(locs[0], "hydro") if locs else None
+
+
+def solvers():
+    """The solvers this copy of Boann has. Public builds leave DG2 out (tools/strip_dg2.py)
+    until its clean-room rewrite is done."""
+    try:
+        hydro = _hydro_dir()
+    except Exception:
+        return list(SOLVERS)
+    if not hydro:
+        return list(SOLVERS)
+    return [s for s in SOLVERS
+            if s != "dg2" or os.path.isfile(os.path.join(hydro, "engine_dg2.py"))]
 
 
 def _env():
@@ -88,7 +111,7 @@ def call(*args, timeout=120):
 
 def info():
     """Boann's version, solvers and the device a run would use."""
-    out = {"pinned": None}
+    out = {"pinned": None, "solvers": solvers()}
     if os.path.isfile(LOCK):
         with open(LOCK, encoding="utf-8") as f:
             out["pinned"] = f.read().strip()

@@ -4,6 +4,11 @@ name: bundle
 # Artifacts. Runs on pull requests that touch the app, by hand, and on v* tags.
 on:
   workflow_dispatch:
+    inputs:
+      public:
+        description: "Public build: leave the DG2 solver out (tag builds always do)"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
   pull_request:
@@ -64,7 +69,11 @@ jobs:
           fi
       - name: Build
         shell: bash
-        run: python tools/build_bundle.py --out dist
+        # public builds (v* tags, or "public" ticked on a hand run) leave DG2 out until its
+        # clean-room rewrite lands; pull-request builds keep it so it stays tested
+        env:
+          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true }}
+        run: python tools/build_bundle.py --out dist $([ "$PUBLIC" = "true" ] && echo --no-dg2)
       - uses: actions/upload-artifact@v4
         with:
           name: boann-app-${{ matrix.os }}

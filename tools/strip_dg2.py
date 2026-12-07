@@ -1,0 +1,79 @@
+"""Take the DG2 solver out of a copy of vendored Boann, for public builds.
+
+The DG2 solver in Boann (engine_dg2.py, kernels_dg2.metal, cpu_kernels_dg2.cpp) still carries
+code derived from a GPL program. Until its clean-room rewrite lands, public bundles and plugin
+zips leave it out:
+
+    python tools/build_bundle.py --no-dg2
+    python tools/build_qgis_plugin.py --no-dg2
+
+This works on the COPY a build makes, never on vendor/boann itself. The app sees the missing
+engine file and stops offering dg2 (engine.solvers()).
+"""
+import os
+import sys
+
+DG2_FILES = ("engine_dg2.py", "kernels_dg2.metal", "cpu_kernels_dg2.cpp")
+NOTE = ("This copy of Boann was built without the DG2 solver (public build). The other solvers\n"
+        "(acc, fv, fv2, nit) are complete. DG2 returns when its clean-room rewrite is done.\n")
+
+
+def strip(boann_root):
+    """Remove DG2 from boann_root (the folder holding the boann package). Returns the paths
+    removed."""
+    hydro = os.path.join(boann_root, "boann", "hydro")
+    if not os.path.isfile(os.path.join(hydro, "cli.py")):
+        raise RuntimeError("{} holds no boann package".format(boann_root))
+    gone = []
+    for n in DG2_FILES:
+        p = os.path.join(hydro, n)
+        if os.path.isfile(p):
+            os.remove(p)
+            gone.append(p)
+    gone += strip_prebuilt(os.path.join(hydro, "prebuilt"))
+    _guard_init(os.path.join(hydro, "__init__.py"))
+    for d, _dirs, names in os.walk(hydro):      # cached bytecode of the engine
+        for n in names:
+            if "dg2" in n.lower() and n.endswith(".pyc"):
+                os.remove(os.path.join(d, n))
+                gone.append(os.path.join(d, n))
+    with open(os.path.join(boann_root, "NO_DG2.txt"), "w", encoding="utf-8") as f:
+        f.write(NOTE)
+    return gone
+
+
+def _guard_init(path):
+    """boann/hydro/__init__.py imports engine_dg2 by name; make that import optional (Boann's
+    command line already says "not in this copy" for a missing solver)."""
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    out = []
+    for ln in lines:
+        if ln.startswith("from .engine_dg2 import"):
+            out += ["try:  # DG2 left out of this build (boann-app tools/strip_dg2.py)",
+                    "    " + ln, "except ImportError:", "    pass"]
+        else:
+            out.append(ln)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out))
+
+
+def strip_prebuilt(folder):
+    """Remove prebuilt DG2 kernel libraries anywhere under folder."""
+    gone = []
+    if not os.path.isdir(folder):
+        return gone
+    for d, _dirs, names in os.walk(folder):
+        for n in names:
+            if "dg2" in n.lower():
+                os.remove(os.path.join(d, n))
+                gone.append(os.path.join(d, n))
+    return gone
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: strip_dg2.py BOANN_ROOT   (a COPY of vendor/boann)")
+        sys.exit(2)
+    for p in strip(sys.argv[1]):
+        print("removed", p)

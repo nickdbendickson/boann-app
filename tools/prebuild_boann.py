@@ -22,7 +22,16 @@ def specs():
     out = [be.FV_SPEC, be.FV2_SPEC, be.DG2_SPEC, subfv_backend.SUBFV_SPEC, nit_backend.NIT_SPEC,
            nit_backend.NIT_SPEC_F32, acc9_backend.ACC9_SPEC, acc9_backend.ACC9_GPU_SPEC,
            nit_terrain.flow_spec()]
-    return out
+    # a public build has DG2's source taken out (tools/strip_dg2.py): skip what is not there
+    return [s for s in out if _sources_present(s)]
+
+
+def _sources_present(spec):
+    src = getattr(spec, "cpu_source", None)
+    if src and not os.path.isfile(src):
+        print("{:8s} skipped ({} is not in this build)".format(spec.name, os.path.basename(src)))
+        return False
+    return True
 
 
 def main():
