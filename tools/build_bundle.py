@@ -54,6 +54,8 @@ def main(argv=None):
     ap.add_argument("--out", default=os.path.join(HERE, "dist"))
     ap.add_argument("--python-archive", help="a python-build-standalone install_only tar.gz "
                     "already downloaded (default: download it)")
+    ap.add_argument("--no-dg2", action="store_true",
+                    help="leave the DG2 solver out (public builds; see tools/strip_dg2.py)")
     a = ap.parse_args(argv)
     tag = platform_tag()
     if tag not in TRIPLES:
@@ -93,6 +95,11 @@ def main(argv=None):
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prebuilt"))
         elif os.path.isfile(src):
             shutil.copy2(src, app)
+    if a.no_dg2:
+        sys.path.insert(0, os.path.join(HERE, "tools"))
+        import strip_dg2
+        strip_dg2.strip(os.path.join(app, "vendor", "boann"))
+        print("DG2 left out of this build")
     # 4. Boann's CPU kernels, built here so the installed app needs no compiler
     run([py, os.path.join(app, "tools", "prebuild_boann.py")])
     # 5. the launcher
@@ -122,7 +129,7 @@ def main(argv=None):
         f.write(README_FIRST.format(version=APP_VERSION))
     # 6. a quick check that the bundle starts and finds Boann
     run([py, "-c", "import sys; sys.path.insert(0, 'app'); from boann_app import engine; "
-         "i = engine.info(); print(i.get('boann'), i.get('device')); "
+         "i = engine.info(); print(i.get('boann'), i.get('device'), i.get('solvers')); "
          "sys.exit(0 if i.get('boann') else 1)"], cwd=base)
     # 7. on a Mac with a Developer ID: sign everything, then (with an API key) notarize
     signed = mac and bool(os.environ.get("BOANN_SIGN_ID"))

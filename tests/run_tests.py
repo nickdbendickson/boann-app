@@ -308,6 +308,61 @@ class StudyTests(unittest.TestCase):
         self.assertRaises(StudyError, s.update, {"solver": "sgc"})
 
 
+class NoDg2Tests(unittest.TestCase):
+    """A public build (tools/strip_dg2.py) has no DG2: the app stops offering it and the
+    kernel prebuild skips it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = os.environ.get("BOANN_HOME")
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("BOANN_HOME", None)
+        else:
+            os.environ["BOANN_HOME"] = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_strip(self):
+        if not os.path.isdir(engine.VENDOR):
+            self.skipTest("no vendor/boann")
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+        import strip_dg2
+        app = os.path.join(self.tmp, "app")      # laid out as in a bundle: app/tools, app/vendor
+        root = os.path.join(app, "vendor", "boann")
+        os.makedirs(os.path.join(app, "tools"))
+        shutil.copy2(os.path.join(os.path.dirname(HERE), "tools", "prebuild_boann.py"), os.path.join(app, "tools"))
+        shutil.copytree(engine.VENDOR, root,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prebuilt"))
+        pre = os.path.join(root, "boann", "hydro", "prebuilt", "x")
+        os.makedirs(pre)
+        for n in ("libmf_dg2_omp.so", "libmf_fv_omp.so"):
+            open(os.path.join(pre, n), "w").close()
+        self.assertIn("dg2", engine.solvers())
+        gone = strip_dg2.strip(root)
+        self.assertEqual(len(gone), 4, gone)
+        self.assertEqual(os.listdir(pre), ["libmf_fv_omp.so"])
+        self.assertFalse(os.path.exists(os.path.join(root, "boann", "hydro", "engine_dg2.py")))
+        os.environ["BOANN_HOME"] = root
+        self.assertEqual(engine.solvers(), ["acc", "fv", "fv2", "nit"])
+        s = Study(os.path.join(self.tmp, "s"))
+        self.assertRaises(StudyError, s.update, {"solver": "dg2"})
+        s.update({"solver": "fv2"})
+        # the bundle's prebuild list, run in a child so it imports the stripped copy
+        import subprocess
+        code = ("import sys; sys.path.insert(0, {!r}); import prebuild_boann as p; "
+                "print(sorted(s.name for s in p.specs()))").format(os.path.join(app, "tools"))
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("'dg2'", r.stdout)
+        self.assertIn("'fv2'", r.stdout)
+        # Boann itself still starts and lists every other solver
+        rc, so, se = engine.call("version")
+        self.assertEqual(rc, 0, se)
+        self.assertNotIn("dg2", so)
+        self.assertIn("fv2", so)
+
+
 def boann_found():
     """Boann is here and can run on this computer (a GPU, prebuilt kernels or a compiler)."""
     try:
@@ -479,7 +534,7 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, BasemapTests, StudyTests, EngineTests, NetTests, ServerTests):
+    for case in (RasterTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

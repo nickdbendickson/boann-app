@@ -25,6 +25,8 @@ def main(argv=None):
     ap.add_argument("--out", default="dist")
     ap.add_argument("--prebuilt", nargs="*", default=[],
                     help="folders each holding <platform>/ kernel folders to ship")
+    ap.add_argument("--no-dg2", action="store_true",
+                    help="leave the DG2 solver out (public builds; see tools/strip_dg2.py)")
     a = ap.parse_args(argv)
     out = os.path.abspath(a.out)
     stage = os.path.join(out, "qgis-stage")
@@ -47,6 +49,11 @@ def main(argv=None):
                     shutil.rmtree(dst)
                 shutil.copytree(src, dst)
                 print("kernels for", tag)
+    if a.no_dg2:
+        sys.path.insert(0, os.path.join(HERE, "tools"))
+        import strip_dg2
+        strip_dg2.strip(os.path.join(lib, "vendor", "boann"))
+        print("DG2 left out of this build")
     # the plugin's version follows the app's
     meta = os.path.join(plug, "metadata.txt")
     with open(meta, encoding="utf-8") as f:

@@ -33,6 +33,9 @@ async function start() {
     $("device").textContent = S.info.error ? "Boann engine not found: " + S.info.error :
       (S.info.device || "") + (S.info.pin_note ? " · " + S.info.pin_note : "");
     $("workspace").textContent = "Studies folder: " + S.info.workspace;
+    // a public build has no dg2 (left out until its clean-room rewrite): hide what is not here
+    if (S.info.solvers) for (const o of $("solver").options)
+      if (o.value && !S.info.solvers.includes(o.value)) o.remove();
   } catch (e) { $("device").textContent = e.message; }
   await loadStudies();
   if (S.studies.length) openStudy(S.studies[0].id);

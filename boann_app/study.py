@@ -119,6 +119,12 @@ class Study(object):
             raise StudyError("preset must be one of {}".format(", ".join(PRESETS)))
         if c["solver"] not in (None, "") and c["solver"] not in SOLVERS:
             raise StudyError("solver must be one of {}".format(", ".join(SOLVERS)))
+        if c["solver"] not in (None, "") and c["solver"] != self.cfg.get("solver"):
+            from . import engine                 # here: engine imports this module
+            have = engine.solvers()
+            if c["solver"] not in have:
+                raise StudyError("this copy of Boann has no {} solver (public builds leave it "
+                                 "out); pick one of {}".format(c["solver"], ", ".join(have)))
         for k in ("roughness", "hours"):
             c[k] = _number(c[k], k)
         if c["cell"] not in (None, ""):
