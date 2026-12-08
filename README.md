@@ -55,6 +55,12 @@ GPU (Metal).
    Run length and Manning's n are on this step too. *Advanced* holds the cell size, the solver
    (acc, fv, nit, fv2, dg2) and the edges water leaves by.
 
+   **Grid**: *uniform* (every cell the same size) or *quadtree*: cells grow to 2, 4 or 8 times
+   the cell size where the ground under them varies less than 10, 25 or 50 cm, while channels,
+   breaklines, inflows, culverts and gauges keep the finest cell. The quadtree runs acc (as
+   `accq`) and fv (as `fvq`; no bridges yet), and the results come back on the finest grid.
+   *Preview grid* runs `boann mesh` and colours the bigger cells on the map with the cell count.
+
    **Find watershed**: click the outlet on the stream and the app traces what drains to it
    (priority-flood on the DEM, thinned to a million cells), shows it on the map, and can fit the
    model area to it. Rain falls only on the model area, so for a rain run the area must hold the
@@ -66,11 +72,15 @@ GPU (Metal).
    starts from typical values and every value can be changed.
 3. **Water**: a dam breach (peak flow, time to peak, duration → a hydrograph), any flow
    hydrograph (hour, m3/s), and/or rain over the whole area (a total over hours, or a series).
-4. **Culverts and bridges**: draw a culvert from its upstream end to its downstream end, and a
+4. **Structures and breaklines**: draw a culvert from its upstream end to its downstream end, and a
    bridge along its upstream deck edge. Culverts: pipe or box, size, barrels, inverts (empty =
    the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv and nit.
    Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on acc, fv and nit. A culvert can be part blocked (sediment on the floor or debris at the inlet).
    The road or rail fill stays in the DEM, so water that tops it flows over it.
+   **Breaklines**: click along the top of a road or rail fill, levee or dam crest (double-click
+   or Enter to finish). Boann puts the crest on the cell edges, so a fill narrower than a cell
+   still holds water back until it is topped (acc and fv). The crest is the one you type, or
+   the highest ground across the line on the source DEM (written as `crest_dem.asc`).
 5. **Gauges**: click points to get depth and speed over time.
 6. **Check and run**: the checks below run first, and the Run button stays off while anything
    is marked red. During the run you see progress, time left, the wet area as it grows, the log
@@ -148,9 +158,10 @@ the app ships and was tested with, and the app's header says when the one runnin
 
 All of the app's own code was written for this app. It has no third-party JavaScript and no
 Python dependency except numpy (pyproj optional), so the app's code carries no GPL code. The
-Boann copy in `vendor/boann` is a different matter: its DG2 solver still uses a reconstruction
-that is to be rewritten clean-room, so do not publish the bundles under an open licence until
-that is done, or leave DG2 out (below).
+Boann copy in `vendor/boann` is a different matter. Up to Boann 11 its DG2 solver used a
+reconstruction that had to be rewritten clean-room; Boann 12.0.0 did that rewrite, so the DG2
+in this copy (13.1.0) is the clean-room one. Public builds still leave DG2 out (below) until
+that is signed off, and do not publish the bundles under an open licence before then.
 
 **Public builds leave DG2 out.** `build_bundle.py --no-dg2` and `build_qgis_plugin.py --no-dg2`
 run `tools/strip_dg2.py` on the build's copy of Boann (never on `vendor/boann`): the DG2 engine,
@@ -216,6 +227,5 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 ## Not yet (planned)
 
-- Breakline and embankment editing and a quadtree mesh UI (both wait for the Boann release
-  that has them), infiltration and losses (not in Boann yet).
-- An ensembles UI, a basemap in the PDF, and a signed Windows installer.
+- Infiltration and losses (in Boann's next release), editing the quadtree block map by hand.
+- An ensembles UI and a signed Windows installer.

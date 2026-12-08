@@ -165,6 +165,29 @@ def bridges_from(layer, dem_crs):
     return out
 
 
+def breaklines_from(layer, dem_crs):
+    """Breaklines from a line layer: each line along the top of a road or rail fill, a levee or
+    a dam crest. Field used when present: crest_z (m; empty = the highest ground across the line
+    from the DEM). A multi-part line becomes one breakline per part."""
+    out = []
+    if layer is None:
+        return out
+    lcrs = _crs(layer)
+    for i, f in enumerate(layer.getFeatures()):
+        g = f.geometry()
+        if g.isEmpty() or g.type() != QgsWkbTypes.LineGeometry:
+            continue
+        parts = g.asMultiPolyline() if g.isMultipart() else [g.asPolyline()]
+        name = str(_field(f, ("name", "id"), "breakline{}".format(i + 1)))
+        for j, part in enumerate(parts):
+            if len(part) < 2:
+                continue
+            pts = [list(to_dem_crs(dem_crs, lcrs, p.x(), p.y())) for p in part]
+            out.append({"name": name if len(parts) == 1 else "{}_{}".format(name, j + 1),
+                        "pts": pts, "crest_z": _field(f, ("crest_z", "crest"))})
+    return out
+
+
 def points_from(layer, dem_crs, prefix="gauge"):
     out = []
     if layer is None:

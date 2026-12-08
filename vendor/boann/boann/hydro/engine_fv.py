@@ -17,6 +17,7 @@ import numpy as np
 
 from . import deckio as bl
 from . import backends as be
+from . import breakline as brk
 from . import bridge as brg
 from . import culvert as cv
 from . import restart
@@ -25,7 +26,7 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.8.0"     # 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.10.0"    # 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV1's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.98.0): FV1 adds
                       # rain on the grid (new input; FV2/DG2 refuse it still). 0.2.0 (Runner 3.93.0):
                       # a face against NoData is a reflecting wall
@@ -91,18 +92,32 @@ class Engine:
             if self.scheme != "fv":
                 mfe.refuse_bridges(d, "FV2 / DG2")
             bblock, bbits = brg.kernel_pack(self.bridges, d.bridge_settings, zshift=self.zref)
+        # breaklines (FV1 only): their crest block after the bridges' in ser_q, on the zref datum
+        self.crest = dict(getattr(d, "crest", {}) or {})
+        zblock, zbits = np.zeros(0), []
+        if self.crest:
+            if self.scheme != "fv":
+                mfe.refuse_breaklines(d, "FV2 / DG2")
+            zblock, zbits = brk.kernel_pack(self.crest, nx, zshift=self.zref)
+        bblock = np.concatenate([bblock, zblock]) if zblock.size else bblock
         n_cb = cpack[3].size if cpack is not None else 0
+        # rainfall losses (losses.py): FV1 only, as rain is; n2 carries each cell's share
+        self.loss = (self.scheme == "fv" and d.rain is not None
+                     and getattr(d, "losses", None) is not None)
+        kw = {"loss": True} if self.loss else {}
         if cpack is not None:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
-                         n_culv_src=len(cpack[0]), n_cblock=n_cb + bblock.size)
+                         n_culv_src=len(cpack[0]), n_cblock=n_cb + bblock.size, **kw)
         elif bblock.size:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
-                         n_cblock=bblock.size)
+                         n_cblock=bblock.size, **kw)
         else:
-            layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl)
+            layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl, **kw)
         a = self.a = backend.allocate(layout)
         a["z"][:] = np.where(d.valid, d.z - self.zref, 0.0).ravel()
-        a["n2"][:] = (d.n ** 2).ravel()
+        a["n2"][:ny * nx] = (d.n ** 2).ravel()
+        if self.loss:
+            a["n2"][ny * nx:] = 1.0
         if self.is_dg2:
             # DG2: the cell-average depth is modal coefficient 0; the slopes start at 0 (flat within
             # each cell), which is exact and well balanced for a lake at rest over a piecewise-
@@ -144,7 +159,7 @@ class Engine:
         if bblock.size:
             a["ser_q"][b0:b0 + bblock.size] = bblock
             okb = a["ok"]
-            for c, bit in bbits:                       # on the cell west / north of the face
+            for c, bit in bbits + zbits:               # on the cell west / north of the face
                 okb[c] |= np.uint8(bit)
         # first step's dt: the still-water wave speed of the deepest cell (velocities start at 0)
         hgrid = self.h2()
@@ -161,12 +176,18 @@ class Engine:
         p.n_src, p.n_series = len(d.src_cells), len(d.series)
         p.n_wl = len(mfe.wl_faces(d))
         p.n_culv = len(self.culverts)
-        if bblock.size:
-            p.n_bface, p.bbase = bblock.size // brg.BLOCK, b0
+        n_bf = len(bbits)
+        if n_bf:
+            p.n_bface, p.bbase = n_bf, b0
+        if zblock.size:
+            p.n_zface, p.zbase = zblock.size // brk.BLOCK, b0 + n_bf * brg.BLOCK
         p.dx, p.dt0, p.alpha, p.g = d.dx, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.rain = int(d.rain is not None)          # FV1 rainfall (ACC-matched); FV2/DG2 refuse it
         self.rain_area = float(d.valid.sum()) * d.dx * d.dx
+        self.gross_area = self.rain_area
+        if self.loss:
+            p.rain = 2                            # rain x each cell's share (kernels_fv.metal)
         if self.is_dg2:
             # the DG2 slope limiter: on by default (float32 rest stability), the deck's
             # 'nolimitslopes' or an explicit limiter=False turns it off.
@@ -186,6 +207,14 @@ class Engine:
                 v[k] += self.zref
             out.append(tuple(v))
         return out
+
+    def set_rain_factor(self, f):
+        """Each cell's share of the rain from now on (losses.py), the second grid of n2. The rain
+        the kernels add is then their depth x the sum of the valid cells' shares x dx^2."""
+        n = self.d.ny * self.d.nx
+        self.a["n2"][n:2 * n] = np.asarray(f, np.float32).ravel()
+        f32 = self.a["n2"][n:2 * n].reshape(self.d.ny, self.d.nx).astype(np.float64)
+        self.rain_area = float(f32[self.d.valid].sum()) * self.d.dx * self.d.dx
 
     def h2(self):
         if self.is_dg2:
@@ -247,7 +276,8 @@ class Engine:
                # sum into VOUT); the .mass Qout is the step's rate, so it takes half too (Boann
                # 8.11.0: it was the two-stage sum, twice the true rate)
                "qout": int(st[S_QOUT]) * MF_FIX * (0.5 if self.scheme in ("fv2", "dg2") else 1.0),
-               "vrain": _f(st, S_RAIND) * getattr(self, "rain_area", 0.0)}
+               "vrain": _f(st, S_RAIND) * getattr(self, "rain_area", 0.0),
+               "raind": _f(st, S_RAIND)}
         rmin, rmax, cmin, cmax = (int(st[k]) for k in (S_RMIN, S_RMAX, S_CMIN, S_CMAX))
         if out["steps"]:
             self.win = self._bbox(rmin, rmax, cmin, cmax) if rmin <= rmax \
@@ -271,6 +301,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         mfe.refuse_rain(deck, "FV2 / DG2")
         mfe.refuse_culverts(deck, "FV2 / DG2")
         mfe.refuse_bridges(deck, "FV2 / DG2")
+        mfe.refuse_breaklines(deck, "FV2 / DG2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
             be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
@@ -338,6 +369,11 @@ def _run(d, bk, progress, cancel, say, limiter=False):
     vol0 = volume()
     vin = vout = clip = vrain = 0.0
     qin = qout = 0.0
+    lo = d.losses if eng.loss else None
+    loss_tot = {"rain_gross": 0.0, "loss": 0.0, "t_next": 0.0}
+    if lo is not None:
+        rain_ts, rain_rate = d.rain
+        say("rainfall losses: {} (factors every {:g} s)".format(lo.method, lo.lossint))
     batches = 0
     t_start = time.time()
     last_prog = t_start
@@ -400,6 +436,11 @@ def _run(d, bk, progress, cancel, say, limiter=False):
              "steps", "min_dt", "last_dt", "mean_dt", "next_mass", "snap_k", "next_snap", "vol0",
              "vin", "vout", "clip", "vrain", "qin", "qout", "batches"))
         write_mass.last_err, write_mass.last_t = rs["last_err"], rs["last_t"]
+        if lo is not None and rs.get("losses"):
+            # the interval's factors as they were, so the resumed run is the uninterrupted one
+            lo.restore(rs["losses"]["state"])
+            loss_tot.update(rs["losses"]["tot"])
+            eng.set_rain_factor(lo.factor)
         mass_f.seek(0)
         mass_f.truncate()
         mass_f.write(logs.get("mass", ""))
@@ -422,7 +463,9 @@ def _run(d, bk, progress, cancel, say, limiter=False):
                         "next_snap": next_snap, "vol0": vol0, "vin": vin, "vout": vout,
                         "clip": clip, "vrain": vrain, "qin": qin, "qout": qout,
                         "batches": batches, "last_err": write_mass.last_err,
-                        "last_t": write_mass.last_t}, logs=logs, tracker=trk)
+                        "last_t": write_mass.last_t,
+                        "losses": {"state": lo.state(), "tot": loss_tot} if lo is not None
+                        else None}, logs=logs, tracker=trk)
 
     try:
         while t < sim - 1e-6:
@@ -437,6 +480,13 @@ def _run(d, bk, progress, cancel, say, limiter=False):
             t_event = min(sim, next_mass, next_snap if next_snap is not None else sim)
             if br is not None and br.next_u is not None:
                 t_event = min(t_event, br.next_u)
+            if lo is not None:
+                if t >= loss_tot["t_next"] - 1e-6:
+                    # a new loss interval: each cell's share of its rain
+                    t_next = min(lo.next_time(t), sim)
+                    eng.set_rain_factor(lo.plan(t, t_next, rain_ts, rain_rate))
+                    loss_tot["t_next"] = t_next
+                t_event = min(t_event, loss_tot["t_next"])
             cut = False      # the clip_end flag; NOT the clipped-volume total `clip`
             want = int(math.ceil((t_event - t) / max(mean_dt, 1e-3))) + 1
             n = max(1, min(BATCH_STEPS, want))
@@ -446,6 +496,10 @@ def _run(d, bk, progress, cancel, say, limiter=False):
                 vin += out["vin"] + out["vrain"]   # fold rain into injected (as the ACC engine does)
                 vout += out["vout"]
                 vrain += out["vrain"]
+                if lo is not None:
+                    lo.commit(out["raind"])
+                    loss_tot["rain_gross"] += out["raind"] * eng.gross_area
+                    loss_tot["loss"] += out["raind"] * eng.gross_area - out["vrain"]
                 clip += out["clip"]
                 steps += out["steps"]
                 min_dt = min(min_dt, out["min_dt"])
@@ -520,11 +574,20 @@ def _run(d, bk, progress, cancel, say, limiter=False):
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if br is not None:
         stats["breach"] = br.stats()
+    if lo is not None:
+        bl._write_asc(root + ".infil", np.where(valid, lo.lost, NODATA), xll, yll, dx, fmt="%.4f")
+        stats["rain_gross_m3"] = loss_tot["rain_gross"]
+        stats["loss_m3"] = loss_tot["loss"]
+        stats["losses"] = lo.summary()
     if eng.culverts:
         cv.write_series(root, eng.culverts, culvert_rows)
         stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, eng.d.bridge_settings, say)
+    if getattr(eng, "crest", None):
+        stats["breaklines"] = brk.summary(eng.crest, eng.d.z, eng.d.nx, eng.d.dx)
+        say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
+            "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
     if trk is not None:
         stats.update(trk.finish(root))
     say("Boann, shock-capturing ({}, {}): {} steps, {:.2f} h simulated in {:.1f} min; volume error {:.3g} m3 "

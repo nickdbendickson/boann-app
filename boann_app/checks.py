@@ -250,6 +250,29 @@ def run_checks(study):
     if c.get("bridges") and study.solver not in BRIDGE_SOLVERS:
         out.append(("stop", "Bridges run on the acc, fv and nit solvers; this study uses {}. "
                     "Pick another solver or accuracy setting.".format(study.solver)))
+    from .study import BREAKLINE_SOLVERS, QUADTREE_BRIDGE_SOLVERS, QUADTREE_SOLVERS
+    for b in c.get("breaklines", []):
+        if not all(xmin < x < xmax and ymin < y < ymax for x, y in b["pts"]):
+            out.append(("warn", "Breakline {}: part of it is outside the study area; that part "
+                        "is left out.".format(b["name"])))
+    if c.get("breaklines") and study.solver not in BREAKLINE_SOLVERS:
+        out.append(("stop", "Breaklines run on the acc and fv solvers; this study uses {}. "
+                    "Pick another solver or accuracy setting.".format(study.solver)))
+    elif c.get("breaklines"):
+        out.append(("ok", "{} breakline(s): their crests sit on the cell edges, so water crosses "
+                    "only above the crest.".format(len(c["breaklines"]))))
+    if study.quadtree:
+        if study.solver not in QUADTREE_SOLVERS:
+            out.append(("stop", "The quadtree grid runs the acc and fv solvers; this study uses "
+                        "{}. Pick acc or fv, or the uniform grid.".format(study.solver)))
+        elif c.get("bridges") and study.solver not in QUADTREE_BRIDGE_SOLVERS:
+            out.append(("stop", "Bridges are not on the quadtree fv solver yet. Use acc "
+                        "(Screen or Everyday) or the uniform grid for this study."))
+        else:
+            out.append(("ok", "Quadtree grid: bigger cells (up to 8x) where the ground varies "
+                        "less than {:g} m; channels, breaklines, inflows and culverts stay at the "
+                        "finest cell. The run-time guess below is for the uniform grid; use "
+                        "Preview grid for the real cell count.".format(c["mesh_tol"])))
     if c.get("culverts") or c.get("bridges"):
         out.append(("ok", "{} culvert(s) and {} bridge(s); the road or rail fill stays in the "
                     "DEM, so water that tops it is modelled as overland flow.".format(
@@ -280,8 +303,9 @@ def run_checks(study):
     ug = 3.0 if peak_q > 0 else 1.0
     dt = 0.7 * cell / (math.sqrt(G * hguess) + ug)
     steps = sim_h * 3600.0 / dt
-    rate = known_rate(study.solver)
-    est = cells * steps / (rate or GUESS_RATE.get(study.solver, 20e6))
+    key = study.engine_solver                  # quadtree runs are timed apart (fvq, accq)
+    rate = known_rate(key)
+    est = cells * steps / (rate or GUESS_RATE.get(key, GUESS_RATE.get(study.solver, 20e6)))
     summary["estimate_s"] = est
     out.append(("ok" if est < 4 * 3600 else "warn",
                 "Run time {}{}. Wet cells run faster than this guess; dry ones are skipped."
