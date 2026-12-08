@@ -103,10 +103,22 @@ class Deck:
             if "gaugefile" in par else []
         self.rain = bl._load("rainfall (.rain) file", bl.read_rain, path("rainfall")) \
             if "rainfall" in par else None
-        # rainfall losses (losses.py, Boann 11.2.0; FV1 only, as rain is)
-        self.losses = losses.from_par(par, wd, z.shape, self.valid)
-        if self.losses is not None and self.rain is None:
-            self.losses = None
+        # losses (losses.py, Boann 11.2.0 / 13.3.0; FV1 only, as rain is)
+        lo = self.losses = losses.from_par(par, wd, z.shape, self.valid)
+        if lo is not None:
+            if lo.melt is not None:
+                # the kernels add rain + potential melt; each cell's factor says what it gets
+                self.rain = lo.grid_series(self.rain)
+            elif self.rain is not None:
+                lo.grid_series(self.rain)
+            elif not lo.runon:
+                self.losses = lo = None
+            if lo is not None and lo.runon:
+                lo.set_runon_cells(self.h0)
+            if lo is not None and lo.returns and self.rain is None:
+                raise EngineError("return flow (return_frac) needs a rainfall file or snowmelt: "
+                                  "the grid then runs every cell, so the water that comes back "
+                                  "moves on")
         self.cfl = num("cfl", CFL_DEFAULT)
         self.theta = num("theta", 1.0)
         if not (0.0 < self.cfl <= 1.0 and 0.0 < self.theta <= 1.0):

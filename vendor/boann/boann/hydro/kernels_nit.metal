@@ -87,6 +87,7 @@ typedef NIT_REAL nreal;
 #define C_GLO 25          // bed-slope gate: drop weight 0 at or below this bed slope
 #define C_GHI 26          // ... and 1 at or above this one (Params.gate = 1)
 #define C_RAIND 27        // rainfall losses (Params.loss = 1): gross rain depth this batch (m)
+#define C_FLOOR 28        // 1: the slope rule's depth floor (nitfloor 1, 13.2.0); 0: off
 #define C_WORDS 32
 
 // per-cell reduction slots (red), summed / maxed row by row
@@ -224,6 +225,30 @@ inline nreal nit_drop_p(constant Params& p, device const nreal* cst, nreal eL, n
     if (p.gate != 0u && d > 0)
         d = d * nit_gate(fabs(zL - zR) / cst[C_DX], cst[C_GLO], cst[C_GHI]);
     return d;
+}
+
+// the face level under the run's face rule. With the depth floor on (`nitfloor 1`, 13.2.0, off by
+// default) the slope rule's drop is held so the face's depth over its mean sill stays at least the
+// upstream (higher-surface, L on a tie) cell's mean depth V / dx^2. The sills sit at the higher pixel
+// across the face, not at the face's own bed, so on a smooth slope the full drop takes about
+// dx_f S / 2 more off the face depth than the sheet is deep, and a thinner sheet never moves (5 % of
+// the rain left a 1 % plane at r 1). At r 1 the floor makes the slope rule the subedge rule exactly;
+// at r > 1 the drop still trims the depth a level pool concentrates at the face of a coarse cell.
+inline nreal nit_face_level(constant Params& p, device const nreal* cst, device const nreal* V,
+                            nreal eL, nreal eR, uint L, uint R, device const nreal* zb,
+                            device const nreal* sill, uint r, nreal dx) {
+    nreal top = (eL > eR) ? eL : eR;
+    nreal d = nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+    if (d > 0 && cst[C_FLOOR] > 0) {
+        nreal sm = 0;
+        for (uint k = 0; k < r; ++k) sm += sill[k];
+        sm = sm / (nreal)r;
+        nreal hu = V[(eL >= eR) ? L : R] / (dx * dx);
+        nreal dm = top - (sm + hu);
+        if (dm < 0) dm = 0;
+        if (d > dm) d = dm;
+    }
+    return top - d;
 }
 
 struct NitFace { nreal A, h, K; };
@@ -675,7 +700,7 @@ kernel void k_faces_nit(MF_ARGS_NIT) {
             if (ok[L] != 0 && ok[R] != 0) {
                 nreal eL = eta[L], eR = eta[R];
                 nreal top = (eL > eR) ? eL : eR;
-                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                nreal ef = nit_face_level(p, cst, V, eL, eR, L, R, zb, sill, r, dx);
                 NitFace f = nit_face_p(p, sill, ef, dxf, dx);
                 nreal S = (eR - eL) / dx;
                 nreal n = (nreal)0.5 * (nf[L] + nf[R]);
@@ -716,7 +741,7 @@ kernel void k_faces_nit(MF_ARGS_NIT) {
             if (ok[L] != 0 && ok[R] != 0) {
                 nreal eL = eta[L], eR = eta[R];
                 nreal top = (eL > eR) ? eL : eR;
-                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                nreal ef = nit_face_level(p, cst, V, eL, eR, L, R, zb, sill, r, dx);
                 NitFace f = nit_face_p(p, sill, ef, dxf, dx);
                 nreal S = (eR - eL) / dx;
                 nreal n = (nreal)0.5 * (nf[L] + nf[R]);
@@ -943,7 +968,7 @@ kernel void k_track_nit(MF_ARGS_NIT) {
                 uint L = hi ? c : o, R = hi ? o : c;
                 nreal eL = eta[L], eR = eta[R];
                 nreal top = (eL > eR) ? eL : eR;
-                nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * L + 1u], zb[2u * R + 1u]);
+                nreal ef = nit_face_level(p, cst, V, eL, eR, L, R, zb, sill, r, dx);
                 v = nit_speed(q, nit_face_p(p, sill, ef, dxf, dx));
             }
         }
@@ -962,7 +987,7 @@ kernel void k_track_nit(MF_ARGS_NIT) {
         device const nreal* sill = (xa ? sx : sy) + (size_t)fi * p.sw;
         nreal eL = ec, eR = eta[o];
         nreal top = (eL > eR) ? eL : eR;
-        nreal ef = top - nit_drop_p(p, cst, eL, eR, zb[2u * c + 1u], zb[2u * o + 1u]);
+        nreal ef = nit_face_level(p, cst, V, eL, eR, c, o, zb, sill, r, dx);
         NitFace f = nit_face_p(p, sill, ef, dxf, dx);
         if (f.h > (nreal)NIT_H_DRY) {
             nreal aL = nit_area(sc, p.m, asub, top);

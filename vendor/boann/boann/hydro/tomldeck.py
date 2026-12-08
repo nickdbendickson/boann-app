@@ -53,7 +53,7 @@ writes that .par so it can be read or kept.
     limitslopes = true           # any other key is a .par word: true writes the bare word,
     facerule = "slope"           # false leaves it out, a value writes "word value"
 
-    [losses]                     # rainfall losses (losses.py, Boann 11.2.0); off when absent
+    [losses]                     # losses (losses.py, Boann 11.2.0 / 13.3.0); off when absent
     method = "scs"               # losses: scs (curve number) or greenampt
     interval = 60.0              # lossint, s
     cn = 75                      # cn (one value) ...
@@ -63,6 +63,20 @@ writes that .par so it can be read or kept.
     psi = 110.1                  # ga_psi, mm (or psi_file -> ga_psifile)
     dtheta = 0.3                 # ga_dtheta (or dtheta_file -> ga_dthetafile)
     f0 = 0.0                     # ga_f0, mm infiltrated at the start
+    runon = true                 # runon: standing water soaks in too (greenampt; 13.3.0)
+    dry_hours = 6                # scs_dry_h: a cell dry this long starts a new storm
+    recovery_hours = 24          # ga_recover_h: e-folding hours of the soil's recovery
+    frozen = "limited"           # frozen: restricted, limited or unlimited
+    frozen_cap = 10              # frozen_cap, mm (or frozen_cap_file -> frozen_capfile)
+    frozen_until = 12            # frozen_until, hours from the start
+    snowmelt_file = "melt.rain"  # snowmelt: melt-rate series, mm/h ...
+    snow_temp_file = "t.txt"     # ... or snow_tempfile: air temperature, deg C, with
+    ddf = 3.0                    # snow_ddf, mm per deg C per day, and tbase -> snow_tbase
+    swe = 40                     # swe, mm on the ground (or swe_file -> swefile)
+    return_frac = 0.3            # return_frac: share of the soaked-in water that comes back
+                                 # (or return_frac_file -> return_fracfile; 13.3.0)
+    return_hours = 12            # return_k_h: the store's time constant, hours
+
     [mesh]                       # Boann 12.2.0: the quadtree (qtbuild.py); kind = "uniform" is the default
     kind = "quadtree"            # runs FV1 on the quadtree (solver fvq; name "fv" or none), or
                                  # ACC with name "acc" (solver accq, Boann 12.3.0)
@@ -99,7 +113,10 @@ PATHS = {("domain", "dem"): "DEMfile", ("domain", "roughness_file"): "manningfil
          ("output", "pointfile"): "pointfile", ("output", "flowlines"): "flowlines",
          ("output", "restartfile"): "restartfile", ("losses", "cn_file"): "cnfile",
          ("losses", "ks_file"): "ga_ksfile", ("losses", "psi_file"): "ga_psifile",
-         ("losses", "dtheta_file"): "ga_dthetafile", ("mesh", "refine_areas"): "qt_areas",
+         ("losses", "dtheta_file"): "ga_dthetafile", ("losses", "frozen_cap_file"): "frozen_capfile",
+         ("losses", "snowmelt_file"): "snowmelt", ("losses", "snow_temp_file"): "snow_tempfile",
+         ("losses", "swe_file"): "swefile", ("losses", "return_frac_file"): "return_fracfile",
+         ("mesh", "refine_areas"): "qt_areas",
          ("mesh", "block_map"): "qt_blockmap", ("mesh", "levels"): "qt_levels"}
 NUMBERS = {("domain", "roughness"): "fpfric", ("domain", "arrival_depth"): "inittm_depth",
            ("time", "sim_time"): "sim_time", ("time", "initial_tstep"): "initial_tstep",
@@ -109,14 +126,19 @@ NUMBERS = {("domain", "roughness"): "fpfric", ("domain", "arrival_depth"): "init
            ("losses", "interval"): "lossint", ("losses", "cn"): "cn",
            ("losses", "lambda"): "scs_lambda", ("losses", "ks"): "ga_ks",
            ("losses", "psi"): "ga_psi", ("losses", "dtheta"): "ga_dtheta",
-           ("losses", "f0"): "ga_f0",
+           ("losses", "f0"): "ga_f0", ("losses", "dry_hours"): "scs_dry_h",
+           ("losses", "recovery_hours"): "ga_recover_h", ("losses", "frozen_cap"): "frozen_cap",
+           ("losses", "frozen_until"): "frozen_until", ("losses", "ddf"): "snow_ddf",
+           ("losses", "tbase"): "snow_tbase", ("losses", "swe"): "swe",
+           ("losses", "return_frac"): "return_frac", ("losses", "return_hours"): "return_k_h",
            ("mesh", "finest"): "qt_finest", ("mesh", "coarsest"): "qt_coarsest",
            ("mesh", "tol"): "qt_tol", ("mesh", "tile"): "qt_tile",
            ("mesh", "channel_km2"): "qt_channel_km2", ("mesh", "channel_buffer"): "qt_channel_buffer",
            ("mesh", "line_buffer"): "qt_line_buffer", ("mesh", "point_radius"): "qt_point_radius"}
 WORDS = {("output", "dirroot"): "dirroot", ("output", "resroot"): "resroot",
-         ("losses", "method"): "losses"}
-FLAGS = {("sources", "physicalinflow"): "physicalinflow", ("mesh", "refine_channels"): "qt_channels"}
+         ("losses", "method"): "losses", ("losses", "frozen"): "frozen"}
+FLAGS = {("sources", "physicalinflow"): "physicalinflow", ("losses", "runon"): "runon",
+         ("mesh", "refine_channels"): "qt_channels"}
 KEPT = {("domain", "crs"), ("domain", "dx_fine"), ("output", "arrival_depths"),
         ("output", "outputs"), ("output", "extent_depths"), ("output", "arrival_bands")}
 SPECIAL = {("domain", "dem_fine"), ("domain", "r"), ("solver", "name"), ("solver", "backend"),
