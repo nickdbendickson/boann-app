@@ -335,13 +335,15 @@ def loss_checks(c, q, solver, src):
     from .study import LOSS_SOLVERS
     out = []
     level = engine.losses_level()
-    extra = q["runon"] or q["frozen"] or q["melt"] or q["recovery_hours"]
+    extra = (q["runon"] or q["frozen"] or q["melt"] or q["recovery_hours"]
+             or q.get("return_frac"))
     if level == 0:
         return [("stop", "This copy of Boann has no losses (they need Boann 11.2.0 or newer): "
                  "turn the losses off or update the app.")]
     if extra and level < 2:
-        out.append(("stop", "Ponded water soaking in, frozen ground, snowmelt and soil recovery "
-                    "need Boann 13.2.0 or newer; this copy only has the rain losses."))
+        out.append(("stop", "Ponded water soaking in, frozen ground, snowmelt, soil recovery "
+                    "and return flow need Boann 13.3.0 or newer; this copy only has the rain "
+                    "losses."))
     if solver not in LOSS_SOLVERS:
         out.append(("stop", "Losses run on acc, fv and nit; pick one of those (now {})."
                     .format(solver)))
@@ -372,6 +374,15 @@ def loss_checks(c, q, solver, src):
     elif q["method"] == "greenampt":
         out.append(("ok", "Losses: Green-Ampt, {} at {:.0%} wetness{}.".format(
             q["texture"], q["saturation"], "; ponded water soaks in" if q["runon"] else "")))
+    if q.get("return_frac"):
+        if not q.get("return_hours"):
+            out.append(("stop", "Return flow: give the time it takes to come back (hours)."))
+        elif q["method"] == "none" and not q["frozen"]:
+            out.append(("stop", "Return flow gives back water that soaked in: pick a losses "
+                        "method (curve number or Green-Ampt) or frozen ground."))
+        else:
+            out.append(("ok", "Return flow: {:.0%} of the soaked-in water comes back over about "
+                        "{:g} h.".format(q["return_frac"], q["return_hours"])))
     if q["melt"] and q["swe"] is None:
         out.append(("warn", "Snowmelt with no snow water equivalent (SWE) melts for as long as "
                     "the series says; give the SWE on the ground to stop it when the snow is "

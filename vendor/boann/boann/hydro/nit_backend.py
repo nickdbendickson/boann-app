@@ -29,7 +29,7 @@ NIT_KERNELS = ("k_begin_nit", "k_faces_nit", "k_limit_nit", "k_scale_nit", "k_co
 # cst slots, red / mx widths (kernels_nit.metal)
 C = dict(T=0, TEND=1, DT=2, DTMAX=3, ALPHA=4, DX=5, DXF=6, ASUB=7, ARR=8, WSIG=9, RATE=10,
          STEPS=11, MINDT=12, LASTDT=13, VIN=14, VOUT=15, VRAIN=16, VCLIP=17, RAIN=18, QIN=19,
-         HMAX=20, VMAX=21, TNEXT=22, EPS=23, THMIN=24, GLO=25, GHI=26, RAIND=27)
+         HMAX=20, VMAX=21, TNEXT=22, EPS=23, THMIN=24, GLO=25, GHI=26, RAIND=27, FLOOR=28)
 C_WORDS = 32
 NR = 9
 NM = 5

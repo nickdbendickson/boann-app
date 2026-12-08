@@ -105,7 +105,7 @@ class Model:
 
     def __init__(self, tables, ok, n, series=(), points=(), ekind=None, elev=None, eser=None,
                  rain=None, face_rule="slope", cfl=0.7, dt_max=10.0, eta0=None, theta_min=0.0,
-                 slope_gate=None):
+                 slope_gate=None, depth_floor=False):
         t = self.t = tables
         if face_rule not in FACE_RULES:
             raise ValueError("face rule must be one of {}".format(FACE_RULES))
@@ -113,6 +113,7 @@ class Model:
         self.theta_min = float(theta_min)
         self.gate = None if (slope_gate is None or face_rule != "slope") else \
             (float(slope_gate[0]), float(slope_gate[1]))
+        self.floor = bool(depth_floor) and face_rule == "slope"
         self.ny, self.nx = t.nyc, t.nxc
         ny, nx = self.ny, self.nx
         self.ok = np.asarray(ok, bool)
@@ -151,19 +152,32 @@ class Model:
             d = d * gate_weight(np.abs(zL - zR) / self.t.dx, *self.gate)
         return d
 
+    def _floor(self, d, eL, eR, VL, VR, sill, top):
+        """With the depth floor on (nitfloor 1, 13.2.0): the drop held so the face's depth over its
+        mean sill stays at least the upstream (higher-surface, L on a tie) cell's mean depth
+        V / dx^2 (kernels_nit.metal nit_face_level). Off: d unchanged."""
+        if not self.floor:
+            return d
+        sm = np.cumsum(sill, axis=-1)[..., -1] / sill.shape[-1]
+        hu = np.where(eL >= eR, VL, VR) / (self.t.dx * self.t.dx)
+        dm = np.maximum(top - (sm + hu), 0.0)
+        return np.where((d > 0.0) & (d > dm), dm, d)
+
     def _inner_x(self, eta):
         """(face (A, h, K), wet top level max(eL, eR)) on the inner x faces 1..nx-1."""
         t = self.t
         eL, eR = eta[:, :-1], eta[:, 1:]
         top = np.maximum(eL, eR)
-        ef = top - self._drop(eL, eR, t.zmean[:, :-1], t.zmean[:, 1:])
+        drop = self._drop(eL, eR, t.zmean[:, :-1], t.zmean[:, 1:])
+        ef = top - self._floor(drop, eL, eR, self.V[:, :-1], self.V[:, 1:], t.sx[:, 1:-1, :], top)
         return self._face(ef, t.sx[:, 1:-1, :], None if t.cx is None else t.cx[:, 1:-1, :]), top
 
     def _inner_y(self, eta):
         t = self.t
         eL, eR = eta[:-1, :], eta[1:, :]
         top = np.maximum(eL, eR)
-        ef = top - self._drop(eL, eR, t.zmean[:-1, :], t.zmean[1:, :])
+        drop = self._drop(eL, eR, t.zmean[:-1, :], t.zmean[1:, :])
+        ef = top - self._floor(drop, eL, eR, self.V[:-1, :], self.V[1:, :], t.sy[1:-1, :, :], top)
         return self._face(ef, t.sy[1:-1, :, :], None if t.cy is None else t.cy[1:-1, :, :]), top
 
     def _face(self, ef, sill, lad):

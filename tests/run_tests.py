@@ -271,13 +271,22 @@ class StudyTests(unittest.TestCase):
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "greenampt", "runon": True}})
             f, _ = checks.run_checks(s)
-            self.assertTrue(any("13.2.0" in t for t in checks.blocking(f)), f)
+            self.assertTrue(any("13.3.0" in t for t in checks.blocking(f)), f)
             engine.losses_level = lambda: 2
             f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "scs", "runon": True}})
             f, _ = checks.run_checks(s)
             self.assertTrue(any("Green-Ampt" in t for t in checks.blocking(f)), f)
+            s.update({"losses": {"method": "scs", "return_frac": 0.3}})
+            f, _ = checks.run_checks(s)
+            self.assertTrue(any("time it takes" in t for t in checks.blocking(f)), f)
+            s.update({"losses": {"method": "none", "melt": [[0, 5], [1, 5]], "return_frac": 0.3,
+                                 "return_hours": 6}})
+            f, _ = checks.run_checks(s)
+            self.assertTrue(any("gives back water" in t for t in checks.blocking(f)), f)
+            self.assertRaises(StudyError, s.update, {"losses": {"method": "scs",
+                                                                "return_frac": 1.5}})
             s.update({"losses": {"method": "none", "frozen": "limited"}})
             f, _ = checks.run_checks(s)
             self.assertTrue(any("how much water" in t for t in checks.blocking(f)), f)
@@ -484,9 +493,9 @@ class EngineTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-    @unittest.skipUnless(engine.losses_level() >= 2, "this Boann has no 13.2.0 losses")
+    @unittest.skipUnless(engine.losses_level() >= 2, "this Boann has no 13.3.0 losses")
     def test_losses_run_soak_up_rain(self):
-        """Boann 13.2.0: rain with Green-Ampt losses (ponded water soaking in) and snowmelt on
+        """Boann 13.3.0: rain with Green-Ampt losses (ponded water soaking in), return flow and snowmelt on
         the valley: the case has a [losses] table with Boann's own soil grids, the run loses
         water and its volume check closes."""
         tmp = tempfile.mkdtemp()
@@ -499,13 +508,15 @@ class EngineTests(unittest.TestCase):
                       "rain": [[0, 40], [0.5, 40], [0.51, 0]],
                       "losses": {"method": "greenampt", "texture": "silt loam",
                                  "saturation": 0.2, "runon": True,
-                                 "melt": [[0, 4], [1, 4]], "swe": 2}})
+                                 "melt": [[0, 4], [1, 4]], "swe": 2,
+                                 "return_frac": 0.5, "return_hours": 0.25}})
             f, summary = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
             case = s.write_model()
             text = open(case).read()
             for w in ("[losses]", 'method = "greenampt"', 'ks_file = "ga_ks.asc"', "runon = true",
-                      'snowmelt_file = "melt.rain"', "swe = 2.0"):
+                      'snowmelt_file = "melt.rain"', "swe = 2.0", "return_frac = 0.5",
+                      "return_hours = 0.25"):
                 self.assertIn(w, text)
             for n in ("ga_ks.asc", "ga_psi.asc", "ga_dtheta.asc", "melt.rain"):
                 self.assertTrue(os.path.isfile(os.path.join(s.model, n)), n)
@@ -520,6 +531,7 @@ class EngineTests(unittest.TestCase):
             self.assertGreater(lo["loss_m3"], 0.0)
             self.assertGreater(lo["runon_m3"], 0.0)
             self.assertGreater(lo["melt_m3"], 0.0)
+            self.assertGreater(lo["mean_return_depth_m"], 0.0)
             self.assertLess(abs(rec["mass_balance"]["error_m3"]), 1e-3 * lo["rain_gross_m3"])
             self.assertTrue(os.path.isfile(os.path.join(s.model, "results",
                                                         "run_infiltrated_depth.tif")))
