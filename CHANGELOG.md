@@ -1,8 +1,14 @@
 # Changelog
 
+## 0.6.1
+
+- BOANN.lock pins boann 30dbdf3: the boann repo's history was rewritten (commit authors), so
+  every commit hash changed. The files are the same (13.3.0 tree 419fc58), so nothing else
+  moves. Older hashes in this changelog are updated to the new history.
+
 ## 0.6.0
 
-- Boann 13.3.0 (boann repo 3e283a0, an export of DWR_Plugins main 84b9a71), was 13.1.0. Ponded
+- Boann 13.3.0 (boann repo 30dbdf3, an export of DWR_Plugins main 84b9a71), was 13.1.0. Ponded
   water soaking in, frozen ground, snowmelt and soil recovery in the Losses box now work in the
   bundled Boann (they were greyed out). Boann 13.2.0's `nitfloor` (NIT, off) comes along but the
   app does not set it.
@@ -32,7 +38,7 @@
 
 ## 0.4.0
 
-- Boann 13.1.0 (boann repo 307e287, an export of DWR_Plugins main eafc149), was 11.0.0. It
+- Boann 13.1.0 (boann repo 982a890, an export of DWR_Plugins main eafc149), was 11.0.0. It
   brings the quadtree solvers, breaklines, the thin rain sheet fix (13.0.0), NIT conveyance
   ladders, rainfall losses (off unless set) and the metre units check.
 - The app no longer works out the rain total itself: Boann's mass CSV now counts rain right.
@@ -55,7 +61,7 @@
 
 ## 0.3.0
 
-- Boann 11.0.0 (boann repo 7c24c1f, an export of DWR_Plugins main 7391759), was 10.9.0.
+- Boann 11.0.0 (boann repo 5307d4f, an export of DWR_Plugins main 7391759), was 10.9.0.
 - Bridges now run on fv and nit as well as acc, so the Final setting (fv) takes bridges. Boann
   11.0 drives bridge pressure flow and the deck weir from the upstream energy level, which
   matches an independent 1-D bridge model within about 1 cm on its test channel.
