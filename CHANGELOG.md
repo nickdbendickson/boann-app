@@ -13,6 +13,11 @@
 - QGIS plugin: a breaklines layer (crest_z field), a quadtree option and tolerance, in the dock
   and in "Run a flood study".
 - Run times are kept apart for the quadtree solvers (fvq, accq).
+- The PDF report's maps (peak depth, arrival, hazard class) sit on the USGS topo or aerial
+  basemap, the one picked on the map (or none). The USGS service draws it in the DEM's own
+  coordinate system and the PDF takes its PNG as is (no image decoder in the app); offline or
+  outside the US the maps keep the terrain shading. The PDF writer also takes pictures with
+  transparency.
 
 ## 0.3.0
 

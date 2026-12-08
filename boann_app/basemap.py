@@ -325,6 +325,82 @@ def tiles_for(proj, bounds, metres_per_pixel, unit_m=1.0, max_tiles=150):
 
 _fetch_lock = threading.Semaphore(6)
 
+# the same services' export: one picture of a box, drawn by the server in the DEM's own
+# coordinate system (so the app needs no image decoder and no reprojection of its own)
+EXPORT = "https://basemap.nationalmap.gov/arcgis/rest/services/{}/MapServer/export"
+EXPORT_SERVICE = {"topo": "USGSTopo", "imagery": "USGSImageryOnly"}
+EXPORT_MAX = 4000                 # pixels a side the services draw
+
+
+def png_info(data):
+    """(width, height, bit depth, colour type, interlace) of PNG bytes, or None."""
+    if not data or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    import struct
+    w, h, bd, ct, _cm, _fm, il = struct.unpack(">IIBBBBB", data[16:29])
+    return w, h, bd, ct, il
+
+
+def png_idat(data):
+    """The PNG's image data (its IDAT chunks joined): a zlib stream with PNG row filters, which
+    a PDF reads as is (FlateDecode with /Predictor 15)."""
+    import struct
+    out, i = bytearray(), 8
+    while i + 8 <= len(data):
+        n = struct.unpack(">I", data[i:i + 4])[0]
+        tag = data[i + 4:i + 8]
+        if tag == b"IDAT":
+            out += data[i + 8:i + 8 + n]
+        if tag == b"IEND":
+            break
+        i += 12 + n
+    return bytes(out)
+
+
+def export_image(source, bounds, width, height, epsg=None, wkt=None, timeout=60):
+    """PNG bytes (8-bit RGB, not interlaced) of the basemap over bounds (xmin, ymin, xmax, ymax
+    in the DEM's coordinates), width x height pixels, drawn in the DEM's coordinate system; None
+    when it cannot be had (offline, outside the US, no coordinate system)."""
+    import hashlib
+    import json
+    import urllib.parse
+    if source not in EXPORT_SERVICE or not (epsg or wkt):
+        return None
+    width, height = int(width), int(height)
+    if not (1 <= width <= EXPORT_MAX and 1 <= height <= EXPORT_MAX):
+        return None
+    sr = str(int(epsg)) if epsg else json.dumps({"wkt": wkt})
+    q = urllib.parse.urlencode({
+        "bbox": ",".join("{:.3f}".format(v) for v in bounds), "bboxSR": sr, "imageSR": sr,
+        "size": "{},{}".format(width, height), "format": "png24", "transparent": "false",
+        "f": "image"})
+    url = EXPORT.format(EXPORT_SERVICE[source]) + "?" + q
+    path = os.path.join(os.path.dirname(tile_cache()), "exports",
+                        hashlib.sha256(url.encode()).hexdigest()[:32] + ".png")
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            data = f.read()
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "boann-app/" + APP_VERSION})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if r.status != 200:
+                    return None
+                data = r.read(64 << 20)
+        except (OSError, ValueError):
+            return None
+    info = png_info(data)
+    if info is None or info[:2] != (width, height) or info[2] != 8 or info[3] != 2 or info[4]:
+        return None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".part", "wb") as f:
+            f.write(data)
+        os.replace(path + ".part", path)
+    except OSError:
+        pass
+    return data
+
 
 def tile_cache():
     return os.path.join(os.path.expanduser("~"), ".boann-app", "tiles")

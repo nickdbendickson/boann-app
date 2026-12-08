@@ -731,6 +731,7 @@ $("zoomFit").onclick = fit;
 // ------------------------------------------------------------------ basemap
 $("basemapSel").value = S.base.src;
 $("basemapSel").onchange = () => { S.base.src = $("basemapSel").value; localStorage.setItem("boann.basemap", S.base.src);
+  if (S.cur) change({ report_basemap: S.base.src || "none" }, true);   // the report's maps use the same
   S.base.key = ""; S.base.tiles = []; draw(); };
 let baseTimer = null;
 function wantTiles() {

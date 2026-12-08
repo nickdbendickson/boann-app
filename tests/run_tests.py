@@ -123,6 +123,34 @@ class RasterTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
 
 
+class PdfTests(unittest.TestCase):
+    def test_png_and_alpha_images(self):
+        """A basemap PNG goes into the PDF as is (PNG predictors) and a result with alpha gets
+        a soft mask."""
+        import struct
+        import zlib
+        from boann_app.pdf import Document
+        w, h = 7, 5
+        rows = b"".join(b"\x00" + bytes([(r * 30 + c) % 256 for c in range(w * 3)])
+                        for r in range(h))
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        self.assertEqual(basemap.png_info(png), (w, h, 8, 2, 0))
+        self.assertEqual(zlib.decompress(basemap.png_idat(png)), rows)
+        doc = Document()
+        p = doc.page()
+        p.image(png, 10, 10, 70, 50)
+        p.image(np.zeros((h, w, 4), np.uint8), 10, 10, 70, 50)
+        pdf = doc.bytes()
+        self.assertIn(b"/Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 7", pdf)
+        self.assertIn(b"/SMask", pdf)
+        self.assertTrue(pdf.rstrip().endswith(b"%%EOF"))
+
+
 class BasemapTests(unittest.TestCase):
     # (EPSG, x, y) of lon -100.7, lat 47.1 (NAD83), from GDAL's gdaltransform
     KNOWN = ((26914, 370999.2216, 5217678.9592), (2265, 1918687.5794, 36541.9477),
@@ -567,6 +595,13 @@ class EngineTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("BOANN_APP_NET"), "set BOANN_APP_NET=1 to test the USGS "
                      "3DEP and NLCD downloads")
 class NetTests(unittest.TestCase):
+    def test_basemap_export(self):
+        """The USGS topo drawn in UTM 14N by the service: an 8-bit RGB PNG of the size asked."""
+        png = basemap.export_image("topo", (600000, 5200000, 601920, 5201200), 480, 300,
+                                   epsg=26914)
+        self.assertIsNotNone(png)
+        self.assertEqual(basemap.png_info(png), (480, 300, 8, 2, 0))
+
     def test_3dep_and_nlcd(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -646,7 +681,7 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
+    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

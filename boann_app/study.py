@@ -58,7 +58,8 @@ DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday"
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
             "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
             "watershed": None, "culverts": [], "bridges": [], "dem_source": None,
-            "breaklines": [], "mesh": "uniform", "mesh_tol": 0.10, "mesh_preview": None}
+            "breaklines": [], "mesh": "uniform", "mesh_tol": 0.10, "mesh_preview": None,
+            "report_basemap": "topo"}
 # a change to any of these makes the last grid preview stale
 MESH_INPUTS = ("dem", "area", "preset", "cell", "mesh", "mesh_tol", "breaklines", "inflows",
                "culverts", "bridges", "gauges", "z_units")
@@ -248,6 +249,8 @@ class Study(object):
             d["crest_z"] = None if v in (None, "") else _number(v, "breakline crest")
             lines.append(d)
         c["breaklines"] = lines
+        if c["report_basemap"] not in ("topo", "imagery", "none"):
+            raise StudyError("the report's basemap is topo, imagery or none")
         if c["mesh"] not in ("uniform", "quadtree"):
             raise StudyError("the grid is uniform or quadtree")
         c["mesh_tol"] = _number(c["mesh_tol"], "mesh_tol")
