@@ -123,6 +123,27 @@ def call(*args, timeout=120):
     return p.returncode, p.stdout, p.stderr
 
 
+def mesh_preview(case, timeout=900):
+    """`boann mesh` on the case: builds the quadtree, writes its block map (results/run_blocks
+    .asc/.tif/.geojson) and returns {cells, fine_cells, reduction, by_size: {m: count}}."""
+    rc, so, se = call("mesh", case, timeout=timeout)
+    if rc != 0:
+        raise RuntimeError((se or so or "boann mesh failed").strip().splitlines()[-1])
+    out = {}
+    m = re.search(r"Quadtree: ([\d,]+) cells for ([\d,]+) fine cells \(([\d.]+)x fewer\)", so)
+    if m:
+        out["cells"] = int(m.group(1).replace(",", ""))
+        out["fine_cells"] = int(m.group(2).replace(",", ""))
+        out["reduction"] = float(m.group(3))
+    m = re.search(r"cells by side: (.*)", so)
+    if m:
+        out["by_size"] = {k: int(v.replace(",", "")) for k, v in
+                          re.findall(r"([\d.]+ m): ([\d,]+)", m.group(1))}
+    if "cells" not in out:
+        raise RuntimeError("boann mesh said nothing about the grid: " + so[-300:])
+    return out
+
+
 def info():
     """Boann's version, solvers and the device a run would use."""
     out = {"pinned": None, "solvers": solvers(), "losses": losses_level()}

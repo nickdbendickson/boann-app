@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0
+## 0.5.0
 
 - Losses: the ground can soak up part of the rain (Water step, "Losses"). Curve number (one
   value, or from NLCD land cover with a soil group A-D through Boann's TR-55 table) or
@@ -14,8 +14,33 @@
   Snowmelt alone counts as water in the model.
 - The PDF report lists the losses and the volume soaked up; the run record keeps Boann's losses
   totals; the infiltrated depth comes out as run_infiltrated_depth.tif (Boann 13.2.0).
-- The bundled Boann is still 11.0.0 (no losses yet): the Losses box is greyed out until the
-  app is re-vendored on Boann 13.2.0, or runs with BOANN_HOME set to a newer clone.
+- The bundled Boann (13.1.0) has the rain losses (curve number, Green-Ampt); run-on, frozen
+  ground, snowmelt and recovery are greyed out until the app is re-vendored on Boann 13.2.0, or
+  runs with BOANN_HOME set to a newer clone. Losses run on the uniform grid only: the checks stop
+  losses on the quadtree (Boann's quadtree engines refuse them).
+
+## 0.4.0
+
+- Boann 13.1.0 (boann repo 307e287, an export of DWR_Plugins main eafc149), was 11.0.0. It
+  brings the quadtree solvers, breaklines, the thin rain sheet fix (13.0.0), NIT conveyance
+  ladders, rainfall losses (off unless set) and the metre units check.
+- The app no longer works out the rain total itself: Boann's mass CSV now counts rain right.
+- Boann 13 refuses a feet coordinate system. A feet DEM still runs as a metre copy; the case
+  carries no crs then, and the app tags the result GeoTIFFs with the DEM's EPSG afterwards.
+- Quadtree grid (Area and accuracy > Grid): bigger cells where the ground is flat, at a 10, 25
+  or 50 cm tolerance; acc runs as accq and fv as fvq. Preview grid builds it with `boann mesh`
+  and shows the cell sizes on the map and the cell count. Checks stop quadtree runs on other
+  solvers and bridges on the quadtree fv.
+- Breaklines (Structures and breaklines): draw road and rail fills, levees and dam crests; crest
+  typed or read from the source DEM across the line. acc and fv, uniform or quadtree.
+- QGIS plugin: a breaklines layer (crest_z field), a quadtree option and tolerance, in the dock
+  and in "Run a flood study".
+- Run times are kept apart for the quadtree solvers (fvq, accq).
+- The PDF report's maps (peak depth, arrival, hazard class) sit on the USGS topo or aerial
+  basemap, the one picked on the map (or none). The USGS service draws it in the DEM's own
+  coordinate system and the PDF takes its PNG as is (no image decoder in the app); offline or
+  outside the US the maps keep the terrain shading. The PDF writer also takes pictures with
+  transparency.
 
 ## 0.3.0
 

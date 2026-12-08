@@ -29,7 +29,7 @@ NIT_KERNELS = ("k_begin_nit", "k_faces_nit", "k_limit_nit", "k_scale_nit", "k_co
 # cst slots, red / mx widths (kernels_nit.metal)
 C = dict(T=0, TEND=1, DT=2, DTMAX=3, ALPHA=4, DX=5, DXF=6, ASUB=7, ARR=8, WSIG=9, RATE=10,
          STEPS=11, MINDT=12, LASTDT=13, VIN=14, VOUT=15, VRAIN=16, VCLIP=17, RAIN=18, QIN=19,
-         HMAX=20, VMAX=21, TNEXT=22, EPS=23, THMIN=24, GLO=25, GHI=26)
+         HMAX=20, VMAX=21, TNEXT=22, EPS=23, THMIN=24, GLO=25, GHI=26, RAIND=27)
 C_WORDS = 32
 NR = 9
 NM = 5
@@ -41,20 +41,28 @@ class NitParams(ctypes.Structure):
     buffer (in the kernels' precision), so this struct is the same for float and double builds."""
     _fields_ = [(n, ctypes.c_uint32) for n in (
         "nx", "ny", "r", "m", "n_p", "n_series", "rain1", "rule", "gate", "theta", "n_culv", "cblk",
-        "n_bface", "bbase")]
+        "n_bface", "bbase", "loss", "nlev", "sw")]
 
 
-def layout(ny, nx, r, n_p, n_series, n_values, real=np.float64):
+def face_words(r, nlev=0):
+    """Words per face in sx / sy: the r sills, then (13.1.0) the 2 nlev + 2 ladder words when the
+    run has conveyance ladders (nit_tables.conv_ladders)."""
+    return int(r) + (2 * int(nlev) + 2 if nlev else 0)
+
+
+def layout(ny, nx, r, n_p, n_series, n_values, real=np.float64, loss=False, nlev=0):
     """[(name, dtype, count)] in the order of kernels_nit.metal's buffer indices 0..29 (Params at
     30). qo (10.5.0) holds each face's discharge at the end of the last step, x faces then y faces,
-    for the theta blend. real is the kernels' nreal: float64 for the CPU build, float32 for Metal."""
+    for the theta blend. real is the kernels' nreal: float64 for the CPU build, float32 for Metal.
+    nlev > 0 (13.1.0) widens each face in sx / sy by its conveyance ladder (face_words)."""
     cells = ny * nx
     m = r * r
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     ne = 2 * (nx + ny)
     f, u = real, np.uint32
-    return [("s", f, cells * m), ("sx", f, xf * r), ("sy", f, yf * r), ("zb", f, 2 * cells),
-            ("nf", f, cells), ("V", f, cells), ("eta", f, cells), ("qx", f, xf), ("qy", f, yf),
+    sw = face_words(r, nlev)
+    return [("s", f, cells * m), ("sx", f, xf * sw), ("sy", f, yf * sw), ("zb", f, 2 * cells),
+            ("nf", f, cells * (2 if loss else 1)), ("V", f, cells), ("eta", f, cells), ("qx", f, xf), ("qy", f, yf),
             ("lim", f, cells), ("ok", np.uint8, cells), ("src", f, cells), ("ekind", u, ne),
             ("elev", f, ne), ("eser", u, ne), ("pcell", u, n_p), ("pkind", u, n_p),
             ("pser", u, n_p), ("pval", f, n_p), ("ser_off", u, n_series + 1),

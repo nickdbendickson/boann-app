@@ -119,12 +119,15 @@ struct Params {
     float t0;
     float t_end;
     float theta;          // unused
-    uint rain;            // 1: series n_series is a rainfall rate (m/s), added to every valid cell
+    uint rain;            // 1: series n_series is a rainfall rate (m/s), added to every valid cell;
+                          // 2: the same, times each cell's share n2[nx*ny + i] (rainfall losses)
                           // each step (FV1 only; matches the ACC engine). Was pad4.
     uint n_wl;            // water-level (HFIX / HVAR) edge faces, s_cell / s_series [n_src ..)
     uint n_bface;         // bridge faces (FV1, 10.11.0; 0: none), see mf_bface. Was src_cfl,
                           // never read by this family
     uint bbase;           // their block's offset in ser_q. Was advect, never read here
+    uint n_zface;         // breakline crest faces (FV1, 11.1.0; 0: none), see mf_zface
+    uint zbase;           // their block's offset in ser_q
 };
 
 // Buffer layout for the FV scheme (its own order, 0..27; Params at 28). fxs / fys hold each face's
@@ -208,7 +211,11 @@ inline float mf_froude(float uL, float vL, float hL, float uR, float vR, float h
 // the wall (Audusse) form by w = min(1, ho / h), so a lake under a thin beach film meets a wall
 // and a sheet keeps the slope force, instead of switching at a tiny neighbour depth. A surface at
 // or above the face bed takes the paper's form unblended (Db = 0), so moving deep water keeps the
-// whole drive of the lifted surface.
+// whole drive of the lifted surface. Within the other side's depth of the face bed (lift < ho)
+// the blend eases in, w = 1 - (1 - min(1, ho / h)) lift / ho (Boann 12), so the bed term is
+// continuous where a surface crosses the face bed; a surface lower than that, and any surface
+// against a dry side, keep the full blend. The step there (Boann 10-11) let a last-bit rounding
+// difference (fused multiply-adds) flip a side across it and grow to millimetres.
 inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool raised, float hg) {
     float aud = hg * (h * h - s * s);            // Audusse float form, also the wall form
     if (h <= MF_HVEL) {                          // a film with no velocity: no slope force
@@ -224,6 +231,9 @@ inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool rais
     }
     float wet = hg * (h + s) * (e - dbw);
     float w = fmin(1.0f, ho / h);
+    if (lift < ho) {
+        w = 1.0f - (1.0f - w) * (lift / ho);     // eases in from the face bed (continuous)
+    }
     return aud + w * (wet - aud);
 }
 
@@ -290,6 +300,52 @@ inline SRM mf_srm(float zL, float hL, float zR, float hR, float mL, float mR, fl
     return o;
 }
 
+// -- breaklines (Boann quadtree design, phase Q1, 2026-12-07; breakline.py) ---------------------
+//
+// A breakline face carries a crest elevation (on the run's bed datum, like z). Where the crest
+// stands above both cells, the face is reconstructed on the crest instead of on max(zL, zR):
+// Audusse et al. (2004) with z_face = crest, h*_L = max(0, eta_L - crest), h*_R likewise, and the
+// bed terms 1/2 g (h^2 - h*^2) on each side. A lake below the crest meets a wall (h* = 0); a lake
+// above it stays at rest (equal h* on both sides). The surface reconstruction (mf_srm) is not used
+// on a crest face: a crest is a step, not a resolved slope. Block of MF_ZBLK floats per crest face
+// at ser_q[p.zbase], sorted by key = 2 f + axis (hi, lo, base 4096), then the crest and a pad. The
+// face's west / north cell carries ok bit 32 (x face) or 64 (y face).
+#define MF_OK_CX 32u
+#define MF_OK_CY 64u
+#define MF_ZBLK 4u
+#define MF_NOCREST (-3.0e38f)
+
+// the crest of face (f, axis), or MF_NOCREST when it has none
+inline float mf_zface(device const float* ser_q, uchar okL, uint f, uint axis, constant Params& p) {
+    if (p.n_zface == 0u || (okL & (axis == 0u ? MF_OK_CX : MF_OK_CY)) == 0u) {
+        return MF_NOCREST;
+    }
+    uint key = 2u * f + axis;
+    float hi = (float)(key >> 12), lo = (float)(key & 4095u);
+    uint a = 0u, b = p.n_zface;
+    while (a < b) {
+        uint m = (a + b) >> 1;
+        uint o = p.zbase + m * MF_ZBLK;
+        if (ser_q[o] < hi || (ser_q[o] == hi && ser_q[o + 1u] < lo)) a = m + 1u; else b = m;
+    }
+    if (a < p.n_zface) {
+        uint o = p.zbase + a * MF_ZBLK;
+        if (ser_q[o] == hi && ser_q[o + 1u] == lo) return ser_q[o + 2u];
+    }
+    return MF_NOCREST;
+}
+
+// face depths and bed terms on a crest zc above both cells (Audusse 2004 on the crest)
+inline SRM mf_crest(float zL, float hL, float zR, float hR, float zc, float g) {
+    SRM o;
+    float hg = 0.5f * g;
+    o.sL = fmax(0.0f, zL + hL - zc);
+    o.sR = fmax(0.0f, zR + hR - zc);
+    o.bL = hg * (hL * hL - o.sL * o.sL);
+    o.bR = hg * (hR * hR - o.sR * o.sR);
+    return o;
+}
+
 // HLLC flux across a face, in the face-normal frame: the + side moves in +normal. hn is the
 // normal velocity, ht the tangential one. Returns (mass, normal-momentum, tangential-momentum).
 inline F3 mf_hllc(float hL, float hnL, float htL, float hR, float hnR, float htR, float g) {
@@ -340,6 +396,38 @@ inline F3 mf_hllc(float hL, float hnL, float htL, float hR, float hnR, float htR
     f.mt = Fh * (Sstar >= 0.0f ? htL : htR);
     return f;
 }
+
+// the crest's free-overflow cap (Boann 11.1.0, the ACC's a9_crest_cap on the HLLC flux): a face
+// on a crest above both cells passes at most critical flow over a broad crest, q = C H^1.5 with H
+// the upstream level over the crest (C = sqrt(g) (2/3)^1.5 = 1.705 m^0.5/s), drowned once the
+// downstream head passes M H as q C H^1.5 min(1, s sqrt(1 - s) / (M sqrt(1 - M))), s = H_down / H.
+// Where the HLLC mass flux runs downhill faster than that, the mass flux and both momentum fluxes
+// are scaled by one ratio. It never raises a flux or turns one round; a lake at rest has no mass
+// flux, so it stays at rest.
+#define MF_CREST_C 1.7046f
+#define MF_CREST_M 0.67f
+inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc) {
+    float eu = fmax(etaL, etaR), ed = fmin(etaL, etaR);
+    float sg = etaL > etaR ? 1.0f : -1.0f;
+    if (!(eu > zc) || fl.h * sg <= 0.0f) {
+        return fl;
+    }
+    float H = eu - zc, Hd = ed - zc;
+    float w = MF_CREST_C * H * sqrt(H);
+    if (Hd > MF_CREST_M * H) {
+        float s = Hd / H;
+        w = w * fmin(1.0f, s * sqrt(1.0f - s) / (MF_CREST_M * sqrt(1.0f - MF_CREST_M)));
+    }
+    float a = fabs(fl.h);
+    if (a > w) {
+        float r = w / a;
+        fl.h *= r;
+        fl.mn *= r;
+        fl.mt *= r;
+    }
+    return fl;
+}
+
 
 // -- water-level (stage) boundary --------------------------------------------------------
 // Water-level face j (0 <= j < n_wl) is s_cell[n_src + j] = its edge position
@@ -960,15 +1048,22 @@ kernel void k_faces_fv(MF_ARGS_FV) {
                 float vL = mf_vel(hv[l], h[l]);
                 float uR = mf_vel(hu[rr], h[rr]);
                 float vR = mf_vel(hv[rr], h[rr]);
-                SRM s = mf_srm(zl, h[l], zr, h[rr], mL, mR,
-                               mf_froude(uL, vL, h[l], uR, vR, h[rr], g), g);
+                float zc = mf_zface(ser_q, ok[l], f, 0u, p);
+                bool crest = zc > fmax(zl, zr);
+                SRM s = crest ? mf_crest(zl, h[l], zr, h[rr], zc, g)
+                              : mf_srm(zl, h[l], zr, h[rr], mL, mR,
+                                       mf_froude(uL, vL, h[l], uR, vR, h[rr], g), g);
                 fl = mf_hllc(s.sL, uL, vL, s.sR, uR, vR, g);
+                if (crest) {
+                    fl = mf_crest_cap(fl, zl + h[l], zr + h[rr], zc);
+                }
                 bxL = s.bL;
                 bxR = s.bR;
                 if (p.n_bface != 0u && (ok[l] & MF_OK_BX) != 0u) {
                     uint bo = mf_bface(ser_q, f, 0u, p);
                     if (bo != MF_NOFACE) {
-                        BF bf = mf_bridge_cap(ser_q, bo, zl + h[l], zr + h[rr], fmax(zl, zr), s.sL,
+                        BF bf = mf_bridge_cap(ser_q, bo, zl + h[l], zr + h[rr],
+                                              crest ? zc : fmax(zl, zr), s.sL,
                                               s.sR, vL, vR, g, fl, bxL, bxR, h[l], h[rr], uL, uR);
                         fl.h = bf.h; fl.mn = bf.mn; fl.mt = bf.mt; bxL = bf.bL; bxR = bf.bR;
                     }
@@ -1019,15 +1114,22 @@ kernel void k_faces_fv(MF_ARGS_FV) {
                 float tU = mf_vel(hu[u], h[u]);
                 float nD = mf_vel(hv[d], h[d]);
                 float tD = mf_vel(hu[d], h[d]);
-                SRM s = mf_srm(zu, h[u], zd, h[d], mU, mD,
-                               mf_froude(nU, tU, h[u], nD, tD, h[d], g), g);
+                float zc = mf_zface(ser_q, ok[u], f, 1u, p);
+                bool crest = zc > fmax(zu, zd);
+                SRM s = crest ? mf_crest(zu, h[u], zd, h[d], zc, g)
+                              : mf_srm(zu, h[u], zd, h[d], mU, mD,
+                                       mf_froude(nU, tU, h[u], nD, tD, h[d], g), g);
                 fl = mf_hllc(s.sL, nU, tU, s.sR, nD, tD, g);
+                if (crest) {
+                    fl = mf_crest_cap(fl, zu + h[u], zd + h[d], zc);
+                }
                 byU = s.bL;
                 byD = s.bR;
                 if (p.n_bface != 0u && (ok[u] & MF_OK_BY) != 0u) {
                     uint bo = mf_bface(ser_q, f, 1u, p);
                     if (bo != MF_NOFACE) {
-                        BF bf = mf_bridge_cap(ser_q, bo, zu + h[u], zd + h[d], fmax(zu, zd), s.sL,
+                        BF bf = mf_bridge_cap(ser_q, bo, zu + h[u], zd + h[d],
+                                              crest ? zc : fmax(zu, zd), s.sL,
                                               s.sR, tU, tD, g, fl, byU, byD, h[u], h[d], nU, nD);
                         fl.h = bf.h; fl.mn = bf.mn; fl.mt = bf.mt; byU = bf.bL; byD = bf.bR;
                     }
@@ -1106,7 +1208,13 @@ kernel void k_cont_fv(MF_ARGS_FV) {
     float dhu = -invdx * ((fxhu[fx + 1u] - fxs[fx]) + (fyhu[i + nx] - fyhu[i]));
     float dhv = -invdx * ((fxhv[fx + 1u] - fxhv[fx]) + (fyhv[i + nx] - fys[i]));
 
-    hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
+    if (p.rain == 2u) {
+        // rainfall losses (losses.py): n2[nx*ny + i] is the cell's share of the rain; the plain
+        // expression below is kept as it was so a run without losses is computed exactly as before
+        hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt * n2[p.nx * p.ny + i];
+    } else {
+        hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
+    }
     float hun = hu[i] + dhu;
     float hvn = hv[i] + dhv;
     if (p.n_culv != 0u && src[i] < 0.0f && hn > 0.0f) {

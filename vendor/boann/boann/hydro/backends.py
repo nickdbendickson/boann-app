@@ -83,13 +83,16 @@ class Params(ctypes.Structure):
         "fric2d", "clip_end", "n_culv")] + [(n, ctypes.c_float) for n in (
             "dx", "dt0", "alpha", "g", "dry", "maxhflow", "velmin", "arr_depth", "t0", "t_end",
             "theta")] + [("rain", ctypes.c_uint32), ("n_wl", ctypes.c_uint32),
-                         ("n_bface", ctypes.c_uint32), ("bbase", ctypes.c_uint32)]
+                         ("n_bface", ctypes.c_uint32), ("bbase", ctypes.c_uint32),
+                         ("n_zface", ctypes.c_uint32), ("zbase", ctypes.c_uint32)]
     # "rain" is the rainfall switch (FV1; FV2 / DG2 declare that word
     # as an unused float pad4, left 0 = 0.0f). "n_wl" (Boann 6.8.0) counts the water-level (HFIX /
     # HVAR) boundary faces, listed in s_cell / s_series after the n_src point sources; 0 in every
     # deck without one. "n_bface" / "bbase" (Boann 10.11.0; were the old ACC engine's src_cfl /
     # advect switches, never read by this family): FV1's bridge faces and the offset of their
     # block in ser_q (bridge.kernel_pack); FV2 / DG2 declare them to keep the layout, 0.
+    # "n_zface" / "zbase" (Boann 11.1.0): FV1's breakline crest faces and their block's
+    # offset in ser_q (breakline.kernel_pack); 0 in FV2 / DG2 and in a deck without one.
 
 
 def _wl_counts(ny, nx, n_src, n_wl):
@@ -102,14 +105,16 @@ def _wl_counts(ny, nx, n_src, n_wl):
     return cells + 2 * (nx + ny), n_src + n_wl
 
 
-def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0):
+def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
+                     loss=False):
     """[(name, dtype, count)] in the order of kernels_fv.metal's buffer indices 0..27.
     fxs / fys are the normal momentum flux + bed term seen by the face's + side cell (Boann 8.9.0,
     Xia et al. 2017 surface reconstruction: fxhu / fyhv carry the - side's), one float per face;
     tseed and ton are the dry-tile skip (one uint per tile of the whole grid). Params is bound at 28.
     Culverts (FV1, kernels_fv.metal mf_culverts): n_culv_src entries after the sources and
     water-level faces in s_cell (plus one header word), one float each at the end of src, and the
-    culvert block (n_cblock floats) after the series values in ser_q."""
+    culvert block (n_cblock floats) after the series values in ser_q. loss (FV1 rainfall losses,
+    Params.rain = 2): n2 carries a second grid, each cell's share of the rain (losses.py)."""
     cells = ny * nx
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
     if n_culv_src:
@@ -117,8 +122,8 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
         n_src += 1 + n_culv_src
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = np.float32, np.uint32
-    return [("z", f, cells), ("n2", f, cells), ("h", f, cells), ("hu", f, cells),
-            ("hv", f, cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
+    return [("z", f, cells), ("n2", f, cells * (2 if loss else 1)), ("h", f, cells),
+            ("hu", f, cells), ("hv", f, cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
             ("arr", f, cells), ("vmax", f, 2 * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:) peak depth x speed
             ("s_cell", u, n_src), ("s_series", u, n_src), ("ser_off", u, n_series + 1),
             ("ser_t", f, n_values), ("ser_q", f, n_values + n_cblock), ("cursor", u, n_series),
@@ -142,11 +147,13 @@ def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0):
 
 
 def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0):
-    """[(name, dtype, count)] in the order of kernels_dg2.metal's buffer indices 0..28. The three
+    """[(name, dtype, count)] in the order of kernels_dg2.metal's buffer indices 0..29. The three
     conserved variables (Uh, Uhu, Uhv) and their previous-step RK2 copy (Uh0, Uhu0, Uhv0) are stored
     packed, three modal coefficients per cell (3*cells floats): [3 i + 0] element average, [3 i + 1]
-    x-slope, [3 i + 2] y-slope. The bed z is piecewise constant (one float per cell). tseed and ton
-    are the dry-tile skip. 29 buffers plus Params at 29 stay inside Metal's 31-slot cap."""
+    x-slope, [3 i + 2] y-slope. The bed z is piecewise constant (one float per cell). fs holds each
+    face's surface-reconstruction bed terms (Boann 12: four runs over the x faces, then four over the
+    y faces), written by k_faces_dg2 and read by k_cont_dg2. tseed and ton are the dry-tile skip.
+    30 buffers plus Params at 30 fill Metal's 31-slot cap."""
     cells = ny * nx
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
     xf, yf = ny * (nx + 1), (ny + 1) * nx
@@ -159,6 +166,7 @@ def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0):
             ("st", u, S_WORDS), ("fxh", f, xf), ("fxhu", f, xf), ("fxhv", f, xf),
             ("fyh", f, yf), ("fyhu", f, yf), ("fyhv", f, yf),
             ("Uh0", f, 3 * cells), ("Uhu0", f, 3 * cells), ("Uhv0", f, 3 * cells),
+            ("fs", f, 4 * (xf + yf)),
             ("tseed", u, tile_count(ny, nx)), ("ton", u, tile_count(ny, nx))]
 
 
@@ -250,6 +258,52 @@ def _dg2_tile_plan(p):
 
 DG2_SPEC = Spec("dg2", DG2_KERNEL_SOURCE, SHIM, DG2_CPU_SOURCE, DG2_KERNELS, Params, _dg2_plan,
                 tile_plan=_dg2_tile_plan)
+
+
+# -- the quadtree FV1 (Boann quadtree phase Q2; kernels_fvq.metal, qtmesh.py, engine_fvq.py) ----
+FVQ_KERNEL_SOURCE = os.path.join(HERE, "kernels_fvq.metal")
+FVQ_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_fvq.cpp")
+FVQ_KERNELS = ("k_begin_fvq", "k_faces_fvq", "k_cont_fvq", "k_end_fvq")
+FVQ_GW = 256          # threads a row of the 1-D lists' dispatch grid
+
+
+class FvqParams(ctypes.Structure):
+    """struct Params of kernels_fvq.metal, field for field."""
+    _fields_ = [(n, ctypes.c_uint32) for n in (
+        "nc", "nf", "gw", "free_mask", "n_src", "n_series", "clip_end", "rain", "n_culv",
+        "pad")] + [
+        (n, ctypes.c_float) for n in ("dx", "dt0", "alpha", "g", "dry", "arr_depth", "t0",
+                                      "t_end")]
+
+
+def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_cblock=0):
+    """[(name, dtype, count)] in the order of kernels_fvq.metal's buffer indices 0..28 (Params
+    at 29). Cells nc, faces nf, cell-side list entries nside. Culverts (Boann 12.4.0): n_culv_src
+    entries after the point sources and one header word in s_cell, one float each after the
+    cells in src; their block (n_cblock floats) after the series values in ser_q."""
+    f, u = np.float32, np.uint32
+    n_ce = (1 + n_culv_src) if n_culv_src else 0
+    return [("z", f, nc), ("n2", f, nc), ("h", f, nc), ("hu", f, nc), ("hv", f, nc),
+            ("src", f, nc + n_culv_src), ("hmax", f, nc), ("tmax", f, nc), ("arr", f, nc),
+            ("vmax", f, 2 * nc), ("cs", f, nc), ("s_cell", u, n_src + n_ce),
+            ("s_series", u, n_src), ("ser_off", u, n_series + 1), ("ser_t", f, n_values),
+            ("ser_q", f, n_values + n_cblock),
+            ("cursor", u, n_series), ("st", u, S_WORDS), ("fh", f, nf), ("fml", f, nf),
+            ("fmr", f, nf), ("ft", f, nf), ("fcell", u, 2 * nf), ("fnb", u, 2 * nf),
+            ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf), ("coff", u, 4 * nc + 1),
+            ("cface", u, nside)]
+
+
+def _fvq_plan(p):
+    one = (1, 1, 1)
+    gw = max(int(p.gw), 1)
+    faces = (gw, max(-(-int(p.nf) // gw), 1), 1)
+    cells = (gw, max(-(-int(p.nc) // gw), 1), 1)
+    return [("k_begin_fvq", one), ("k_faces_fvq", faces), ("k_cont_fvq", cells),
+            ("k_end_fvq", one)]
+
+
+FVQ_SPEC = Spec("fvq", FVQ_KERNEL_SOURCE, SHIM, FVQ_CPU_SOURCE, FVQ_KERNELS, FvqParams, _fvq_plan)
 
 
 # The C++ flags of every CPU build. -ffp-contract=off: never fuse a * b + c into one FMA. A compiler

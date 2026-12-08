@@ -7,7 +7,7 @@ import os
 
 import numpy as np
 
-from . import raster, results
+from . import basemap, raster, results
 from .pdf import Document
 from .study import PRESETS
 from .version import APP_VERSION
@@ -30,8 +30,33 @@ def _terrain_like(study, grid):
     return raster.hillshade(z * study.zk, grid.dx * study.k)
 
 
-def picture(study, key, max_side=900):
-    """(rgb uint8, (vmin, vmax), the layer's meta) of a result over the hillshade, markers on."""
+BASEMAP_PX = 1600            # the basemap picture's longer side in a report map
+
+
+def basemap_png(study, g, step, shape):
+    """The study's basemap (USGS topo or imagery, drawn by the service in the DEM's coordinate
+    system) over the picture's box, as PNG bytes; None when off or not to be had."""
+    src = study.cfg.get("report_basemap") or "topo"
+    if src == "none":
+        return None
+    dem = study.source_dem()
+    if dem.geographic:
+        return None
+    rows, cols = shape
+    dx = g.dx * step
+    top = g.yll + g.ny * g.dx
+    box = (g.xll, top - rows * dx, g.xll + cols * dx, top)
+    f = max(1, int(math.ceil(BASEMAP_PX / float(max(rows, cols)))))
+    while f > 1 and max(rows, cols) * f > basemap.EXPORT_MAX:
+        f -= 1
+    if max(rows, cols) * f > basemap.EXPORT_MAX:
+        return None
+    return basemap.export_image(src, box, cols * f, rows * f, dem.epsg, dem.wkt)
+
+
+def picture(study, key, max_side=900, base=True):
+    """(picture, the layer's meta, its grid, basemap PNG or None). With a basemap the picture is
+    RGBA (the result over it, dry cells clear); without, RGB over the hillshade. Markers on."""
     res = results.results_dir(study)
     meta = [m for m in results.available(study) if m["key"] == key][0]
     classes = None
@@ -48,8 +73,9 @@ def picture(study, key, max_side=900):
     if key == "arrival":
         wet &= np.nan_to_num(v, nan=-1) >= 0
     hs = hs[::step, ::step]
-    base = 205 + 50 * (hs - 0.5)
-    rgb = np.repeat(np.clip(base, 0, 255)[..., None], 3, axis=2)
+    png = basemap_png(study, g, step, v.shape) if base else None
+    shade = 205 + 50 * (hs - 0.5)
+    rgb = np.repeat(np.clip(shade, 0, 255)[..., None], 3, axis=2)
     if classes is not None:
         cl = classes[::step, ::step]
         col = np.zeros(cl.shape + (3,))
@@ -57,8 +83,12 @@ def picture(study, key, max_side=900):
             col[cl == k] = c
     else:
         col = raster.colourise(v, meta["ramp"], meta["min"], meta["max"]).astype(float)
-    rgb = np.where(wet[..., None], 0.15 * rgb + 0.85 * col, rgb)
+    if png is not None:
+        rgb = np.clip(col, 0, 255)
+    else:
+        rgb = np.where(wet[..., None], 0.15 * rgb + 0.85 * col, rgb)
     rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+    alpha = np.where(wet, 215, 0).astype(np.uint8)
     dx = g.dx * step
     top = g.yll + g.ny * g.dx
 
@@ -70,13 +100,16 @@ def picture(study, key, max_side=900):
         if r0 < r1 and c0 < c1:
             rgb[r0:r1, c0:c1] = (255, 255, 255)
             rgb[r0 + 1:r1 - 1, c0 + 1:c1 - 1] = colour
+            alpha[r0:r1, c0:c1] = 255
 
     s = max(3, rgb.shape[1] // 180)
     for q in study.cfg["inflows"]:
         mark(q["x"], q["y"], (211, 47, 47), s)
     for p in study.cfg["gauges"]:
         mark(p["x"], p["y"], (31, 95, 153), s)
-    return rgb, meta, g
+    if png is not None:
+        return np.dstack([rgb, alpha]), meta, g, png
+    return rgb, meta, g, None
 
 
 def gauge_rows(study):
@@ -119,12 +152,15 @@ def _legend(p, x, y, w, meta):
            + meta["units"], 8, color=MUTED, align="right")
 
 
-def _map_box(p, rgb, x, y, w, h):
-    """rgb fitted in the box, centred; returns the box it took."""
+def _map_box(p, rgb, x, y, w, h, base=None):
+    """rgb fitted in the box, centred, over the basemap PNG when there is one; returns the box
+    it took."""
     rh, rw = rgb.shape[:2]
     s = min(w / rw, h / rh)
     dw, dh = rw * s, rh * s
     ox, oy = x + (w - dw) / 2, y + (h - dh) / 2
+    if base is not None:
+        p.image(base, ox, oy, dw, dh)
     p.image(rgb, ox, oy, dw, dh)
     p.rect(ox, oy, dw, dh, stroke=(0.6, 0.65, 0.7), width=0.5)
     return ox, oy, dw, dh
@@ -216,14 +252,15 @@ def build(study, run_status=None):
         y = p.para(L + 62, y, v, R - L - 62, 8.5, color=INK, leading=1.25) - 1
     # depth map
     y -= 6
-    rgb, meta, _g = picture(study, "depth")
+    rgb, meta, _g, base = picture(study, "depth")
     mh = 300
     p.text(L, y, "Peak depth", 11, True, INK)
     _legend(p, R - 170, y - 2, 170, meta)
-    _map_box(p, rgb, L, y - 16 - mh, R - L, mh)
+    _map_box(p, rgb, L, y - 16 - mh, R - L, mh, base)
     y = y - 16 - mh - 14
-    p.text(L, y, "Red squares: inflows. Blue squares: gauges. Shading: the terrain.", 7.5,
-           color=MUTED)
+    p.text(L, y, "Red squares: inflows. Blue squares: gauges. " + (
+        "Basemap: {}.".format(basemap.SOURCES[c.get("report_basemap") or "topo"][1])
+        if base is not None else "Shading: the terrain."), 7.5, color=MUTED)
     # numbers
     y -= 18
     p.text(L, y, "Results", 11, True, INK)
@@ -254,10 +291,10 @@ def build(study, run_status=None):
     q = doc.page()
     y = H - 50
     if "arrival" in by:
-        rgb, meta, _g = picture(study, "arrival")
+        rgb, meta, _g, base = picture(study, "arrival")
         q.text(L, y, "Arrival time (water deeper than 3 cm)", 11, True, INK)
         _legend(q, R - 170, y - 2, 170, meta)
-        _map_box(q, rgb, L, y - 16 - 280, R - L, 280)
+        _map_box(q, rgb, L, y - 16 - 280, R - L, 280, base)
         y = y - 16 - 280 - 26
     rows = gauge_rows(study)
     if rows:
@@ -308,9 +345,9 @@ def build(study, run_status=None):
     hz = results.hazard_summary(study)
     if hz:
         try:
-            rgb, _meta, _g = picture(study, "hclass")
+            rgb, _meta, _g, base = picture(study, "hclass")
             h.text(L, y, "Hazard class (Australian Rainfall and Runoff 2019, H1-H6)", 11, True, INK)
-            _map_box(h, rgb, L, y - 16 - 260, R - L, 260)
+            _map_box(h, rgb, L, y - 16 - 260, R - L, 260, base)
             y = y - 16 - 260 - 22
         except Exception:
             h.text(L, y, "Hazard class (Australian Rainfall and Runoff 2019, H1-H6)", 11, True, INK)

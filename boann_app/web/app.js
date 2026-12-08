@@ -59,7 +59,7 @@ async function openStudy(id, step) {
   $("empty").hidden = true; $("studyView").hidden = false;
   $("studyName").value = S.cur.cfg.name;
   await loadTerrain();
-  await loadWatershed();
+  await loadWatershed(); await loadMesh();
   fillForms();
   await loadStudies();
   const st = await api("GET", "study/" + id + "/run");
@@ -121,7 +121,7 @@ function markSteps() {
   const c = S.cur && S.cur.cfg; if (!c) return;
   const done = { terrain: !!(S.cur.dem && !S.cur.dem.error), area: !!(S.cur.dem && !S.cur.dem.error),
                  water: c.inflows.length > 0 || !!c.rain || !!(c.losses && c.losses.melt), gauges: c.gauges.length > 0,
-                 structures: c.culverts.length + c.bridges.length > 0,
+                 structures: c.culverts.length + c.bridges.length + (c.breaklines || []).length > 0,
                  run: !!(S.studies.find((s) => s.id === S.cur.id)?.results), results: false };
   document.querySelectorAll("#steps button").forEach((b) => b.classList.toggle("done", !!done[b.dataset.step]));
 }
@@ -142,6 +142,8 @@ function fillForms() {
   $("hours").value = c.hours; $("roughness").value = c.roughness;
   $("cell").value = c.cell ?? ""; $("solver").value = c.solver ?? ""; $("zUnits").value = c.z_units || "auto";
   document.querySelectorAll("[data-edge]").forEach((cb) => (cb.checked = c.edges.includes(cb.dataset.edge)));
+  $("meshKind").value = c.mesh || "uniform"; $("meshTol").value = String(c.mesh_tol ?? 0.1);
+  renderMesh();
   // water
   renderInflows();
   $("rainOn").checked = !!c.rain; $("rainBox").hidden = !c.rain;
@@ -153,10 +155,35 @@ function fillForms() {
   renderWs();
   refreshNotes();
 }
+function renderMesh() {
+  const c = S.cur.cfg, q = c.mesh === "quadtree";
+  $("meshBox").hidden = !q; $("meshTolBox").hidden = !q;
+  const p = c.mesh_preview;
+  $("meshInfo").innerHTML = !q ? "" : !p ? "Press Preview grid to build the quadtree and see its cells on the map." :
+    `<b>${fmt(p.cells, 0)}</b> cells instead of ${fmt(p.fine_cells, 0)} (${fmt(p.reduction, 2)}x fewer)<br>` +
+    Object.entries(p.by_size || {}).map(([k, v]) => `${esc(k)}: ${fmt(v, 0)}`).join(" · ") +
+    `<br><span class="small muted">Clear: finest cells; light to dark red: 2x, 4x, 8x.</span>`;
+}
+async function loadMesh() {
+  S.meshImg = null;
+  const p = S.cur && S.cur.cfg.mesh_preview; if (!p || S.cur.cfg.mesh !== "quadtree") return;
+  const img = new Image(); img.src = "/api/study/" + S.cur.id + "/blocks.png?" + Date.now();
+  await img.decode().catch(() => {}); S.meshImg = img;
+}
+$("meshKind").onchange = () => { S.cur.cfg.mesh = $("meshKind").value; renderMesh(); change({ mesh: $("meshKind").value }, true); };
+$("meshTol").onchange = () => change({ mesh_tol: +$("meshTol").value }, true);
+$("meshShow").onchange = () => draw();
+$("meshPreview").onclick = async () => {
+  $("meshInfo").textContent = "Building the quadtree...";
+  try { await flush(); S.cur = await api("POST", "study/" + S.cur.id + "/mesh", {}); await loadMesh(); renderMesh(); draw(); }
+  catch (e) { renderMesh(); fail(e); }
+};
 function refreshNotes() {
   const c = S.cur.cfg;
+  if (!c.mesh_preview) S.meshImg = null;
+  renderMesh();
   document.querySelectorAll(".preset").forEach((p) => p.classList.toggle("on", p.dataset.k === c.preset));
-  $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> cells` +
+  $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> ` + (c.mesh === "quadtree" ? "finest cells (quadtree)" : "cells") +
     (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") : "";
 }
 const FT = 0.3048;
@@ -291,9 +318,14 @@ function renderStructures() {
       ${numIn("piers", b.piers, "Piers", 1)}
       ${numIn("pier_width", b.pier_width, "Pier width (m, 0.6)")}
     </div></div>`).join("");
+  $("breaklineList").innerHTML = (c.breaklines || []).map((b, i) => `<div class="card" data-kind="breaklines" data-i="${i}">
+    <div class="head"><input value="${esc(b.name)}" data-f="name"><span><button class="small" data-act="move">Redraw</button> <button class="small" data-act="del">Remove</button></span></div>
+    <div class="small muted">Breakline, ${b.pts.length} points, ${fmt(lineLen(b.pts) * unitM(), 0)} m long</div>
+    <div class="grid2">${numIn("crest_z", b.crest_z, "Crest (m, empty = from the DEM)")}</div></div>`).join("");
 }
+function lineLen(p) { let s = 0; for (let i = 1; i < p.length; i++) s += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return s; }
 function structChanged(kind, list) { S.cur.cfg[kind] = list; change({ [kind]: list }, true); renderStructures(); markSteps(); draw(); }
-for (const id of ["culvertList", "bridgeList"]) {
+for (const id of ["culvertList", "bridgeList", "breaklineList"]) {
   $(id).onclick = (ev) => {
     const card = ev.target.closest(".card"); const act = ev.target.dataset.act; if (!card || !act) return;
     const kind = card.dataset.kind, i = +card.dataset.i;
@@ -312,12 +344,30 @@ for (const id of ["culvertList", "bridgeList"]) {
 }
 function startLine(kind, i) {
   S.line = { kind, i, pts: [] };
-  setTool("line", kind === "culverts" ? "Click the culvert's upstream end, then its downstream end" : "Click one end of the bridge's upstream deck edge, then the other");
+  setTool("line", kind === "culverts" ? "Click the culvert's upstream end, then its downstream end" :
+    kind === "bridges" ? "Click one end of the bridge's upstream deck edge, then the other" :
+    "Click along the top of the fill; double-click or press Enter to finish");
 }
+function finishBreakline() {
+  const L = S.line; if (!L || L.kind !== "breaklines") return;
+  if (L.pts.length < 2) { toast("A breakline needs two points or more"); return; }
+  const l = (S.cur.cfg.breaklines || []).slice();
+  if (L.i < 0) l.push({ name: "breakline" + (l.length + 1), pts: L.pts, crest_z: null });
+  else l[L.i] = { ...l[L.i], pts: L.pts };
+  S.line = null; setTool(null); structChanged("breaklines", l);
+}
+$("addBreakline").onclick = () => startLine("breaklines", -1);
+document.addEventListener("keydown", (e) => { if (e.key === "Enter" && S.line && S.line.kind === "breaklines") finishBreakline(); });
 $("addCulvert").onclick = () => startLine("culverts", -1);
 $("addBridge").onclick = () => startLine("bridges", -1);
 function lineClick(w) {
-  const L = S.line; L.pts.push(w); draw();
+  const L = S.line;
+  if (L.kind === "breaklines") {   // a double-click's second click lands on the same spot
+    const last = L.pts[L.pts.length - 1];
+    if (!last || Math.hypot(w[0] - last[0], w[1] - last[1]) * S.view.s > 3) L.pts.push(w);
+    draw(); return;
+  }
+  L.pts.push(w); draw();
   if (L.pts.length < 2) return;
   const [a, b] = L.pts; const l = S.cur.cfg[L.kind].slice();
   const geo = { x1: a[0], y1: a[1], x2: b[0], y2: b[1] };
@@ -620,6 +670,7 @@ function draw() {
   cx.save(); cx.globalAlpha = baseOn ? 0.35 : 1; drawImg(S.terrainImg, b); cx.restore();
   if (S.wsImg && c0().watershed && S.step !== "results") drawImg(S.wsImg, c0().watershed.bounds);
   if (S.layerImg && S.step === "results" && S.layerKey) drawImg(S.layerImg, S.layerKey.bounds);
+  if (S.meshImg && c0().mesh_preview && $("meshShow").checked && ["area", "structures"].includes(S.step)) drawImg(S.meshImg, c0().mesh_preview.bounds);
   const c = S.cur.cfg;
   if (c.area) { const [x0, y0] = w2s(c.area[0], c.area[3]), [x1, y1] = w2s(c.area[2], c.area[1]);
     cx.save(); cx.fillStyle = "rgba(20,30,45,.35)"; cx.beginPath(); cx.rect(0, 0, r.width, r.height); cx.rect(x0, y0, x1 - x0, y1 - y0); cx.fill("evenodd");
@@ -630,7 +681,9 @@ function draw() {
   c.gauges.forEach((g) => marker(g.x, g.y, "#1f5f99", g.name, "dot"));
   c.culverts.forEach((q) => structLine(q, "#00897b", q.name, true));
   c.bridges.forEach((b) => structLine(b, "#6d4c41", b.name, false));
-  if (S.line && S.line.pts.length === 1) marker(S.line.pts[0][0], S.line.pts[0][1], "#00897b", "", "dot");
+  (c.breaklines || []).forEach((b) => polyLine(b.pts, "#ef6c00", b.name));
+  if (S.line && S.line.kind === "breaklines" && S.line.pts.length) polyLine(S.line.pts, "#ef6c00", "");
+  else if (S.line && S.line.pts.length === 1) marker(S.line.pts[0][0], S.line.pts[0][1], "#00897b", "", "dot");
   if (c.watershed && S.step === "area") marker(c.watershed.outlet[0], c.watershed.outlet[1], "#6200ea", "outlet", "dot");
   if (S.probe) marker(S.probe[0], S.probe[1], "#000", "", "cross");
   // scale bar
@@ -648,6 +701,15 @@ function structLine(q, col, label, arrow) {
     cx.lineTo(x2 - 10 * Math.cos(a - 0.45), y2 - 10 * Math.sin(a - 0.45)); cx.lineTo(x2 - 10 * Math.cos(a + 0.45), y2 - 10 * Math.sin(a + 0.45)); cx.fill(); }
   cx.font = "12px system-ui"; cx.lineWidth = 3; cx.strokeStyle = "#fff"; cx.strokeText(label, (x1 + x2) / 2 + 8, (y1 + y2) / 2 - 6);
   cx.fillStyle = "#1d2733"; cx.fillText(label, (x1 + x2) / 2 + 8, (y1 + y2) / 2 - 6); cx.restore();
+}
+function polyLine(pts, col, label) {
+  if (!pts.length) return;
+  const sp = pts.map((p) => w2s(p[0], p[1]));
+  cx.save(); cx.lineJoin = "round";
+  for (const [w, c] of [[6, "#fff"], [3, col]]) { cx.strokeStyle = c; cx.lineWidth = w; cx.beginPath(); sp.forEach(([x, y], i) => (i ? cx.lineTo(x, y) : cx.moveTo(x, y))); cx.stroke(); }
+  sp.forEach(([x, y]) => { cx.fillStyle = col; cx.beginPath(); cx.arc(x, y, 2.5, 0, 7); cx.fill(); });
+  if (label) { const [x, y] = sp[Math.floor(sp.length / 2)]; cx.font = "12px system-ui"; cx.lineWidth = 3; cx.strokeStyle = "#fff"; cx.strokeText(label, x + 8, y - 6); cx.fillStyle = "#1d2733"; cx.fillText(label, x + 8, y - 6); }
+  cx.restore();
 }
 function niceLen(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const k of [1, 2, 5, 10]) if (k * p >= v) return k * p; return 10 * p; }
 function marker(x, y, col, label, kind) {
@@ -704,6 +766,7 @@ cv.addEventListener("mouseup", async (e) => {
         return `<div>${esc(o.title)}: ${v2 == null ? "dry" : (typeof v2 === "number" ? fmt(v2, 2) : esc(v2)) + " " + esc(u2)}</div>`; }).join("");
   }
 });
+cv.addEventListener("dblclick", (e) => { if (S.line && S.line.kind === "breaklines") { e.preventDefault(); finishBreakline(); } });
 cv.addEventListener("wheel", (e) => { if (!S.view) return; e.preventDefault(); zoomAt(evPos(e), e.deltaY < 0 ? 1.25 : 0.8); }, { passive: false });
 function zoomAt(p, f) { const w = s2w(...p); S.view.s *= f; const w2 = s2w(...p); S.view.x += w[0] - w2[0]; S.view.y += w[1] - w2[1]; draw(); }
 $("zoomIn").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1.5); } };
@@ -713,6 +776,7 @@ $("zoomFit").onclick = fit;
 // ------------------------------------------------------------------ basemap
 $("basemapSel").value = S.base.src;
 $("basemapSel").onchange = () => { S.base.src = $("basemapSel").value; localStorage.setItem("boann.basemap", S.base.src);
+  if (S.cur) change({ report_basemap: S.base.src || "none" }, true);   // the report's maps use the same
   S.base.key = ""; S.base.tiles = []; draw(); };
 let baseTimer = null;
 function wantTiles() {

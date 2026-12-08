@@ -30,7 +30,7 @@
         <li><b>Terrain</b>: a GeoTIFF or ASCII grid (UTM or State Plane), or download one from USGS 3DEP.</li>
         <li><b>Area and accuracy</b>: draw the area to model and pick Screen, Everyday or Final.</li>
         <li><b>Water</b>: a dam breach, a flow hydrograph, or rain.</li>
-        <li><b>Culverts and bridges</b>: optional structures through road and rail fills.</li>
+        <li><b>Structures and breaklines</b>: optional culverts, bridges and road or rail fills drawn as breaklines.</li>
         <li><b>Check and run</b>: the app checks the setup before it runs.</li>
         <li><b>Results</b>: peak depth, speed, arrival time, gauges, and files to take away.</li>
       </ol>
@@ -45,7 +45,7 @@
         <button data-step="terrain">1 Terrain</button>
         <button data-step="area">2 Area and accuracy</button>
         <button data-step="water">3 Water</button>
-        <button data-step="structures">4 Culverts and bridges</button>
+        <button data-step="structures">4 Structures and breaklines</button>
         <button data-step="gauges">5 Gauges</button>
         <button data-step="run">6 Check and run</button>
         <button data-step="results">7 Results</button>
@@ -93,6 +93,27 @@
               <p class="muted small">Each land-cover class gets its own n; the Manning's n above is used where there is no class. Change any value in the table.</p>
               <button id="lcPreview" class="small">Download and show the classes in this area</button>
               <table id="lcTable" class="lc"></table>
+            </div>
+            <h4>Grid</h4>
+            <div class="grid2">
+              <label>Cells
+                <select id="meshKind">
+                  <option value="uniform">uniform: every cell the same size</option>
+                  <option value="quadtree">quadtree: bigger cells where the ground is flat</option>
+                </select>
+              </label>
+              <label id="meshTolBox">Bigger cells where the ground varies less than
+                <select id="meshTol">
+                  <option value="0.1">10 cm (most detail)</option>
+                  <option value="0.25">25 cm</option>
+                  <option value="0.5">50 cm (fewest cells)</option>
+                </select>
+              </label>
+            </div>
+            <div id="meshBox" hidden>
+              <p class="muted small">The quadtree runs acc and fv. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid.</p>
+              <div class="row"><button id="meshPreview" class="small">Preview grid</button><label class="inline small"><input type="checkbox" id="meshShow" checked> Show on the map</label></div>
+              <div id="meshInfo" class="info"></div>
             </div>
             <details>
               <summary>Advanced</summary>
@@ -179,11 +200,15 @@
           </div>
           <!-- structures -->
           <div class="step" data-step="structures">
-            <h3>Culverts and bridges</h3>
+            <h3>Culverts, bridges and breaklines</h3>
             <p class="muted">Optional. The road or rail fill stays in the DEM; a culvert carries water through it and a bridge opening limits flow under the deck. Culverts and bridges run on acc, fv and nit (every accuracy setting). A culvert can be set part blocked, by sediment on its floor or debris at its inlet. Sizes, inverts and levels are in metres; leave an invert or deck level empty to take it from the DEM.</p>
             <div class="row"><button id="addCulvert">Add a culvert</button><button id="addBridge">Add a bridge</button></div>
             <div id="culvertList"></div>
             <div id="bridgeList"></div>
+            <h4>Breaklines</h4>
+            <p class="muted small">Road and rail fills, levees and dam crests narrower than a cell get averaged away and water sheets across them. A breakline puts the crest back on the cell edges, so water crosses only above it (acc and fv). Draw it along the top of the fill; leave the crest empty to take the highest ground across the line from the DEM.</p>
+            <div class="row"><button id="addBreakline">Add a breakline</button></div>
+            <div id="breaklineList"></div>
           </div>
           <!-- gauges -->
           <div class="step" data-step="gauges">

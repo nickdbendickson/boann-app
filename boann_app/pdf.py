@@ -86,7 +86,8 @@ class Page(object):
             color[0], color[1], color[2], width, path))
 
     def image(self, rgb, x, y, w, h):
-        """An (rows, cols, 3) uint8 picture drawn in the box (x, y, w, h)."""
+        """An (rows, cols, 3) uint8 picture drawn in the box (x, y, w, h); (rows, cols, 4) draws
+        with its alpha; PNG bytes (8-bit RGB) are embedded as they are."""
         name = self.doc.add_image(rgb)
         self.images.append(name)
         self.ops.append(b"q %.2f 0 0 %.2f %.2f %.2f cm /%s Do Q" % (w, h, x, y, name.encode()))
@@ -105,8 +106,10 @@ class Document(object):
         return p
 
     def add_image(self, rgb):
-        a = np.ascontiguousarray(rgb, dtype=np.uint8)
-        self._images.append(a)
+        if isinstance(rgb, (bytes, bytearray)):
+            self._images.append(bytes(rgb))
+        else:
+            self._images.append(np.ascontiguousarray(rgb, dtype=np.uint8))
         return "Im{}".format(len(self._images))
 
     def bytes(self):
@@ -123,11 +126,30 @@ class Document(object):
                  b"/Encoding /WinAnsiEncoding >>")
         img_ids = []
         for a in self._images:
+            if isinstance(a, bytes):             # PNG (8-bit RGB): its zlib rows go in as is
+                from .basemap import png_idat, png_info
+                w, h = png_info(a)[:2]
+                data = png_idat(a)
+                img_ids.append(add(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                                   b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+                                   b"/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 "
+                                   b"/Columns %d >> /Length %d >>\nstream\n" % (w, h, w, len(data))
+                                   + data + b"\nendstream"))
+                continue
             h, w = a.shape[:2]
+            smask = b""
+            if a.ndim == 3 and a.shape[2] == 4:
+                alpha = zlib.compress(np.ascontiguousarray(a[..., 3]).tobytes(), 6)
+                sid = add(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                          b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode "
+                          b"/Length %d >>\nstream\n" % (w, h, len(alpha)) + alpha
+                          + b"\nendstream")
+                smask = b"/SMask %d 0 R " % sid
+                a = np.ascontiguousarray(a[..., :3])
             data = zlib.compress(a.tobytes(), 6)
             img_ids.append(add(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d "
                                b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
-                               b"/Length %d >>\nstream\n" % (w, h, len(data)) + data
+                               % (w, h) + smask + b"/Length %d >>\nstream\n" % len(data) + data
                                + b"\nendstream"))
         xobj = b" ".join(b"/Im%d %d 0 R" % (i + 1, oid) for i, oid in enumerate(img_ids))
         kids = []

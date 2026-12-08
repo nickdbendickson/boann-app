@@ -61,18 +61,31 @@ try:
     g.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(src[0] + 100, src[1])))
     g.setAttributes(["g1"])
     gau.dataProvider().addFeatures([g])
-    QgsProject.instance().addMapLayers([cul, gau])
+    brk = QgsVectorLayer("LineString?crs=EPSG:26914&field=name:string&field=crest_z:double",
+                         "breaklines", "memory")
+    b = QgsFeature(brk.fields())
+    b.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(src[0] + 500, src[1] - 200),
+                                              QgsPointXY(src[0] + 510, src[1]),
+                                              QgsPointXY(src[0] + 500, src[1] + 200)]))
+    b.setAttributes(["fill", 403.5])
+    brk.dataProvider().addFeatures([b])
+    QgsProject.instance().addMapLayers([cul, gau, brk])
     ws = os.path.join(tmp, "studies")
     r = processing.run("boann:runstudy", {
         "DEM": dem, "PRESET": 0, "HOURS": 0.5, "N": 0.05, "LANDCOVER": False,
         "BREACH": "{},{} [EPSG:26914]".format(*src), "PEAK": 60, "TP": 0.2, "DURATION": 0.5,
         "RAIN_MM": 0, "RAIN_H": 1, "CULVERTS": cul, "GAUGES": gau, "NAME": "Plugin test",
+        "BREAKLINES": brk, "QUADTREE": True, "QUADTREE_TOL": 0.25,
         "FOLDER": ws}, feedback=QgsProcessingFeedback())
     check(os.path.isfile(r["DEPTH"]) and os.path.isfile(r["REPORT"]), "runstudy writes depth "
           "and the report")
     model = os.path.join(ws, "plugin_test", "model")
     check("c1 " in open(os.path.join(model, "culverts.txt")).read(), "the culvert layer reached "
           "Boann")
+    case = open(os.path.join(model, "case.toml")).read()
+    check('kind = "quadtree"' in case and "breaklines.geojson" in case and
+          os.path.isfile(os.path.join(model, "results", "run_blocks.asc")),
+          "the breakline layer and the quadtree reached Boann")
     names = [lyr.name() for lyr in QgsProject.instance().mapLayers().values()]
     check("Peak depth (m)" in names and "Hazard class (ARR 2019)" in names, "result layers load")
     out = os.path.join(tmp, "ws.tif")

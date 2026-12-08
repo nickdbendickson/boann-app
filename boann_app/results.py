@@ -245,21 +245,6 @@ def mass(study):
            "outflow_total_m3": float(last.get("outflow_total_m3") or 0),
            "rain_total_m3": float(last.get("rain_total_m3") or 0),
            "error_pct": float(last.get("cumulative_error_pct") or 0)}
-    # Rain: Boann 10.9-11.0's mass CSV (fixed in 11.0.1) reads the .mass file's rain column (a running volume) as a
-    # rate, so its rain total and per-cent error are wrong for rain runs. The app's own sum:
-    # the rain the series puts down over every valid cell, and the volume error from that.
-    fp = os.path.join(study.model, "app_frame.json")
-    frame = {}
-    if os.path.isfile(fp):
-        with open(fp, encoding="utf-8") as f:
-            frame = json.load(f)
-    if frame.get("rain_m") and frame.get("valid_m2"):
-        rain = frame["rain_m"] * frame["valid_m2"]       # as the model was written
-        out["rain_total_m3"] = rain
-        held = rain + out["inflow_total_m3"]
-        err = out["volume_m3"][-1] - (held - out["outflow_total_m3"])
-        out["error_pct"] = 100.0 * err / held if held > 0 else 0.0
-        out["error_note"] = "rain total and volume error worked out by the app"
     return out
 
 
