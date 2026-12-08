@@ -227,4 +227,4 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 ## Not yet (planned)
 
 - Infiltration and losses (in Boann's next release), editing the quadtree block map by hand.
-- An ensembles UI, a basemap in the PDF, and a signed Windows installer.
+- An ensembles UI and a signed Windows installer.
