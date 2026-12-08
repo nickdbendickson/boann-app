@@ -416,7 +416,7 @@ function fillLosses() {
   const level = (S.info && S.info.losses) || 0;
   $("lossOn").disabled = level === 0;
   $("lossOn").checked = !!q; $("lossBox").hidden = !q;
-  $("lossNote").textContent = level === 0 ? "This copy of Boann has no losses (Boann 11.1.0 or newer)." :
+  $("lossNote").textContent = level === 0 ? "This copy of Boann has no losses (Boann 11.2.0 or newer)." :
     (q ? "" : "Off: all rain runs off.");
   if (!q) return;
   $("lossMethod").value = q.method; $("lossCn").value = q.cn ?? 75; $("lossCnLc").checked = !!q.cn_landcover;
@@ -427,7 +427,7 @@ function fillLosses() {
   $("lossMelt").value = q.melt ? seriesText(q.melt) : ""; $("lossSwe").value = q.swe ?? "";
   $("lossScs").hidden = q.method !== "scs"; $("lossGa").hidden = q.method !== "greenampt";
   $("lossCn").disabled = !!q.cn_landcover;
-  // 11.2.0 parts need the newer engine
+  // 13.2.0 parts need the newer engine
   for (const id of ["lossRunon", "lossRecover", "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe"])
     $(id).disabled = level < 2;
 }

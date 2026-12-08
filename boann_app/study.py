@@ -17,7 +17,7 @@ study.json
     floor; energy: debris at the entrance)}],
     bridges [{name, x1, y1, x2, y2 (the upstream deck edge, abutment to abutment), deck_top,
     low_chord (None = from the DEM / deck depth), piers, pier_width}]
-    losses (None = all rain runs off; Boann 11.1.0 / 11.2.0) {method (scs | greenampt | none),
+    losses (None = all rain runs off; Boann 11.2.0 / 13.2.0) {method (scs | greenampt | none),
     cn, cn_landcover (true = curve numbers from NLCD land cover and the soil group hsg A-D),
     texture (Green-Ampt: one of TEXTURES), saturation (0-1, the soil's wetness at the start),
     runon (Green-Ampt: water standing on the ground soaks in too), frozen ("" | restricted |

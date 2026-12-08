@@ -66,8 +66,8 @@ def solvers():
 
 
 def losses_level():
-    """What this copy of Boann's losses can do: 0 none (before 11.1.0), 1 rain losses (curve
-    number, Green-Ampt; 11.1.0), 2 also run-on, frozen ground, snowmelt and recovery (11.2.0)."""
+    """What this copy of Boann's losses can do: 0 none (before 11.2.0), 1 rain losses (curve
+    number, Green-Ampt; 11.2.0), 2 also run-on, frozen ground, snowmelt and recovery (13.2.0)."""
     try:
         hydro = _hydro_dir()
     except Exception:

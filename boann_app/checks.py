@@ -313,11 +313,11 @@ def loss_checks(c, q, solver, src):
     level = engine.losses_level()
     extra = q["runon"] or q["frozen"] or q["melt"] or q["recovery_hours"]
     if level == 0:
-        return [("stop", "This copy of Boann has no losses (they need Boann 11.1.0 or newer): "
+        return [("stop", "This copy of Boann has no losses (they need Boann 11.2.0 or newer): "
                  "turn the losses off or update the app.")]
     if extra and level < 2:
         out.append(("stop", "Ponded water soaking in, frozen ground, snowmelt and soil recovery "
-                    "need Boann 11.2.0 or newer; this copy only has the rain losses."))
+                    "need Boann 13.2.0 or newer; this copy only has the rain losses."))
     if solver not in LOSS_SOLVERS:
         out.append(("stop", "Losses run on acc, fv and nit; pick one of those (now {})."
                     .format(solver)))

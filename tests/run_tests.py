@@ -243,7 +243,7 @@ class StudyTests(unittest.TestCase):
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "greenampt", "runon": True}})
             f, _ = checks.run_checks(s)
-            self.assertTrue(any("11.2.0" in t for t in checks.blocking(f)), f)
+            self.assertTrue(any("13.2.0" in t for t in checks.blocking(f)), f)
             engine.losses_level = lambda: 2
             f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
@@ -452,9 +452,9 @@ class EngineTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-    @unittest.skipUnless(engine.losses_level() >= 2, "this Boann has no 11.2.0 losses")
+    @unittest.skipUnless(engine.losses_level() >= 2, "this Boann has no 13.2.0 losses")
     def test_losses_run_soak_up_rain(self):
-        """Boann 11.2.0: rain with Green-Ampt losses (ponded water soaking in) and snowmelt on
+        """Boann 13.2.0: rain with Green-Ampt losses (ponded water soaking in) and snowmelt on
         the valley: the case has a [losses] table with Boann's own soil grids, the run loses
         water and its volume check closes."""
         tmp = tempfile.mkdtemp()
