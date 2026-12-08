@@ -196,6 +196,13 @@
                 <label>Melt rate series (hour, mm/h per line)<textarea id="lossMelt" rows="4"></textarea></label>
                 <label>Snow water equivalent on the ground (mm; empty = no limit)<input id="lossSwe" type="number" min="0" step="any"></label>
               </details>
+              <details><summary>Return flow</summary>
+                <p class="muted small">Part of the water that soaks in comes back onto the ground later (interflow), so the falling limb and the gaps between bursts do not run too low.</p>
+                <div class="grid2">
+                  <label>Share that comes back (0-1; empty = none)<input id="lossReturn" type="number" min="0" max="1" step="0.05"></label>
+                  <label>Time constant (hours)<input id="lossReturnHours" type="number" min="0" step="any"></label>
+                </div>
+              </details>
             </div>
           </div>
           <!-- structures -->

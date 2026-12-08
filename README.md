@@ -72,6 +72,11 @@ GPU (Metal).
    starts from typical values and every value can be changed.
 3. **Water**: a dam breach (peak flow, time to peak, duration → a hydrograph), any flow
    hydrograph (hour, m3/s), and/or rain over the whole area (a total over hours, or a series).
+   **Losses** (off by default; acc, fv and nit on the uniform grid): the ground soaks up part of
+   the rain by curve number (one value, or from NLCD land cover and a soil group) or Green-Ampt
+   (soil texture and starting wetness). Also: ponded water soaking in (Green-Ampt), frozen
+   ground, snowmelt (a melt series and the snow water on the ground), soil recovery after a dry
+   spell, and return flow (a share of the soaked-in water coming back over a time constant).
 4. **Structures and breaklines**: draw a culvert from its upstream end to its downstream end, and a
    bridge along its upstream deck edge. Culverts: pipe or box, size, barrels, inverts (empty =
    the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv and nit.
@@ -227,5 +232,5 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 ## Not yet (planned)
 
-- Infiltration and losses (in Boann's next release), editing the quadtree block map by hand.
+- Editing the quadtree block map by hand; losses on the quadtree (Boann's quadtree engines refuse them).
 - An ensembles UI and a signed Windows installer.

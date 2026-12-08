@@ -47,6 +47,8 @@ GRIDS = (
     (".bed", "final_bed", "m", "bed elevation after an in-terrain breach"),
     (".coarse.max", "coarse_peak_depth", "m", "peak water depth on the coarse solver grid"),
     (".coarse.inittm", "coarse_arrival_time", "h", "arrival time on the coarse solver grid"),
+    (".infil", "infiltrated_depth", "m", "water the ground soaked up (losses)"),
+    (".swe", "snow_water_left", "m", "snow water equivalent left on the ground (losses)"),
 )
 
 ALL_PRODUCTS = ("tif", "nc", "csv", "geojson")
@@ -929,6 +931,11 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         },
         "warnings": manifest_warnings(stats, mass_pct, crs),
     }
+    if stats.get("losses"):
+        run["losses"] = dict(stats["losses"])
+        for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3"):
+            if stats.get(k) is not None:
+                run["losses"][k] = stats[k]
     if stats.get("samples"):
         run["sampling"] = {"sampleint_s": stats.get("sample_interval_s"),
                            "samples": stats.get("samples"),
@@ -941,7 +948,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
             run["min_time_step_at_s"] = float(m[k, 0])
     engine_files = [root + ext for ext in (".max", ".maxVc", ".maxDV", ".inittm", ".maxtm",
                                            ".mxe", ".mass", ".discharge", ".bed", ".pool",
-                                           ".coarse.max", ".coarse.inittm")
+                                           ".coarse.max", ".coarse.inittm", ".infil", ".swe")
                     if os.path.isfile(root + ext)]
     run["outputs"] = [_file_entry(p) for p in engine_files + written]
     out = root + "_run.json"
