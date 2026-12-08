@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+- Losses: the ground can soak up part of the rain (Water step, "Losses"). Curve number (one
+  value, or from NLCD land cover with a soil group A-D through Boann's TR-55 table) or
+  Green-Ampt (a USDA soil texture and its wetness at the start, through Boann's Rawls et al.
+  1983 table). With Boann 13.2.0 or newer also: ponded water soaking in (Green-Ampt), frozen
+  ground (restricted / limited / unlimited, with a thaw time), snowmelt (a melt-rate series and
+  the snow water equivalent on the ground) and soil recovery after a dry spell. Off by default.
+- The case gets a [losses] table and its grids come from `boann losses` (Boann's own tables). The
+  checks stop a study whose copy of Boann is too old for what it asks, or that asks for a
+  solver without losses (dg2, fv2), and warn when there is no rain or melt for them to act on.
+  Snowmelt alone counts as water in the model.
+- The PDF report lists the losses and the volume soaked up; the run record keeps Boann's losses
+  totals; the infiltrated depth comes out as run_infiltrated_depth.tif (Boann 13.2.0).
+- The bundled Boann (13.1.0) has the rain losses (curve number, Green-Ampt); run-on, frozen
+  ground, snowmelt and recovery are greyed out until the app is re-vendored on Boann 13.2.0, or
+  runs with BOANN_HOME set to a newer clone. Losses run on the uniform grid only: the checks stop
+  losses on the quadtree (Boann's quadtree engines refuse them).
+
 ## 0.4.0
 
 - Boann 13.1.0 (boann repo 307e287, an export of DWR_Plugins main eafc149), was 11.0.0. It
