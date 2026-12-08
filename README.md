@@ -158,9 +158,10 @@ the app ships and was tested with, and the app's header says when the one runnin
 
 All of the app's own code was written for this app. It has no third-party JavaScript and no
 Python dependency except numpy (pyproj optional), so the app's code carries no GPL code. The
-Boann copy in `vendor/boann` is a different matter: its DG2 solver still uses a reconstruction
-that is to be rewritten clean-room, so do not publish the bundles under an open licence until
-that is done, or leave DG2 out (below).
+Boann copy in `vendor/boann` is a different matter. Up to Boann 11 its DG2 solver used a
+reconstruction that had to be rewritten clean-room; Boann 12.0.0 did that rewrite, so the DG2
+in this copy (13.1.0) is the clean-room one. Public builds still leave DG2 out (below) until
+that is signed off, and do not publish the bundles under an open licence before then.
 
 **Public builds leave DG2 out.** `build_bundle.py --no-dg2` and `build_qgis_plugin.py --no-dg2`
 run `tools/strip_dg2.py` on the build's copy of Boann (never on `vendor/boann`): the DG2 engine,

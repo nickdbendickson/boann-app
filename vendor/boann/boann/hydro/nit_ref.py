@@ -28,6 +28,9 @@ Options (10.5.0, ported from Segais's clean-room NIT, segais #24 / #25; both off
   * slope_gate (lo, hi): the slope rule's drop d is multiplied by gate(|zmean_L - zmean_R| / dx),
     0 at or below bed slope lo, 1 at or above hi, linear between, so gentle faces fall back toward
     the subedge rule.
+Conveyance ladders (13.1.0, off unless the tables carry them, nit_tables.conv_ladders): every
+face's sum(d_k) and sum(d_k^(5/3)) come from its ladder (nit_tables.conv_lookup) instead of the
+r sub-edges; the rest of the step is unchanged.
 
 Spec gaps decided here (and reported to the spec owner):
   * K has a floor of 1e-10 m (Segais's value), so a face whose sub-edge depths underflow in float32
@@ -41,6 +44,8 @@ Spec gaps decided here (and reported to the spec owner):
   * The storage limit runs over inner faces only (an edge's ghost cell has no plan area).
 """
 import numpy as np
+
+from .nit_tables import conv_lookup
 
 G = 9.81
 H_DRY = 1e-3
@@ -147,21 +152,29 @@ class Model:
         return d
 
     def _inner_x(self, eta):
-        """(face level, sub-edge depths, wet top level max(eL, eR)) on the inner x faces 1..nx-1."""
+        """(face (A, h, K), wet top level max(eL, eR)) on the inner x faces 1..nx-1."""
         t = self.t
         eL, eR = eta[:, :-1], eta[:, 1:]
         top = np.maximum(eL, eR)
         ef = top - self._drop(eL, eR, t.zmean[:, :-1], t.zmean[:, 1:])
-        d = np.maximum(ef[..., None] - t.sx[:, 1:-1, :], 0.0)
-        return ef, d, top
+        return self._face(ef, t.sx[:, 1:-1, :], None if t.cx is None else t.cx[:, 1:-1, :]), top
 
     def _inner_y(self, eta):
         t = self.t
         eL, eR = eta[:-1, :], eta[1:, :]
         top = np.maximum(eL, eR)
         ef = top - self._drop(eL, eR, t.zmean[:-1, :], t.zmean[1:, :])
-        d = np.maximum(ef[..., None] - t.sy[1:-1, :, :], 0.0)
-        return ef, d, top
+        return self._face(ef, t.sy[1:-1, :, :], None if t.cy is None else t.cy[1:-1, :, :]), top
+
+    def _face(self, ef, sill, lad):
+        """(A, h, K) of faces at levels ef: from the sub-edges, or from the ladders when on."""
+        if lad is None:
+            return self._hk(np.maximum(ef[..., None] - sill, 0.0))
+        t = self.t
+        sd, sk = conv_lookup(lad, ef)
+        A = sd * t.dxf
+        K = np.maximum(sk * t.dxf / t.dx, K_MIN)
+        return A, A / t.dx, K
 
     def _hk(self, d):
         """(wet area A, mean depth h, conveyance depth K) of faces with sub-edge depths d."""
@@ -170,15 +183,18 @@ class Model:
         K = np.maximum(np.cumsum(d ** (5.0 / 3.0), axis=-1)[..., -1] * t.dxf / t.dx, K_MIN)
         return A, A / t.dx, K
 
-    def _q(self, q, d, S, nf, dt, q_up=None, q_dn=None):
-        A, h, K = self._hk(d)
+    def _q(self, q, hk, S, nf, dt, q_up=None, q_dn=None):
+        A, h, K = hk
         qb = q
         if self.theta_min > 0.0 and q_up is not None:       # inner faces only
             hs = np.where(A > A_DRY, h, 1.0)
             c = np.minimum(np.abs(q) / hs, np.sqrt(G * hs))
             th = np.maximum(1.0 - dt / self.t.dx * c, self.theta_min)
             qb = th * q + (1.0 - th) * np.where(q >= 0.0, q_up, q_dn)
-        qn = (qb - G * h * dt * S) / (1.0 + G * dt * nf * nf * np.abs(q) * h / (K * K))
+        # friction on the NEW discharge, q (1 + c |q|) = num solved exactly (13.0.0)
+        num = qb - G * h * dt * S
+        c = G * dt * nf * nf * h / (K * K)
+        qn = 2.0 * num / (1.0 + np.sqrt(1.0 + 4.0 * c * np.abs(num)))
         return np.where(A > A_DRY, qn, 0.0)
 
     # -- edges -----------------------------------------------------------------------------
@@ -198,6 +214,13 @@ class Model:
         j, i = np.arange(ny), np.full(ny, nx - 1)
         return j, i, t.sx[:, nx], j, np.maximum(i - 1, 0), 1.0
 
+    def _edge_lad(self, side):
+        """The conveyance ladders of a side's edge faces, or None (off)."""
+        t = self.t
+        if t.cx is None:
+            return None
+        return {"N": t.cy[0], "S": t.cy[self.ny], "W": t.cx[:, 0], "E": t.cx[:, self.nx]}[side]
+
     def _edge_faces(self, eta, q_prev, side, dt, levels):
         """New discharge (east/south positive) of one side's edge faces."""
         t = self.t
@@ -211,11 +234,10 @@ class Model:
         ein = np.where(inner_ok, eta[jn, inn], t.zbed[j, i])
         eg = np.where(kind == FREE, ec - np.abs(ec - ein), lev)
         ef = np.maximum(ec, eg)
-        d = np.maximum(ef[:, None] - sill, 0.0)
         qo_prev = sgn * q_prev                                   # outward previous discharge
         q0 = np.where(kind == FREE, np.abs(qo_prev), qo_prev)
         S = (eg - ec) / t.dx                                     # outward surface slope
-        qo = self._q(q0, d, S, self.n[j, i], dt)
+        qo = self._q(q0, self._face(ef, sill, self._edge_lad(side)), S, self.n[j, i], dt)
         out_only = (kind == FREE) | (lev < t.zbed[j, i])
         qo = np.where(out_only & (qo < 0.0), 0.0, qo)
         qo = np.where((kind != CLOSED) & self.ok[j, i], qo, 0.0)
@@ -231,20 +253,20 @@ class Model:
         ux = np.zeros((ny, nx))
         uy = np.zeros((ny, nx))
 
-        def spd(q, d):
-            _A, h, _K = self._hk(d)
+        def spd(q, hk):
+            _A, h, _K = hk
             out = np.zeros(q.shape)
             np.divide(np.abs(q), h, out=out, where=h > H_VEL)
             return out
         if nx > 1:
-            _ef, d, _top = self._inner_x(eta)
-            v = spd(self.qx[:, 1:-1], d)
+            hk, _top = self._inner_x(eta)
+            v = spd(self.qx[:, 1:-1], hk)
             v = np.where(self.ok[:, :-1] & self.ok[:, 1:], v, 0.0)
             ux[:, :-1] = np.maximum(ux[:, :-1], v)
             ux[:, 1:] = np.maximum(ux[:, 1:], v)
         if ny > 1:
-            _ef, d, _top = self._inner_y(eta)
-            v = spd(self.qy[1:-1, :], d)
+            hk, _top = self._inner_y(eta)
+            v = spd(self.qy[1:-1, :], hk)
             v = np.where(self.ok[:-1, :] & self.ok[1:, :], v, 0.0)
             uy[:-1, :] = np.maximum(uy[:-1, :], v)
             uy[1:, :] = np.maximum(uy[1:, :], v)
@@ -252,8 +274,8 @@ class Model:
         for side, q, a in (("W", self.qx[:, 0], ux), ("E", self.qx[:, nx], ux),
                            ("N", self.qy[0, :], uy), ("S", self.qy[ny, :], uy)):
             j, i, sill, _jn, _in, _s = self._edge_cells(side)
-            d = np.maximum(eta[j, i][:, None] - sill, 0.0)
-            a[j, i] = np.maximum(a[j, i], np.where(self.ok[j, i], spd(q, d), 0.0))
+            hk = self._face(eta[j, i], sill, self._edge_lad(side))
+            a[j, i] = np.maximum(a[j, i], np.where(self.ok[j, i], spd(q, hk), 0.0))
         return ux, uy
 
     def depth(self):
@@ -280,8 +302,7 @@ class Model:
                                     self.ok[:-1, :] & self.ok[1:, :])):
             if okp.size == 0:
                 continue
-            _ef, d, top = inner(self.eta)
-            _A, hf, _K = self._hk(d)
+            (_A, hf, _K), top = inner(self.eta)
             aL = np.sum(sl < top[..., None], axis=-1) * t.asub
             aR = np.sum(sr < top[..., None], axis=-1) * t.asub
             a = np.maximum(np.minimum(aL, aR), t.asub)
@@ -318,16 +339,16 @@ class Model:
         qx = np.zeros_like(self.qx)
         qy = np.zeros_like(self.qy)
         if nx > 1:
-            _ef, d, _top = self._inner_x(eta)
+            hk, _top = self._inner_x(eta)
             S = (eta[:, 1:] - eta[:, :-1]) / dx
             nf = 0.5 * (self.n[:, :-1] + self.n[:, 1:])
-            q = self._q(self.qx[:, 1:-1], d, S, nf, dt, self.qx[:, :-2], self.qx[:, 2:])
+            q = self._q(self.qx[:, 1:-1], hk, S, nf, dt, self.qx[:, :-2], self.qx[:, 2:])
             qx[:, 1:-1] = np.where(ok[:, :-1] & ok[:, 1:], q, 0.0)
         if ny > 1:
-            _ef, d, _top = self._inner_y(eta)
+            hk, _top = self._inner_y(eta)
             S = (eta[1:, :] - eta[:-1, :]) / dx
             nf = 0.5 * (self.n[:-1, :] + self.n[1:, :])
-            q = self._q(self.qy[1:-1, :], d, S, nf, dt, self.qy[:-2, :], self.qy[2:, :])
+            q = self._q(self.qy[1:-1, :], hk, S, nf, dt, self.qy[:-2, :], self.qy[2:, :])
             qy[1:-1, :] = np.where(ok[:-1, :] & ok[1:, :], q, 0.0)
         # 4. open edge faces
         qx[:, 0] = self._edge_faces(eta, self.qx[:, 0], "W", dt, levels)
@@ -361,19 +382,17 @@ class Model:
                 + np.maximum(qy[0, :], 0.0).sum() + np.maximum(-qy[ny, :], 0.0).sum())
         self.vol_out += float(e_out) * dt * dx
         self.vol_in += float(e_in) * dt * dx
-        # 6. continuity on volume, then clamp at 0
+        # 6. continuity on volume (no clamp yet: the limiter counted this step's point inflow and
+        # rain as available, so the volume may dip below 0 until they are added; 13.0.0)
         dV = dt * dx * ((qx[:, :-1] - qx[:, 1:]) + (qy[:-1, :] - qy[1:, :]))
         V = np.where(ok, self.V + dV, 0.0)
-        clip = np.where(V < 0.0, -V, 0.0)
-        self.vol_clipped += float(clip.sum())
-        V = np.maximum(V, 0.0)
         # 7. point inflows, in deck order
         for (j, i, kind, si, _v) in self.points:
             if kind != "QVAR":
                 continue
             add = samp[si] * dx * dt
-            if V[j, i] + add < 0.0:
-                add = -V[j, i]
+            if add < 0.0 and V[j, i] + add < 0.0:
+                add = -V[j, i] if V[j, i] > 0.0 else 0.0
             V[j, i] += add
             self.vol_in += add
         # 8. rainfall
@@ -382,6 +401,10 @@ class Model:
             V = V + r
             self.vol_rain += float(r.sum())
             self.vol_in += float(r.sum())
+        # clamp at 0 after the step's inflow and rain
+        clip = np.where(V < 0.0, -V, 0.0)
+        self.vol_clipped += float(clip.sum())
+        V = np.maximum(V, 0.0)
         # 9. point levels
         for (j, i, kind, si, v) in self.points:
             if kind == "QVAR":

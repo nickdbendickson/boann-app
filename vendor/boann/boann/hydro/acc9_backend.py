@@ -48,7 +48,7 @@ def _params_cls(real):
         """struct Params of kernels_acc9.metal, field for field."""
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
-            "n_culv", "n_bface", "bbase", "n_zface", "zbase")] + [(n, real) for n in (
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "loss")] + [(n, real) for n in (
                 "dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max", "theta", "arr_depth",
                 "t_end", "t_soft", "t_base")]
     return Params
@@ -58,13 +58,14 @@ Params64 = _params_cls(ctypes.c_double)
 Params32 = _params_cls(ctypes.c_float)
 
 
-def layout(ny, nx, n_src, n_series, real, n_cblock=0):
+def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False):
     """[(name, dtype, count)] in the order of kernels_acc9.metal's buffer indices 0..26.
-    n_cblock: reals of the culvert block that follows the series in ser_ab."""
+    n_cblock: reals of the culvert block that follows the series in ser_ab. loss: nm carries a
+    second grid, each cell's rainfall factor (losses.py; Params.loss)."""
     cells = ny * nx
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = real, np.uint32
-    return [("z", f, cells), ("nm", f, cells), ("ok", np.uint8, cells), ("h", f, cells),
+    return [("z", f, cells), ("nm", f, cells * (2 if loss else 1)), ("ok", np.uint8, cells), ("h", f, cells),
             ("qx", f, xf), ("qy", f, yf), ("qxn", f, xf), ("qyn", f, yf), ("fac", f, cells),
             ("inq", f, cells), ("hmax", f, cells), ("tmax", f, cells), ("arr", f, cells),
             ("vmax", f, cells), ("dvmax", f, cells), ("emax", f, cells),

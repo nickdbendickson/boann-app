@@ -15,11 +15,11 @@ Results on the fine grid as the quadtree FV1 writes them: a fine leaf's own valu
 leaf holds one water level over its fine beds that keeps its volume, and its speed, arrival and time of peak spread over
 the fine cells it wets.
 
-Culverts (0.2.0, Boann 11.5.0): the uniform ACC's culvert links, word for word. Every inlet and
+Culverts (0.2.0, Boann 12.4.0): the uniform ACC's culvert links, word for word. Every inlet and
 outlet patch cell and level cell is kept fine (also on a block map read back), so k_head reads and plans them as on the uniform
 grid.
 
-Bridges (0.2.0, Boann 11.5.0): the uniform ACC's bridge face update, word for word, on bridge
+Bridges (0.2.0, Boann 12.4.0): the uniform ACC's bridge face update, word for word, on bridge
 faces whose two cells are kept fine (the face's slope over dx, as on the uniform grid).
 
 Not on the quadtree yet (refused, never dropped): an in-terrain breach.
@@ -45,7 +45,7 @@ from . import qtmesh
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC on a quadtree (local inertial, block quadtree)"
-VERSION = "0.2.0"     # 0.2.0 (Boann 11.5.0): culvert links and bridges. 0.1.0 (Boann 11.4.0): first quadtree ACC (CPU, Metal, OpenCL)
+VERSION = "1.0.0"     # 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
 
 G, H_DRY, H_VEL, H_MAX = e9.G, e9.H_DRY, e9.H_VEL, e9.H_MAX
 NODATA = e9.NODATA
@@ -54,6 +54,9 @@ BATCH_STEPS = e9.BATCH_STEPS
 
 def refuse(d):
     """Stop on what the quadtree does not run yet, rather than run the deck without it."""
+    if getattr(d, "losses", None) is not None:
+        raise EngineError("the .par file asks for rainfall losses, which Boann's quadtree ACC "
+                          "does not run yet. Use the ACC engine (--solver acc) for losses.")
     if getattr(d, "breach", None) is not None:
         raise EngineError("the .par file has a breachfile, which Boann's quadtree ACC does not "
                           "lower into the bed yet. Use the ACC engine (--solver acc).")
