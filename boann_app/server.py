@@ -106,7 +106,7 @@ class App(object):
                 raise StudyError("fix these first: " + " ".join(stop))
             s.clear_results()
             case = s.write_model()
-            self.runs[sid] = engine.Run(case, s.solver, summary.get("cells"),
+            self.runs[sid] = engine.Run(case, s.engine_solver, summary.get("cells"),
                                         on_done=lambda: _finish(s))
             return self.runs[sid].status()
 
@@ -300,6 +300,30 @@ class Handler(BaseHTTPRequestHandler):
                 m = d["mask"]
             rgba = _mask_rgba(m)
             return self._send(200, raster.png_bytes(rgba), "image/png")
+        if what == "mesh" and method == "POST":
+            if not s.quadtree:
+                raise StudyError("set the grid to quadtree first")
+            case = s.write_model()
+            try:
+                st = engine.mesh_preview(case)
+            except RuntimeError as e:
+                raise StudyError(str(e))
+            p = os.path.join(s.model, "results", "run_blocks.asc")
+            g = raster.read_asc(p)
+            k = s.k
+            st["bounds"] = [g.xll / k, g.yll / k, (g.xll + g.nx * g.dx) / k,
+                            (g.yll + g.ny * g.dx) / k]
+            st["tol"] = s.cfg["mesh_tol"]
+            with s.lock:
+                s.cfg["mesh_preview"] = st
+                s.save()
+            return self._send(200, a.study_json(sid))
+        if what == "blocks.png":
+            p = os.path.join(s.model, "results", "run_blocks.asc")
+            if not os.path.isfile(p):
+                raise LookupError("no grid preview yet")
+            return self._send(200, raster.png_bytes(_blocks_rgba(raster.read_asc(p).z)),
+                              "image/png")
         if what == "landcover" and method == "POST":
             classes = s.landcover_classes()
             vals, counts = _unique(classes)
@@ -475,6 +499,22 @@ def np_load(p):
 def _unique(a):
     import numpy as np
     return np.unique(a, return_counts=True)
+
+
+BLOCK_COLOURS = ((1, (0, 0, 0, 0)), (2, (253, 212, 158, 150)), (4, (239, 101, 72, 160)),
+                 (8, (127, 0, 0, 170)))
+
+
+def _blocks_rgba(z):
+    """The block map (cell size per tile) as colours: finest clear, 2x / 4x / 8x warmer."""
+    import numpy as np
+    fin = z[np.isfinite(z)]
+    finest = float(fin.min()) if fin.size else 1.0
+    rgba = np.zeros(z.shape + (4,), dtype=np.uint8)
+    ratio = np.where(np.isfinite(z), np.round(z / finest), 0)
+    for r, col in BLOCK_COLOURS:
+        rgba[ratio == r] = col
+    return rgba
 
 
 def _mask_rgba(m):

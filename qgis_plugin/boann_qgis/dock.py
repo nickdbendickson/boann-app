@@ -121,6 +121,15 @@ class BoannDock(QDockWidget):
         f.addRow("Manning's n", self.rough)
         self.lc = QCheckBox("Manning's n from NLCD land cover (lower 48)")
         f.addRow("", self.lc)
+        self.qt = QCheckBox("Quadtree grid: bigger cells where the ground is flat (acc, fv)")
+        f.addRow("", self.qt)
+        self.qtTol = QComboBox()
+        for v, t in ((0.10, "10 cm (most detail)"), (0.25, "25 cm"), (0.50, "50 cm (fewest cells)")):
+            self.qtTol.addItem(t, v)
+        self.qtTol.setToolTip("Cells grow to 2, 4 or 8 times where the ground under them varies "
+                              "less than this; channels, breaklines, inflows, culverts and gauges "
+                              "keep the finest cell.")
+        f.addRow("Bigger cells below", self.qtTol)
         lay.addWidget(g)
         # water
         g = QGroupBox("Water")
@@ -147,19 +156,24 @@ class BoannDock(QDockWidget):
         f.addRow("Rain over", self.rainH)
         lay.addWidget(g)
         # structures, gauges
-        g = QGroupBox("Culverts, bridges, gauges (layers)")
+        g = QGroupBox("Culverts, bridges, breaklines, gauges (layers)")
         f = QFormLayout(g)
         self.culvBox = self._layer_box(QgsMapLayerProxyModel.LineLayer)
         self.culvBox.setToolTip("Lines from the upstream end to the downstream end. Fields used: "
                                 "name, shape (box/pipe), span, rise (or diameter), barrels, "
-                                "inv_up, inv_dn, n, inlet (metres). Runs on acc, fv, nit.")
+                                "inv_up, inv_dn, n, inlet, blocked, block_method (metres). Runs on acc, fv, nit.")
         self.bridgeBox = self._layer_box(QgsMapLayerProxyModel.LineLayer)
         self.bridgeBox.setToolTip("Lines along the upstream deck edge, abutment to abutment. "
                                   "Fields used: name, deck_top, low_chord, piers, pier_width "
-                                  "(metres). Runs on acc.")
+                                  "(metres). Runs on acc, fv, nit.")
+        self.breakBox = self._layer_box(QgsMapLayerProxyModel.LineLayer)
+        self.breakBox.setToolTip("Lines along the top of road and rail fills, levees and dam "
+                                 "crests. Field used: crest_z (metres; empty = the highest "
+                                 "ground across the line from the DEM). Runs on acc and fv.")
         self.gaugeBox = self._layer_box(QgsMapLayerProxyModel.PointLayer)
         f.addRow("Culverts", self.culvBox)
         f.addRow("Bridges", self.bridgeBox)
+        f.addRow("Breaklines", self.breakBox)
         f.addRow("Gauges", self.gaugeBox)
         lay.addWidget(g)
         # check and run
@@ -274,6 +288,9 @@ class BoannDock(QDockWidget):
         self.hours.setValue(c["hours"])
         self.rough.setValue(c["roughness"])
         self.lc.setChecked(bool(c.get("landcover")))
+        self.qt.setChecked(c.get("mesh") == "quadtree")
+        j = self.qtTol.findData(c.get("mesh_tol", 0.10))
+        self.qtTol.setCurrentIndex(max(j, 0))
         self.breach_xy = None
         for q in c["inflows"]:
             if q.get("kind") == "breach" and q.get("breach"):
@@ -518,7 +535,9 @@ class BoannDock(QDockWidget):
         crs = self._dem_layer().crs()
         c = {"preset": self.presetBox.currentData(), "hours": self.hours.value(),
              "roughness": self.rough.value(), "landcover": self.lc.isChecked(),
-             "area": self.study.cfg.get("area"), "watershed": self.outlet}
+             "area": self.study.cfg.get("area"), "watershed": self.outlet,
+             "mesh": "quadtree" if self.qt.isChecked() else "uniform",
+             "mesh_tol": self.qtTol.currentData()}
         inflows = [q for q in self.study.cfg["inflows"] if q.get("kind") != "breach"]
         if self.breach_xy:
             b = {"peak": self.peak.value(), "tp": self.tp.value(),
@@ -533,6 +552,8 @@ class BoannDock(QDockWidget):
             c["culverts"] = common.culverts_from(self.culvBox.currentLayer(), crs)
         if self.bridgeBox.currentLayer() is not None:
             c["bridges"] = common.bridges_from(self.bridgeBox.currentLayer(), crs)
+        if self.breakBox.currentLayer() is not None:
+            c["breaklines"] = common.breaklines_from(self.breakBox.currentLayer(), crs)
         if self.gaugeBox.currentLayer() is not None:
             c["gauges"] = common.points_from(self.gaugeBox.currentLayer(), crs)
         self.study.update(c)
@@ -570,7 +591,7 @@ class BoannDock(QDockWidget):
         self.study.clear_results()
         case = self.study.write_model()
         try:
-            self.run = engine.Run(case, self.study.solver, summary.get("cells"))
+            self.run = engine.Run(case, self.study.engine_solver, summary.get("cells"))
         except Exception as e:
             self._say("<b style='color:#b3261e'>Boann could not start: {}</b>".format(e))
             return

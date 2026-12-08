@@ -135,6 +135,8 @@ struct Params {
     uint n_wl;            // water-level (HFIX / HVAR) edge faces, s_cell / s_series [n_src ..)
     uint n_bface;         // unused here (FV1's bridge faces, 10.11.0; keeps the layout)
     uint bbase;           // unused here (FV1's bridge block offset; keeps the layout)
+    uint n_zface;         // unused here (FV1's breakline crest faces, 11.1.0; keeps the layout)
+    uint zbase;           // unused here (FV1's crest block offset; keeps the layout)
 };
 
 // Buffer layout for the FV2 scheme (its own order, 0..29; Params at 30, the last Metal slot).

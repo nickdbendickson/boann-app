@@ -38,6 +38,7 @@ class RunStudy(QgsProcessingAlgorithm):
     DEM, EXTENT, PRESET, HOURS, N, LANDCOVER = "DEM", "EXTENT", "PRESET", "HOURS", "N", "LANDCOVER"
     BREACH, PEAK, TP, DUR, RAIN, RAINH = "BREACH", "PEAK", "TP", "DURATION", "RAIN_MM", "RAIN_H"
     CULVERTS, BRIDGES, GAUGES, NAME, FOLDER = "CULVERTS", "BRIDGES", "GAUGES", "NAME", "FOLDER"
+    BREAKLINES, QUADTREE, QTTOL = "BREAKLINES", "QUADTREE", "QUADTREE_TOL"
 
     def name(self):
         return "runstudy"
@@ -74,6 +75,9 @@ class RunStudy(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterNumber(self.RAINH, "Rain over (hours)", QgsProcessingParameterNumber.Double, 6.0, minValue=0.01))
         self.addParameter(QgsProcessingParameterFeatureSource(self.CULVERTS, "Culverts (lines, upstream end first)", [QgsProcessing.TypeVectorLine], optional=True))
         self.addParameter(QgsProcessingParameterFeatureSource(self.BRIDGES, "Bridges (lines along the upstream deck edge)", [QgsProcessing.TypeVectorLine], optional=True))
+        self.addParameter(QgsProcessingParameterFeatureSource(self.BREAKLINES, "Breaklines (road / rail fills, levees: lines along the crest; crest_z field optional)", [QgsProcessing.TypeVectorLine], optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(self.QUADTREE, "Quadtree grid (bigger cells where the ground is flat; acc and fv)", False))
+        self.addParameter(QgsProcessingParameterNumber(self.QTTOL, "Quadtree: bigger cells where the ground varies less than (m)", QgsProcessingParameterNumber.Double, 0.10, minValue=0.02, maxValue=2.0))
         self.addParameter(QgsProcessingParameterFeatureSource(self.GAUGES, "Gauges (points)", [QgsProcessing.TypeVectorPoint], optional=True))
         self.addParameter(QgsProcessingParameterString(self.NAME, "Study name", "QGIS study"))
         self.addParameter(QgsProcessingParameterFile(self.FOLDER, "Studies folder", QgsProcessingParameterFile.Folder, defaultValue=common.WORKSPACE, optional=True))
@@ -97,7 +101,9 @@ class RunStudy(QgsProcessingAlgorithm):
                    "hours": self.parameterAsDouble(p, self.HOURS, context),
                    "roughness": self.parameterAsDouble(p, self.N, context),
                    "landcover": self.parameterAsBool(p, self.LANDCOVER, context),
-                   "area": None, "inflows": [], "rain": None}
+                   "area": None, "inflows": [], "rain": None,
+                   "mesh": "quadtree" if self.parameterAsBool(p, self.QUADTREE, context) else "uniform",
+                   "mesh_tol": self.parameterAsDouble(p, self.QTTOL, context)}
             if ext is not None and not ext.isEmpty():
                 cfg["area"] = [ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()]
             if p.get(self.BREACH):
@@ -113,6 +119,7 @@ class RunStudy(QgsProcessingAlgorithm):
                 cfg["rain"] = [[0, rain / h], [h, rain / h], [h + 0.001, 0]]
             for key, fn, kind in ((self.CULVERTS, common.culverts_from, "culverts"),
                                   (self.BRIDGES, common.bridges_from, "bridges"),
+                                  (self.BREAKLINES, common.breaklines_from, "breaklines"),
                                   (self.GAUGES, common.points_from, "gauges")):
                 src = self.parameterAsSource(p, key, context)
                 cfg[kind] = fn(src, crs) if src is not None else []
@@ -129,7 +136,7 @@ class RunStudy(QgsProcessingAlgorithm):
         s.clear_results()
         case = s.write_model()
         feedback.pushInfo("Boann case: " + case)
-        run = engine.Run(case, s.solver, summary.get("cells"))
+        run = engine.Run(case, s.engine_solver, summary.get("cells"))
         shown = 0
         while run.state in ("starting", "running", "cancelling"):
             if feedback.isCanceled():

@@ -28,14 +28,16 @@ import numpy as np
 from . import acc9_backend as ab
 from . import bc9
 from . import bridge as br
+from . import breakline as bl
 from . import culvert as cv
+from . import losses
 from . import restart
 from . import tracker
 from . import deckio as dio
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC (local inertial)"
-VERSION = "11.0.0"   # 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
+VERSION = "13.0.0"   # 13.0.0: friction on the new discharge (thin-sheet pulses); 11.2.0: rainfall losses (losses.py; off by default); 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
 
 G = 9.81                 # spec constant g
 H_DRY = 1.0e-3
@@ -147,6 +149,8 @@ class Deck:
             a = np.asarray(a, np.float64)
             a = np.where(np.isfinite(a) & (a != nods), a, 0.0)
             self.h0 = np.where(self.valid & (a > 0.0), a, 0.0)
+        # rainfall losses (losses.py, Boann 11.2.0): None unless the deck names a method
+        self.losses = losses.from_par(par, self.wd, self.z.shape, self.valid)
         # boundaries, rain, gauges, breach (bc9)
         self.grid = bc9.Grid(self.nx, self.ny, self.dx, self.xll, self.yll, self.valid)
         try:
@@ -160,6 +164,10 @@ class Deck:
             raise EngineError(str(e))
         except OSError as e:
             raise EngineError("cannot read a deck file: {}".format(e))
+        if self.losses is not None and self.rain is None:
+            notes.append("'losses' does nothing without a rainfall file: the losses take only the "
+                         "rain (losses.py); this deck runs without them.")
+            self.losses = None
         # culverts (culvert.py): links between an inlet and an outlet patch of cells
         self.culverts = []
         self.culvert_settings = None
@@ -182,6 +190,16 @@ class Deck:
                 raise EngineError(str(e))
             except OSError as e:
                 raise EngineError("cannot read the bridge file: {}".format(e))
+        # breaklines (breakline.py): crest elevations on the faces a line runs along
+        self.crest = {}
+        lf = path("breaklinefile")
+        if lf:
+            try:
+                self.crest = bl.load(lf, self.grid, self.z, par, self.wd)
+            except bl.BreaklineError as e:
+                raise EngineError(str(e))
+            except OSError as e:
+                raise EngineError("cannot read the breakline file: {}".format(e))
 
     def snapshot_times(self):
         if not (0.0 < self.saveint <= self.sim_time):
@@ -268,19 +286,25 @@ class Engine:
         self.rain = rain
         bblock, bbits = (br.kernel_pack(d.bridges, d.bridge_settings) if d.bridges
                          else (np.zeros(0), []))
+        zblock, zbits = (bl.kernel_pack(d.crest, d.nx) if d.crest else (np.zeros(0), []))
+        self.loss = d.losses is not None and rain != 0
         lay = ab.layout(d.ny, d.nx, len(s_cell), len(series), self.real,
-                        n_cblock=cblock.size + bblock.size)
+                        n_cblock=cblock.size + bblock.size + zblock.size, loss=self.loss)
         a = backend.allocate(lay)
         self.a = a
         cells = d.ny * d.nx
         a["z"][:cells] = d.z.ravel()
         a["nm"][:cells] = d.n.ravel()
+        if self.loss:
+            a["nm"][cells:2 * cells] = 1.0
         ok = d.valid.ravel().astype(np.uint8) * np.uint8(ab.OK_VALID)
         for c, k in zip(s_cell, s_kind):          # cells k_update runs point sources in
             if k == ab.CSTATE:
                 continue
             ok[int(c)] |= ab.OK_QVAR if k in (ab.QVAR, ab.CULV) else ab.OK_LEVEL
         for c, bit in bbits:                       # bridge faces, on the cell west / north
+            ok[int(c)] |= np.uint8(bit)
+        for c, bit in zbits:                       # breakline faces, on the cell west / north
             ok[int(c)] |= np.uint8(bit)
         a["ok"][:cells] = ok
         a["h"][:cells] = d.h0.ravel()
@@ -309,6 +333,10 @@ class Engine:
         self.bbase = 2 * len(series) + cblock.size
         if self.n_bface:
             a["ser_ab"][self.bbase:self.bbase + bblock.size] = bblock
+        self.n_zface = zblock.size // bl.BLOCK
+        self.zbase = self.bbase + bblock.size
+        if self.n_zface:
+            a["ser_ab"][self.zbase:self.zbase + zblock.size] = zblock
         self.always = _always_cells(d, s_cell, ekind)
         # dry-tile skip (kernels_acc9.metal): the step counter starts at 2 so a never-wet tile's
         # stamp 0 is always old; tiles with a point source or a level edge run every step, and
@@ -326,8 +354,10 @@ class Engine:
         p.n_src, p.n_series = len(s_cell), len(series)
         p.n_culv = self.n_culv
         p.n_bface, p.bbase = self.n_bface, self.bbase
+        p.n_zface, p.zbase = self.n_zface, self.zbase
         p.fric2d = 1 if d.fric2d else 0
         p.rain = rain
+        p.loss = 1 if self.loss else 0
         p.dx, p.dt_max, p.alpha, p.g = d.dx, d.dt_max, d.alpha, G
         p.h_dry, p.h_vel, p.h_max, p.theta = H_DRY, H_VEL, H_MAX, d.theta
         p.arr_depth = d.arr_depth
@@ -342,6 +372,11 @@ class Engine:
         them (the last step's)."""
         sdh = self.bk.arrays["sdh"]
         return [tuple(float(v) for v in sdh[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
+
+    def set_rain_factor(self, f):
+        """Each cell's share of the rain from now on (losses.py), the second grid of nm."""
+        n = self.d.ny * self.d.nx
+        self.bk.arrays["nm"][n:2 * n] = np.asarray(f, np.float64).ravel()
 
     def faces(self):
         d = self.d
@@ -465,6 +500,11 @@ def _run(d, bk, progress, cancel, say):
     # events a step lands on
     snaps = d.snapshot_times()
     ev = [bc9.event_times(d.bounds, d.rain, d.breach, d.sim_time), snaps, [d.sim_time]]
+    lo = d.losses if eng.loss else None
+    if lo is not None:
+        ev.append(lo.times(d.sim_time))       # the factors change only at these times
+        rain_ts, rain_rate = np.asarray(d.rain.t, np.float64), np.asarray(d.rain.v, np.float64)
+        say("rainfall losses: {} (factors every {:g} s)".format(lo.method, lo.lossint))
     events = np.unique(np.concatenate([np.asarray(e, np.float64) for e in ev]))
     events = events[(events > 0.0) & (events <= d.sim_time)]
     bed_times = set(np.round(d.breach.update_times(d.sim_time), 9)) if d.breach else set()
@@ -499,7 +539,8 @@ def _run(d, bk, progress, cancel, say):
     if snaps.size and not d.depthoff:
         dio._write_asc(_wd_name(root, 0), np.where(d.valid, h_now(), NODATA), d.xll, d.yll, d.dx)
     v_start = volume()
-    tot = dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0, steps=0)
+    tot = dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0, steps=0, rain_gross=0.0, loss=0.0)
+    loss_plan = dict(t_next=0.0, sumf=float(nvalid))
     mass_rows = []
     gauge_rows = []
     culvert_rows = []
@@ -538,6 +579,11 @@ def _run(d, bk, progress, cancel, say):
         next_mass, qin, qout, lastdt = rs["next_mass"], rs["qin"], rs["qout"], rs["lastdt"]
         v_start = rs["v_start"]
         tot.update(rs["tot"])
+        if lo is not None and rs.get("losses"):
+            # the interval's factors as they were, so the resumed run is the uninterrupted one
+            lo.restore(rs["losses"]["state"])
+            loss_plan.update(rs["losses"]["plan"])
+            eng.set_rain_factor(lo.factor)
         mass_rows[:] = [tuple(r) for r in rs["mass_rows"]]
         gauge_rows[:] = [list(r) for r in rs["gauge_rows"]]
         last_row.update(rs["last_row"])
@@ -550,7 +596,9 @@ def _run(d, bk, progress, cancel, say):
         ck.save(t, bk.arrays, {
             "win": eng.win, "next_mass": next_mass, "qin": qin, "qout": qout, "lastdt": lastdt,
             "v_start": v_start, "tot": tot, "mass_rows": mass_rows, "gauge_rows": gauge_rows,
-            "last_row": last_row, "mindt_int": mindt_int[0]}, tracker=trk)
+            "last_row": last_row, "mindt_int": mindt_int[0],
+            "losses": {"state": lo.state(), "plan": loss_plan} if lo is not None else None},
+            tracker=trk)
 
     while t < d.sim_time - 1e-9 * d.sim_time:
         if cancel is not None and cancel():
@@ -558,6 +606,12 @@ def _run(d, bk, progress, cancel, say):
         while ei < len(events) and events[ei] <= t + 1e-9 * max(1.0, t):
             ei += 1
         t_end = float(events[ei]) if ei < len(events) else d.sim_time
+        if lo is not None and t >= loss_plan["t_next"] - 1e-9 * max(1.0, t):
+            # a new loss interval (or a resumed run): each cell's share of its rain
+            t_next = min(lo.next_time(t), d.sim_time)
+            f = lo.plan(t, t_next, rain_ts, rain_rate)
+            eng.set_rain_factor(f)
+            loss_plan.update(t_next=t_next, sumf=float(np.sum(f[d.valid], dtype=np.float64)))
         # a front moves at most one cell a step, so a window grown by the batch's step count
         # (+2) holds every cell the batch can wet; the batch's steps are capped to that count
         # steps to the batch's end or the next mass row, whichever is first (a step past either
@@ -575,7 +629,14 @@ def _run(d, bk, progress, cancel, say):
             t_new, landed, bt = eng.batch(t, t_end, next_mass, nst)
         for k in ("vin", "vout", "clip"):
             tot[k] += bt[k]
-        tot["rain"] += bt["rain"] * dx2 * nvalid
+        if lo is not None:
+            # the kernels added bt["rain"] (m) x each cell's factor: net = depth x sum of factors
+            lo.commit(bt["rain"])
+            tot["rain"] += bt["rain"] * dx2 * loss_plan["sumf"]
+            tot["rain_gross"] += bt["rain"] * dx2 * nvalid
+            tot["loss"] += bt["rain"] * dx2 * (nvalid - loss_plan["sumf"])
+        else:
+            tot["rain"] += bt["rain"] * dx2 * nvalid
         tot["steps"] += bt["steps"]
         if bt["steps"]:
             mindt_int[0] = min(mindt_int[0], bt["mindt"])
@@ -653,10 +714,20 @@ def _run(d, bk, progress, cancel, say):
         "mass_error_m3": v_end - v_start - (tot["vin"] + tot["rain"]) + tot["vout"],
         "window": list(eng.win) if eng.win else None,
     }
+    if lo is not None:
+        dio._write_asc(root + ".infil", np.where(d.valid, lo.lost, NODATA), d.xll, d.yll, d.dx,
+                       fmt="%.4f")
+        stats["rain_gross_m3"] = tot["rain_gross"]
+        stats["loss_m3"] = tot["loss"]
+        stats["losses"] = lo.summary()
     if culverts_out:
         stats["culverts"] = culverts_out
     if d.bridges:
         stats["bridges"] = br.summary(d.bridges, d.bridge_settings, say)
+    if d.crest:
+        stats["breaklines"] = bl.summary(d.crest, d.z, d.nx, d.dx)
+        say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
+            "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if trk is not None:
         stats.update(trk.finish(root))

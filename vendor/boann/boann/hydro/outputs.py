@@ -79,7 +79,8 @@ class Crs(object):
         if self.wkt:
             w = self.wkt.lstrip().upper()
             return w.startswith(("GEOGCS", "GEOGCRS", "GEODCRS"))
-        return self.epsg is not None and 4000 <= self.epsg < 5000
+        from .crs_units import epsg_geographic      # 12.5.0: the registry's list, not 4000-4999
+        return epsg_geographic(self.epsg)
 
     def label(self):
         if self.epsg:
@@ -509,7 +510,10 @@ MASS_CSV_HEADER = ("time_s,time_step_s,min_time_step_s,steps,wet_area_m2,volume_
 
 
 def read_mass(path):
-    """Rows of an engine .mass file as float arrays (header line skipped)."""
+    """Rows of an engine .mass file as float arrays (header line skipped). Columns: 0 time (s),
+    1 last step (s), 2 smallest step (s), 3 steps, 4 wet area (m2), 5 volume (m3), 6 inflow
+    (m3/s), 7 unused, 8 outflow (m3/s), 9 unused, 10 volume error over the interval (m3),
+    11 rain added since the start, a running total (m3) - not a rate."""
     rows = []
     with open(path, encoding="utf-8", errors="replace") as f:
         next(f, None)
@@ -530,12 +534,13 @@ def mass_csv(mass_path, csv_path, initial_volume=None):
     m = read_mass(mass_path)
     t = m[:, 0]
     vol = m[:, 5]
-    qin, qout, verr, rain = m[:, 6], m[:, 8], m[:, 10], m[:, 11]
+    qin, qout, verr = m[:, 6], m[:, 8], m[:, 10]
+    vrain = m[:, 11]          # already a running total (m3); summing it again counted it many times
     tp = np.concatenate([[0.0], t[:-1]])
     span = np.maximum(t - tp, 0.0)
     vin = np.cumsum(qin * span)
     vout = np.cumsum(qout * span)
-    vrain = np.cumsum(rain * span)
+    rain = np.diff(vrain, prepend=0.0) / np.where(span > 0.0, span, 1.0)   # the interval's mean rate
     cum = np.cumsum(verr)
     v0 = float(initial_volume) if initial_volume is not None else (
         float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0])) if len(vol) else 0.0)
@@ -861,14 +866,15 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
     mass_pct = None
     if os.path.isfile(root + ".mass"):
         if "csv" in want:
-            mass_pct = mass_csv(root + ".mass", root + "_mass.csv",
-                                stats.get("initial_volume_m3"))
+            v0 = stats.get("initial_volume_m3", stats.get("start_volume_m3"))
+            mass_pct = mass_csv(root + ".mass", root + "_mass.csv", v0)
             written.append(root + "_mass.csv")
         else:
             mass_pct = None
     if mass_pct is None:
-        held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "injected_m3",
-                                                         "rain_m3"))
+        # injected_m3 already holds the rain in every engine, so rain_m3 is not added again
+        held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "start_volume_m3",
+                                                         "injected_m3"))
         if held > 0 and stats.get("mass_error_m3") is not None:
             mass_pct = 100.0 * float(stats["mass_error_m3"]) / held
     if "geojson" in want and ".max" in grids:

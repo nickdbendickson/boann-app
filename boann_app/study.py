@@ -16,7 +16,12 @@ study.json
     (blocked share of the opening, 0 to 0.9; Boann 10.12.0), block_method (area: sediment on the
     floor; energy: debris at the entrance)}],
     bridges [{name, x1, y1, x2, y2 (the upstream deck edge, abutment to abutment), deck_top,
-    low_chord (None = from the DEM / deck depth), piers, pier_width}]
+    low_chord (None = from the DEM / deck depth), piers, pier_width}],
+    breaklines [{name, pts: [[x, y], ...], crest_z (m, or None = the highest ground across the
+    line on the source DEM)}]: road and rail fills, levees and dam crests put on the cell
+    edges, so water crosses them only above the crest (acc and fv; Boann 11.1.0),
+    mesh ("uniform", or "quadtree": bigger cells where the ground is flat; fv and acc; Boann
+    11.2.0), mesh_tol (m: a bigger cell is used where the ground under it varies less than this)
     Structure sizes, inverts and deck levels are metres; their positions are in the DEM's
     coordinates like every other point.
 
@@ -52,7 +57,12 @@ SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday", "cell": None,
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
             "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
-            "watershed": None, "culverts": [], "bridges": [], "dem_source": None}
+            "watershed": None, "culverts": [], "bridges": [], "dem_source": None,
+            "breaklines": [], "mesh": "uniform", "mesh_tol": 0.10, "mesh_preview": None,
+            "report_basemap": "topo"}
+# a change to any of these makes the last grid preview stale
+MESH_INPUTS = ("dem", "area", "preset", "cell", "mesh", "mesh_tol", "breaklines", "inflows",
+               "culverts", "bridges", "gauges", "z_units")
 CULVERT_SHAPES = ("box", "pipe")
 CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_0",
                   "pipe_concrete_square_headwall", "pipe_concrete_groove_headwall",
@@ -61,6 +71,10 @@ CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_
 # solvers that run each kind of structure in the bundled Boann
 CULVERT_SOLVERS = ("acc", "fv", "nit")
 BRIDGE_SOLVERS = ("acc", "fv", "nit")        # fv and nit from Boann 10.11.0
+BREAKLINE_SOLVERS = ("acc", "fv")            # Boann 11.1.0
+QUADTREE_SOLVERS = ("acc", "fv")             # fvq (11.2.0) and accq (11.4.0)
+QUADTREE_BRIDGE_SOLVERS = ("acc",)           # accq has bridges (11.5.0), fvq not yet
+MESH_TOLS = (0.10, 0.25, 0.50)               # the choices the app offers (m)
 
 
 class StudyError(ValueError):
@@ -116,6 +130,8 @@ class Study(object):
         for k, v in (changes or {}).items():
             if k not in DEFAULTS:
                 raise StudyError("unknown setting {!r}".format(k))
+            if k in MESH_INPUTS and v != c.get(k):
+                c["mesh_preview"] = None
             c[k] = v
         if c["preset"] not in PRESETS:
             raise StudyError("preset must be one of {}".format(", ".join(PRESETS)))
@@ -221,6 +237,25 @@ class Study(object):
                     d["name"]))
             bridges.append(d)
         c["bridges"] = bridges
+        lines = []
+        for i, q in enumerate(c.get("breaklines") or []):
+            d = {"name": safe_name(q.get("name"), "breakline{}".format(i + 1))}
+            pts = q.get("pts") or []
+            if not isinstance(pts, list) or len(pts) < 2 or len(pts) > 5000:
+                raise StudyError("breakline {}: 2 to 5000 points".format(d["name"]))
+            d["pts"] = [[_number(p[0], "breakline x"), _number(p[1], "breakline y")]
+                        for p in pts]
+            v = q.get("crest_z")
+            d["crest_z"] = None if v in (None, "") else _number(v, "breakline crest")
+            lines.append(d)
+        c["breaklines"] = lines
+        if c["report_basemap"] not in ("topo", "imagery", "none"):
+            raise StudyError("the report's basemap is topo, imagery or none")
+        if c["mesh"] not in ("uniform", "quadtree"):
+            raise StudyError("the grid is uniform or quadtree")
+        c["mesh_tol"] = _number(c["mesh_tol"], "mesh_tol")
+        if not 0.02 <= c["mesh_tol"] <= 2.0:
+            raise StudyError("the quadtree's ground tolerance should be 0.02 to 2 m")
         if c["watershed"] is not None and not isinstance(c["watershed"], dict):
             raise StudyError("bad watershed")
         c["name"] = str(c["name"] or "Study")[:120]
@@ -231,6 +266,17 @@ class Study(object):
     @property
     def solver(self):
         return self.cfg["solver"] or PRESETS[self.cfg["preset"]]["solver"]
+
+    @property
+    def quadtree(self):
+        return self.cfg.get("mesh") == "quadtree"
+
+    @property
+    def engine_solver(self):
+        """The solver Boann runs: on the quadtree, fv runs as fvq and acc as accq."""
+        if self.quadtree and self.solver in QUADTREE_SOLVERS:
+            return self.solver + "q"
+        return self.solver
 
     @property
     def cell(self):
@@ -422,6 +468,44 @@ class Study(object):
             bl.append(" ".join(parts))
         return cl, bl, notes
 
+    def write_breaklines(self, g, notes):
+        """breaklines.geojson (metres) and, for lines with no crest given, crest_dem.asc: the
+        study area's DEM at its own cell size (finer than the model, or the same), cut to the
+        lines with a margin, so Boann reads each crest as the highest ground across the line."""
+        k = self.k
+        feats = []
+        need_dem = False
+        for b in self.cfg["breaklines"]:
+            props = {"name": b["name"]}
+            if b["crest_z"] is not None:
+                props["crest_z"] = b["crest_z"]
+            else:
+                need_dem = True
+            feats.append({"type": "Feature", "properties": props,
+                          "geometry": {"type": "LineString",
+                                       "coordinates": [[x * k, y * k] for x, y in b["pts"]]}})
+        with open(os.path.join(self.model, "breaklines.geojson"), "w", encoding="utf-8") as f:
+            json.dump({"type": "FeatureCollection", "features": feats}, f)
+        out = {"breaklines": "breaklines.geojson"}
+        if need_dem:
+            src = self.area_dem()
+            xs = [x for b in self.cfg["breaklines"] for x, _ in b["pts"]]
+            ys = [y for b in self.cfg["breaklines"] for _, y in b["pts"]]
+            m = 3 * self.cell / k + 20.0 / k
+            cut = raster.clip(src, min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m)
+            if cut.nx * cut.ny > 40e6:
+                raise StudyError("the breaklines span {:,} DEM cells; give them a crest "
+                                 "elevation or draw them in a smaller area".format(
+                                     cut.nx * cut.ny))
+            if k != 1.0 or self.zk != 1.0:
+                cut = raster.scale_grid(cut, k, self.zk)
+            raster.write_asc(os.path.join(self.model, "crest_dem.asc"), cut)
+            out["breakline_dem"] = "crest_dem.asc"
+            notes.append("breakline crests read from the source DEM ({:g} m cells) as the highest "
+                         "ground across each line".format(cut.dx))
+        notes.append("{} breakline(s) on the cell edges".format(len(feats)))
+        return out
+
     # ------------------------------------------------------------ writing the model
 
     def write_model(self):
@@ -430,7 +514,8 @@ class Study(object):
         g = self.model_dem()
         os.makedirs(self.model, exist_ok=True)
         for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml",
-                     "n.asc", "culverts.txt", "bridges.txt", "app_notes.json"):
+                     "n.asc", "culverts.txt", "bridges.txt", "app_notes.json",
+                     "breaklines.geojson", "crest_dem.asc"):
             p = os.path.join(self.model, name)
             if os.path.exists(p):
                 os.remove(p)
@@ -503,9 +588,21 @@ class Study(object):
                 f.write("# name x1 y1 x2 y2 key=value (metres), written by the Boann app\n")
                 f.write("\n".join(bl) + "\n")
             sources["bridges"] = "bridges.txt"
+        if self.cfg.get("breaklines"):
+            sources.update(self.write_breaklines(g, notes))
+        mesh = None
+        if self.quadtree:
+            mesh = {"kind": "quadtree", "tol": self.cfg["mesh_tol"], "refine_channels": True,
+                    "block_map": "results/run_blocks"}
+            notes.append("quadtree grid: cells up to {:g} m where the ground varies less than "
+                         "{:g} m; channels, breaklines, inflows and culverts kept at {:g} m"
+                         .format(8 * g.dx, self.cfg["mesh_tol"], g.dx))
         with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
             json.dump(notes, f, indent=1)
-        if g.epsg:
+        if g.epsg and k == 1.0:
+            # a feet DEM runs as a metre copy of its grid, which is in no real coordinate system:
+            # Boann (13.x) refuses a feet crs, so the case has none and the app tags the outputs
+            # with the DEM's own crs when it puts them back on the DEM's grid (reframe_results)
             domain["crs"] = "EPSG:{}".format(g.epsg)
         tm = {"sim_time": sim_s, "initial_tstep": 1.0,
               "massint": max(30.0, min(900.0, sim_s / 300.0))}
@@ -514,7 +611,8 @@ class Study(object):
             "# study: {}".format(self.cfg["name"].replace("\n", " ")),
             "# preset: {}; run it again with: boann run case.toml".format(self.cfg["preset"]), ""]
         for title, table in (("domain", domain), ("time", tm), ("sources", sources),
-                             ("output", output), ("solver", {"name": self.solver})):
+                             ("output", output), ("solver", {"name": self.solver}),
+                             ("mesh", mesh)):
             if not table:
                 continue
             lines.append("[{}]".format(title))
@@ -555,6 +653,13 @@ class Study(object):
             low = n.lower()
             if low.endswith((".tif", ".tiff")):
                 raster.patch_geotiff_frame(q, k)
+                if frame.get("epsg"):                    # the DEM's crs on the feet grid
+                    try:
+                        t = raster.read_dem(q)
+                        t.epsg = int(frame["epsg"])
+                        raster.write_geotiff(q, t)
+                    except (raster.RasterError, OSError, ValueError):
+                        pass
             elif low.endswith(".geojson"):
                 raster.reframe_geojson(q, k)
             elif _is_asc(q):

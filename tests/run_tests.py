@@ -123,6 +123,34 @@ class RasterTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
 
 
+class PdfTests(unittest.TestCase):
+    def test_png_and_alpha_images(self):
+        """A basemap PNG goes into the PDF as is (PNG predictors) and a result with alpha gets
+        a soft mask."""
+        import struct
+        import zlib
+        from boann_app.pdf import Document
+        w, h = 7, 5
+        rows = b"".join(b"\x00" + bytes([(r * 30 + c) % 256 for c in range(w * 3)])
+                        for r in range(h))
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        self.assertEqual(basemap.png_info(png), (w, h, 8, 2, 0))
+        self.assertEqual(zlib.decompress(basemap.png_idat(png)), rows)
+        doc = Document()
+        p = doc.page()
+        p.image(png, 10, 10, 70, 50)
+        p.image(np.zeros((h, w, 4), np.uint8), 10, 10, 70, 50)
+        pdf = doc.bytes()
+        self.assertIn(b"/Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 7", pdf)
+        self.assertIn(b"/SMask", pdf)
+        self.assertTrue(pdf.rstrip().endswith(b"%%EOF"))
+
+
 class BasemapTests(unittest.TestCase):
     # (EPSG, x, y) of lon -100.7, lat 47.1 (NAD83), from GDAL's gdaltransform
     KNOWN = ((26914, 370999.2216, 5217678.9592), (2265, 1918687.5794, 36541.9477),
@@ -449,6 +477,81 @@ class EngineTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_quadtree_and_breaklines(self):
+        """Boann 13: a breakline across the valley holds the flood back, on acc
+        and fv; the quadtree (fvq, accq) builds fewer cells and runs with it."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, src = valley(tmp)
+            x0, y0 = src
+            wall = [[x0 + 400, y0 - 700], [x0 + 400, y0 + 700]]
+
+            def chan_y(x):                         # the valley's channel at map x (see valley)
+                col = (x - 600000.0) / 4.0
+                centre = 75 + 0.15 * 150 * np.sin(col / 240 * 2.2 * np.pi)
+                return 5200000.0 + 600.0 - (centre + 0.5) * 4.0
+            gx = x0 + 600
+            gy = chan_y(gx)
+
+            def run(name, **kw):
+                s = Study(os.path.join(tmp, name))
+                cfg = {"dem": dem, "hours": 0.5, "preset": "everyday",
+                       "inflows": [{"name": "breach", "x": x0, "y": y0,
+                                    "series": breach_series(40, 0.1, 0.5)}],
+                       "gauges": [{"name": "below", "x": gx, "y": gy}]}
+                cfg.update(kw)
+                s.update(cfg)
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), (name, f))
+                r = engine.Run(s.write_model(), s.engine_solver, summary["cells"])
+                t0 = time.time()
+                while r.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.5)
+                st = r.status()
+                self.assertEqual(st["state"], "done", (name, st["log"]))
+                return s, results.value_at(s, gx, gy)
+
+            def depth(v):
+                return float((v.get("depth") or {}).get("value") or 0.0)
+
+            _s, open_v = run("open")
+            self.assertGreater(depth(open_v), 0.05)
+            for solver in ("acc", "fv"):
+                s, v = run("wall_" + solver, solver=solver,
+                           breaklines=[{"name": "fill", "pts": wall, "crest_z": 412.0}])
+                self.assertLess(depth(v), 0.01, solver)
+                case = open(os.path.join(s.model, "case.toml")).read()
+                self.assertIn('breaklines = "breaklines.geojson"', case)
+            # crest from the DEM (no crest given): crest_dem.asc is written
+            s = Study(os.path.join(tmp, "demcrest"))
+            s.update({"dem": dem, "breaklines": [{"name": "f", "pts": wall}]})
+            s.write_model()
+            self.assertTrue(os.path.isfile(os.path.join(s.model, "crest_dem.asc")))
+            # quadtree: preview, then runs on fv (fvq) and acc (accq)
+            for solver in ("fv", "acc"):
+                s, v = run("qt_" + solver, solver=solver, mesh="quadtree", mesh_tol=0.5)
+                self.assertGreater(depth(v), 0.05, solver)
+                self.assertEqual(s.engine_solver, solver + "q")
+                st = engine.mesh_preview(os.path.join(s.model, "case.toml"))
+                self.assertLess(st["cells"], st["fine_cells"])
+                self.assertEqual(sum(st["by_size"].values()), st["cells"])
+                self.assertTrue(os.path.isfile(os.path.join(s.model, "results",
+                                                            "run_blocks.asc")))
+            # the quadtree fv has no bridges yet: the checks stop it
+            s = Study(os.path.join(tmp, "qtbridge"))
+            s.update({"dem": dem, "preset": "final", "mesh": "quadtree", "rain": [[0, 10], [1, 10]],
+                      "bridges": [{"x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300,
+                                   "y2": y0 + 40}]})
+            stop = checks.blocking(checks.run_checks(s)[0])
+            self.assertTrue(any("quadtree fv" in t for t in stop), stop)
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
     def test_feet_dem_matches_metres(self):
         """The same valley in metres and in US survey feet: the same flood, and the feet run's
         outputs sit on the feet grid."""
@@ -492,6 +595,13 @@ class EngineTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("BOANN_APP_NET"), "set BOANN_APP_NET=1 to test the USGS "
                      "3DEP and NLCD downloads")
 class NetTests(unittest.TestCase):
+    def test_basemap_export(self):
+        """The USGS topo drawn in UTM 14N by the service: an 8-bit RGB PNG of the size asked."""
+        png = basemap.export_image("topo", (600000, 5200000, 601920, 5201200), 480, 300,
+                                   epsg=26914)
+        self.assertIsNotNone(png)
+        self.assertEqual(basemap.png_info(png), (480, 300, 8, 2, 0))
+
     def test_3dep_and_nlcd(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -571,7 +681,7 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
+    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)
