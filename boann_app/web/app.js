@@ -475,10 +475,12 @@ function fillLosses() {
   $("lossRecover").value = q.recovery_hours ?? ""; $("lossFrozen").value = q.frozen || "";
   $("lossFrozenCap").value = q.frozen_cap ?? ""; $("lossFrozenUntil").value = q.frozen_until ?? "";
   $("lossMelt").value = q.melt ? seriesText(q.melt) : ""; $("lossSwe").value = q.swe ?? "";
+  $("lossReturn").value = q.return_frac ?? ""; $("lossReturnHours").value = q.return_hours ?? "";
   $("lossScs").hidden = q.method !== "scs"; $("lossGa").hidden = q.method !== "greenampt";
   $("lossCn").disabled = !!q.cn_landcover;
-  // 13.2.0 parts need the newer engine
-  for (const id of ["lossRunon", "lossRecover", "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe"])
+  // 13.3.0 parts need the newer engine
+  for (const id of ["lossRunon", "lossRecover", "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe",
+                    "lossReturn", "lossReturnHours"])
     $(id).disabled = level < 2;
 }
 function lossesFromForm() {
@@ -489,10 +491,11 @@ function lossesFromForm() {
            hsg: $("lossHsg").value, texture: $("lossTexture").value, saturation: num("lossSat"),
            runon: $("lossRunon").checked, recovery_hours: num("lossRecover"), frozen: $("lossFrozen").value,
            frozen_cap: num("lossFrozenCap"), frozen_until: num("lossFrozenUntil"),
-           melt: melt ? parseSeries(melt) : null, swe: num("lossSwe") };
+           melt: melt ? parseSeries(melt) : null, swe: num("lossSwe"),
+           return_frac: num("lossReturn"), return_hours: num("lossReturnHours") };
 }
 ["lossOn", "lossMethod", "lossCn", "lossCnLc", "lossHsg", "lossTexture", "lossSat", "lossRunon", "lossRecover",
- "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe"].forEach((id) => ($(id).onchange = () => {
+ "lossFrozen", "lossFrozenCap", "lossFrozenUntil", "lossMelt", "lossSwe", "lossReturn", "lossReturnHours"].forEach((id) => ($(id).onchange = () => {
   try {
     if (id === "lossOn" && $("lossOn").checked && !S.cur.cfg.losses)
       S.cur.cfg.losses = { method: "scs", cn: 75, hsg: "C", texture: "loam", saturation: 0.3 };

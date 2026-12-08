@@ -67,7 +67,8 @@ def solvers():
 
 def losses_level():
     """What this copy of Boann's losses can do: 0 none (before 11.2.0), 1 rain losses (curve
-    number, Green-Ampt; 11.2.0), 2 also run-on, frozen ground, snowmelt and recovery (13.2.0)."""
+    number, Green-Ampt; 11.2.0), 2 also run-on, frozen ground, snowmelt, recovery and return flow
+    (13.3.0)."""
     try:
         hydro = _hydro_dir()
     except Exception:
@@ -76,7 +77,8 @@ def losses_level():
     if not p or not os.path.isfile(p):
         return 0
     with open(p, encoding="utf-8", errors="replace") as f:
-        return 2 if "def runon_capacity" in f.read() else 1
+        text = f.read()
+    return 2 if "def runon_capacity" in text and "def set_return" in text else 1
 
 
 def _env():

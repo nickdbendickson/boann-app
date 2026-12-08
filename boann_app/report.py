@@ -229,9 +229,15 @@ def build(study, run_status=None):
                                        else ""))
         if lq["recovery_hours"]:
             parts.append("recovers after {:g} h dry".format(lq["recovery_hours"]))
+        if lq.get("return_frac"):
+            parts.append("{:.0%} returns (time constant {:g} h)".format(
+                lq["return_frac"], lq.get("return_hours") or 0))
         rl = (results.record(study) or {}).get("losses")
         if rl and rl.get("loss_m3") is not None:
             parts.append("{:,.0f} m3 soaked up".format(rl["loss_m3"]))
+            if rl.get("mean_return_depth_m"):      # Boann's run record has no return_m3
+                parts.append("{:.1f} mm came back on average".format(
+                    1000.0 * rl["mean_return_depth_m"]))
         items.append(("Losses", "; ".join(parts)))
     if c.get("dem_source"):
         items.insert(1, ("Source", c["dem_source"]))

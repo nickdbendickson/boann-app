@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- Boann 13.3.0 (boann repo 3e283a0, an export of DWR_Plugins main 84b9a71), was 13.1.0. Ponded
+  water soaking in, frozen ground, snowmelt and soil recovery in the Losses box now work in the
+  bundled Boann (they were greyed out). Boann 13.2.0's `nitfloor` (NIT, off) comes along but the
+  app does not set it.
+- Return flow (Losses > Return flow): the share of the soaked-in water that comes back onto the
+  ground (0-1) and its time constant in hours, written as return_frac / return_hours. The checks
+  stop return flow with no time constant, or with no losses method or frozen ground for water to
+  soak into; the PDF lists it and the mean depth that came back.
+
 ## 0.5.0
 
 - Losses: the ground can soak up part of the rain (Water step, "Losses"). Curve number (one

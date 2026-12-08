@@ -22,13 +22,15 @@ study.json
     edges, so water crosses them only above the crest (acc and fv; Boann 11.1.0),
     mesh ("uniform", or "quadtree": bigger cells where the ground is flat; fv and acc; Boann
     11.2.0), mesh_tol (m: a bigger cell is used where the ground under it varies less than this),
-    losses (None = all rain runs off; Boann 11.2.0 / 13.2.0) {method (scs | greenampt | none),
+    losses (None = all rain runs off; Boann 11.2.0 / 13.3.0) {method (scs | greenampt | none),
     cn, cn_landcover (true = curve numbers from NLCD land cover and the soil group hsg A-D),
     texture (Green-Ampt: one of TEXTURES), saturation (0-1, the soil's wetness at the start),
     runon (Green-Ampt: water standing on the ground soaks in too), frozen ("" | restricted |
     limited | unlimited), frozen_cap (mm), frozen_until (hours; None = frozen all run),
     melt ([[hour, mm/h], ...] or None), swe (mm of snow water on the ground, None = no limit),
-    recovery_hours (None = the soil does not recover between bursts)}
+    recovery_hours (None = the soil does not recover between bursts), return_frac (0-1, the
+    share of the soaked-in water that comes back onto the ground; None = none; Boann 13.3.0),
+    return_hours (the time constant of that return, hours)}
     Structure sizes, inverts and deck levels are metres; their positions are in the DEM's
     coordinates like every other point.
 
@@ -548,6 +550,9 @@ class Study(object):
             t["snowmelt_file"] = "melt.rain"
             if q["swe"] is not None:
                 t["swe"] = q["swe"]
+        if q.get("return_frac"):
+            t["return_frac"] = q["return_frac"]
+            t["return_hours"] = q.get("return_hours")
         return t
 
     def write_breaklines(self, g, notes):
@@ -786,11 +791,16 @@ def _losses(q):
     d["frozen"] = str(q.get("frozen") or "").lower()
     if d["frozen"] not in FROZEN:
         raise StudyError("frozen ground is restricted, limited or unlimited")
-    for k in ("frozen_cap", "frozen_until", "swe", "recovery_hours"):
+    for k in ("frozen_cap", "frozen_until", "swe", "recovery_hours", "return_frac",
+              "return_hours"):
         v = q.get(k)
         d[k] = None if v in (None, "") else _number(v, k.replace("_", " "))
         if d[k] is not None and d[k] < 0:
             raise StudyError("{} must not be negative".format(k.replace("_", " ")))
+    if d["return_frac"] is not None and d["return_frac"] > 1:
+        raise StudyError("the share of soaked-in water that comes back is 0 to 1")
+    if d["return_hours"] is not None and d["return_hours"] <= 0:
+        raise StudyError("the return flow's time constant must be more than 0 hours")
     melt = q.get("melt")
     d["melt"] = [[_number(t, "melt hour"), _number(v, "melt")] for t, v in melt] if melt \
         else None
