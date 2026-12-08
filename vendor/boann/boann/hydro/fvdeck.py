@@ -21,6 +21,7 @@ from . import breakline as brk
 from . import bridge as br
 from . import culvert as cv
 from . import deckio as bl
+from . import losses
 
 EngineError = bl.EngineError
 Cancelled = bl.Cancelled
@@ -102,6 +103,10 @@ class Deck:
             if "gaugefile" in par else []
         self.rain = bl._load("rainfall (.rain) file", bl.read_rain, path("rainfall")) \
             if "rainfall" in par else None
+        # rainfall losses (losses.py, Boann 11.2.0; FV1 only, as rain is)
+        self.losses = losses.from_par(par, wd, z.shape, self.valid)
+        if self.losses is not None and self.rain is None:
+            self.losses = None
         self.cfl = num("cfl", CFL_DEFAULT)
         self.theta = num("theta", 1.0)
         if not (0.0 < self.cfl <= 1.0 and 0.0 < self.theta <= 1.0):

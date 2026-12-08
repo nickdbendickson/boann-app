@@ -14,7 +14,7 @@
 //     have one size; at a level jump the face is Audusse et al. (2004) alone;
 //   - one global step: dt = cfl * dx / max over cells of (wave speed / cell side in fine cells),
 //     so a coarse cell's CFL is its own (local time stepping comes later, phase Q7).
-// Culverts (Boann 11.5.0): kernels_fv.metal's culvert link, its patch and level cells kept fine.
+// Culverts (Boann 12.4.0): kernels_fv.metal's culvert link, its patch and level cells kept fine.
 // Not on the quadtree yet (engine_fvq.py refuses them): bridges, water-level edges, in-terrain
 // breach.
 //
@@ -63,7 +63,7 @@ struct Params {
     uint n_series;
     uint clip_end;
     uint rain;            // 1: series n_series is a rainfall rate (m/s)
-    uint n_culv;          // culverts (Boann 11.5.0; 0: none), see mf_culverts
+    uint n_culv;          // culverts (Boann 12.4.0; 0: none), see mf_culverts
     uint pad;
     float dx;             // fine cell size (m)
     float dt0;
@@ -159,7 +159,11 @@ inline float mf_froude(float uL, float vL, float hL, float uR, float vR, float h
 // the wall (Audusse) form by w = min(1, ho / h), so a lake under a thin beach film meets a wall
 // and a sheet keeps the slope force, instead of switching at a tiny neighbour depth. A surface at
 // or above the face bed takes the paper's form unblended (Db = 0), so moving deep water keeps the
-// whole drive of the lifted surface.
+// whole drive of the lifted surface. Within the other side's depth of the face bed (lift < ho)
+// the blend eases in, w = 1 - (1 - min(1, ho / h)) lift / ho (Boann 12), so the bed term is
+// continuous where a surface crosses the face bed; a surface lower than that, and any surface
+// against a dry side, keep the full blend. The step there (Boann 10-11) let a last-bit rounding
+// difference (fused multiply-adds) flip a side across it and grow to millimetres.
 inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool raised, float hg) {
     float aud = hg * (h * h - s * s);            // Audusse float form, also the wall form
     if (h <= MF_HVEL) {                          // a film with no velocity: no slope force
@@ -175,6 +179,9 @@ inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool rais
     }
     float wet = hg * (h + s) * (e - dbw);
     float w = fmin(1.0f, ho / h);
+    if (lift < ho) {
+        w = 1.0f - (1.0f - w) * (lift / ho);     // eases in from the face bed (continuous)
+    }
     return aud + w * (wet - aud);
 }
 
@@ -460,7 +467,7 @@ inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zi, f
 // words: Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max.
 #define MF_CBLK 24u
 //
-// On the quadtree (Boann 11.5.0) every culvert patch and level cell is a fine leaf
+// On the quadtree (Boann 12.4.0) every culvert patch and level cell is a fine leaf
 // (engine_fvq.py keeps them fine), so the culvert functions below are kernels_fv.metal's word for
 // word; only where the culvert entries start in s_cell and their floats in src differ: s_cell =
 // [point sources, the culvert block's offset in ser_q, culvert entries], src = [one rate per leaf,

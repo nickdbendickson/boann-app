@@ -119,7 +119,8 @@ struct Params {
     float t0;
     float t_end;
     float theta;          // unused
-    uint rain;            // 1: series n_series is a rainfall rate (m/s), added to every valid cell
+    uint rain;            // 1: series n_series is a rainfall rate (m/s), added to every valid cell;
+                          // 2: the same, times each cell's share n2[nx*ny + i] (rainfall losses)
                           // each step (FV1 only; matches the ACC engine). Was pad4.
     uint n_wl;            // water-level (HFIX / HVAR) edge faces, s_cell / s_series [n_src ..)
     uint n_bface;         // bridge faces (FV1, 10.11.0; 0: none), see mf_bface. Was src_cfl,
@@ -210,7 +211,11 @@ inline float mf_froude(float uL, float vL, float hL, float uR, float vR, float h
 // the wall (Audusse) form by w = min(1, ho / h), so a lake under a thin beach film meets a wall
 // and a sheet keeps the slope force, instead of switching at a tiny neighbour depth. A surface at
 // or above the face bed takes the paper's form unblended (Db = 0), so moving deep water keeps the
-// whole drive of the lifted surface.
+// whole drive of the lifted surface. Within the other side's depth of the face bed (lift < ho)
+// the blend eases in, w = 1 - (1 - min(1, ho / h)) lift / ho (Boann 12), so the bed term is
+// continuous where a surface crosses the face bed; a surface lower than that, and any surface
+// against a dry side, keep the full blend. The step there (Boann 10-11) let a last-bit rounding
+// difference (fused multiply-adds) flip a side across it and grow to millimetres.
 inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool raised, float hg) {
     float aud = hg * (h * h - s * s);            // Audusse float form, also the wall form
     if (h <= MF_HVEL) {                          // a film with no velocity: no slope force
@@ -226,6 +231,9 @@ inline float mf_srm_bed(float h, float s, float e, float db, float ho, bool rais
     }
     float wet = hg * (h + s) * (e - dbw);
     float w = fmin(1.0f, ho / h);
+    if (lift < ho) {
+        w = 1.0f - (1.0f - w) * (lift / ho);     // eases in from the face bed (continuous)
+    }
     return aud + w * (wet - aud);
 }
 
@@ -1200,7 +1208,13 @@ kernel void k_cont_fv(MF_ARGS_FV) {
     float dhu = -invdx * ((fxhu[fx + 1u] - fxs[fx]) + (fyhu[i + nx] - fyhu[i]));
     float dhv = -invdx * ((fxhv[fx + 1u] - fxhv[fx]) + (fyhv[i + nx] - fys[i]));
 
-    hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
+    if (p.rain == 2u) {
+        // rainfall losses (losses.py): n2[nx*ny + i] is the cell's share of the rain; the plain
+        // expression below is kept as it was so a run without losses is computed exactly as before
+        hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt * n2[p.nx * p.ny + i];
+    } else {
+        hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
+    }
     float hun = hu[i] + dhu;
     float hvn = hv[i] + dhv;
     if (p.n_culv != 0u && src[i] < 0.0f && hn > 0.0f) {

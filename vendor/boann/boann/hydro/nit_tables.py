@@ -12,6 +12,19 @@ clean-room NIT (segais/kernel/nit_tables.py), after Nithila Devi & Kuiry (2024) 
       fine pixels across the shared edge, raised to an optional crest level (BoannGrid's barrier
       scan or a breakline). Edge faces use the cell's own outer pixels.
 
+Conveyance ladders (13.1.0, opt-in; after Segais's clean-room conveyance tables, segais #18-#20):
+  instead of summing the r sub-edges at every face evaluation, each face keeps its two sums on a
+  depth ladder built once at the start, after the crests are applied. Node k of L sits at
+      z0 + span (k / (L - 1))^2,  z0 = the face's lowest sill, span = its sill spread + pad,
+  so the node below a level is found with one square root. Node k stores
+      Sh_k = sum_j max(z_k - s_j, 0)                (linear in level between the sills)
+      T_k  = (sum_j max(z_k - s_j, 0)^(5/3))^(3/5)  (the conveyance sum to the 3/5 power)
+  and a lookup interpolates both linearly in level, then raises T back to 5/3. Segais stores the
+  5/3 sum itself; interpolating its 3/5 power is exact for a flat-bottomed face and cuts the error
+  on shallow faces (the convex sum is over-estimated by a straight chord) about tenfold for the
+  same L. Squared spacing packs the nodes toward the invert, as Segais's power 1.5 does. Above
+  the top node the last segment extrapolates. Below z0 the face is dry.
+
 Nothing here comes from Boann's older sub-grid modules.
 """
 import numpy as np
@@ -67,6 +80,56 @@ def apply_crests(sx, sy, crest_x=None, crest_y=None):
     return n
 
 
+def conv_ladders(sills, n_levels, pad):
+    """Conveyance ladders of faces with sub-edge sills (..., r): (..., 2 L + 2) per face, laid out
+    [z0, span, Sh_0 .. Sh_{L-1}, T_0 .. T_{L-1}] (see the module notes)."""
+    s = np.asarray(sills, np.float64)
+    L = int(n_levels)
+    if L < 2:
+        raise ValueError("a conveyance ladder needs at least 2 levels (got {})".format(L))
+    z0 = s.min(axis=-1)
+    span = (s.max(axis=-1) - z0) + float(pad)
+    u = np.arange(L, dtype=np.float64) / float(L - 1)
+    lev = z0[..., None] + span[..., None] * (u * u)                      # (..., L)
+    d = np.maximum(lev[..., :, None] - s[..., None, :], 0.0)             # (..., L, r)
+    sh = d.sum(axis=-1)
+    t = (d ** (5.0 / 3.0)).sum(axis=-1) ** 0.6
+    out = np.empty(s.shape[:-1] + (2 * L + 2,))
+    out[..., 0] = z0
+    out[..., 1] = span
+    out[..., 2:2 + L] = sh
+    out[..., 2 + L:] = t
+    return out
+
+
+def conv_lookup(lad, ef):
+    """(sum of depths, sum of depths^(5/3)) of faces with ladders lad (..., 2 L + 2) at levels ef
+    (...), interpolated as the kernels do (nit_face_p in kernels_nit.metal), operation for
+    operation."""
+    lad = np.asarray(lad, np.float64)
+    ef = np.asarray(ef, np.float64)
+    L = (lad.shape[-1] - 2) // 2
+    z0, span = lad[..., 0], lad[..., 1]
+    m2 = float(L - 1) * float(L - 1)
+    tt = (ef - z0) / span
+    x = float(L - 1) * np.sqrt(np.maximum(tt, 0.0))
+    k = np.minimum(np.floor(x), L - 2).astype(np.int64)
+    kf = k.astype(np.float64)
+    a = kf * kf / m2
+    b = (kf + 1.0) * (kf + 1.0) / m2
+    w = (tt - a) / (b - a)
+    kk = k[..., None]
+    sh0 = np.take_along_axis(lad, 2 + kk, axis=-1)[..., 0]
+    sh1 = np.take_along_axis(lad, 3 + kk, axis=-1)[..., 0]
+    t0 = np.take_along_axis(lad, 2 + L + kk, axis=-1)[..., 0]
+    t1 = np.take_along_axis(lad, 3 + L + kk, axis=-1)[..., 0]
+    sd = sh0 + w * (sh1 - sh0)
+    tv = t0 + w * (t1 - t0)
+    sk = np.where(tv > 0.0, np.maximum(tv, 0.0) ** (5.0 / 3.0), 0.0)
+    dry = ef <= z0
+    return np.where(dry, 0.0, sd), np.where(dry, 0.0, sk)
+
+
 class Tables:
     """The NIT tables of one coarse grid.
 
@@ -74,11 +137,13 @@ class Tables:
     zbed   (nyc, nxc)    lowest fine bed, s[..., 0]
     zmean  (nyc, nxc)    mean fine bed
     sx, sy               face sills (face_sills), crests applied
+    cx, cy               conveyance ladders of the faces (conv_ladders), or None (off)
     rank   (nyf, nxf)    each fine pixel's place in its cell's sorted list (for per-pixel arrival)
     dx, dxf, asub, r
     """
 
-    def __init__(self, dem_fine, r, dxf, edge_dem=None, crest_x=None, crest_y=None):
+    def __init__(self, dem_fine, r, dxf, edge_dem=None, crest_x=None, crest_y=None,
+                 conv_levels=0, conv_pad=10.0):
         z = np.asarray(dem_fine, np.float64)
         if z.shape[0] % r or z.shape[1] % r:
             raise ValueError("the fine grid ({} x {}) is not a whole number of {} x {} cells"
@@ -101,6 +166,11 @@ class Tables:
                      .reshape(self.nyc * self.r, self.nxc * self.r))
         self.sx, self.sy = face_sills(z, self.r, edge_dem)
         self.crest_subedges = apply_crests(self.sx, self.sy, crest_x, crest_y)
+        self.nlev = int(conv_levels)
+        self.cx = self.cy = None
+        if self.nlev:
+            self.cx = conv_ladders(self.sx, self.nlev, conv_pad)
+            self.cy = conv_ladders(self.sy, self.nlev, conv_pad)
         # running sums of the sorted beds, for the exact inverse
         self.csum = np.cumsum(self.s, axis=-1)
         k = np.arange(self.m, dtype=np.float64)

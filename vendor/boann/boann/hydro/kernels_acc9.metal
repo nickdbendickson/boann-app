@@ -139,6 +139,8 @@ struct Params {
     uint bbase;           // where the bridge block starts in ser_ab
     uint n_zface;         // breakline crest faces (Boann 11.1.0); 0: none
     uint zbase;           // where the crest block starts in ser_ab
+    uint loss;            // 1: rainfall losses (losses.py): nm[nx*ny + C] is cell C's share of the
+                          // rain that reaches the grid (0..1); 0: every cell gets all of it
     real dx;
     real dt_max;          // initial_tstep
     real alpha;           // min(cfl, CFL_MAX)
@@ -221,6 +223,16 @@ inline uint a9_epos_s(uint c, uint nx) { return nx + c; }
 inline uint a9_epos_w(uint r, uint nx) { return 2u * nx + r; }
 inline uint a9_epos_e(uint r, uint nx, uint ny) { return 2u * nx + ny + r; }
 
+// Friction on the NEW discharge (13.0.0): solve q (1 + cf |q|) = num exactly,
+// q = 2 num / (1 + sqrt(1 + 4 cf |num|)), then (2-D friction) one pass with the transverse mean qp
+// held: q = num / (1 + cf sqrt(q1^2 + qp^2)). The old form put the OLD |q| in the denominator, which
+// on a thin sheet (cf |q| >> 1) maps q_new = Q^2 / q_old: a 2-cycle that never decays.
+inline real a9_fric(real num, real cf, real qp, constant Params& p) {
+    real q1 = RL(2.0) * num / (RL(1.0) + sqrt(RL(1.0) + RL(4.0) * cf * fabs(num)));
+    if (p.fric2d == 0u || qp == RL(0.0)) return q1;
+    return num / (RL(1.0) + cf * sqrt(q1 * q1 + qp * qp));
+}
+
 // Interior face (spec: ACC face update, steps 1-8), between cell L (west / north) and R; zf: the
 // face bed, max(zL, zR), or a breakline's crest above both (Boann 11.1.0).
 // q: this face's previous discharge; qa, qb: the previous discharges one face before and after
@@ -234,16 +246,15 @@ inline real a9_face(real etaL, real etaR, real zf, real q, real qa, real qb, rea
     }
     real hc = a9_min(hf, p.h_max);
     real S = (etaR - etaL) / p.dx;
-    real Q = p.fric2d != 0u ? sqrt(q * q + qp * qp) : fabs(q);
-    real denom = RL(1.0) + p.g * dt * nf2 * Q * a9_inv73(hc);
+    real cf = p.g * dt * nf2 * a9_inv73(hc);
     real press = p.g * hc * dt * S;
     real th = p.theta;
     real qw = th * q + (RL(1.0) - th) * RL(0.5) * (qa + qb);
-    real qn = (qw - press) / denom;
+    real qn = a9_fric(qw - press, cf, qp, p);
     // no flow against the surface gradient: the weighting diffuses momentum [A12], it must not
     // push water uphill (spec: step 8)
     if (th < RL(1.0) && ((qn > RL(0.0) && S > RL(0.0)) || (qn < RL(0.0) && S < RL(0.0)))) {
-        qn = (q - press) / denom;
+        qn = a9_fric(q - press, cf, qp, p);
     }
     return qn;
 }
@@ -364,16 +375,15 @@ inline real a9_bridge(device const real* ser_ab, uint eo, real etaL, real etaR, 
     const real zlow = e[2], ztop = e[3], beta = e[4];
     real hc = a9_min(hf, p.h_max);
     real S = (etaR - etaL) / p.dx;
-    real Q = p.fric2d != 0u ? sqrt(q * q + qp * qp) : fabs(q);
     real below = a9_min(a9_max((zlow - zf) / hf, RL(0.0)), RL(1.0));
-    real denom = RL(1.0) + p.g * dt * nf2 * Q * a9_inv73(hc) +
-                 dt * e[5] * beta * below * Q / (RL(2.0) * hc * p.dx);
+    // friction and pier drag on the new discharge (13.0.0, a9_fric)
+    real cf = p.g * dt * nf2 * a9_inv73(hc) + dt * e[5] * beta * below / (RL(2.0) * hc * p.dx);
     real press = p.g * hc * dt * S;
     real th = p.theta;
     real qw = th * q + (RL(1.0) - th) * RL(0.5) * (qa + qb);
-    real qn = (qw - press) / denom;
+    real qn = a9_fric(qw - press, cf, qp, p);
     if (th < RL(1.0) && ((qn > RL(0.0) && S > RL(0.0)) || (qn < RL(0.0) && S < RL(0.0)))) {
-        qn = (q - press) / denom;
+        qn = a9_fric(q - press, cf, qp, p);
     }
     if (e[10] > RL(1.5) && etaL != etaR) {
         const real eu = a9_max(etaL, etaR), ed = a9_min(etaL, etaR);
@@ -434,8 +444,7 @@ inline real a9_edge(uint kind, real level, real hcell, real zc, real eta_in, rea
     }
     real hc = a9_min(hf, p.h_max);
     real So = (etac - eg) / p.dx;       // outward surface fall over one cell
-    real Q = p.fric2d != 0u ? sqrt(qprev * qprev + qp * qp) : fabs(qprev);
-    real qn = (qprev + p.g * hc * dt * So) / (RL(1.0) + p.g * dt * n2c * Q * a9_inv73(hc));
+    real qn = a9_fric(qprev + p.g * hc * dt * So, p.g * dt * n2c * a9_inv73(hc), qp, p);
     if (qn < RL(0.0) && (kind == A9_FREE || level < zc)) {
         qn = RL(0.0);                   // FREE: out only; a level under the bed only drains
     }
@@ -911,7 +920,14 @@ kernel void k_scale(A9_ARGS) {
                    a9_max(qs, RL(0.0));
         real dt = st[S_DT];
         real vout = dt * p.dx * out;
-        real avail = h[C] * p.dx * p.dx + inq[C] + st[S_RDEPTH] * p.dx * p.dx;
+        real avail;
+        if (p.loss != 0u) {
+            // rainfall losses (losses.py): the cell's share of the rain; the plain expression
+            // below is kept as it was so a run without losses is computed exactly as before
+            avail = h[C] * p.dx * p.dx + inq[C] + (st[S_RDEPTH] * nm[p.nx * p.ny + C]) * p.dx * p.dx;
+        } else {
+            avail = h[C] * p.dx * p.dx + inq[C] + st[S_RDEPTH] * p.dx * p.dx;
+        }
         if (vout > avail) {
             f = a9_max(avail, RL(0.0)) / vout;   // avail < 0 only where a culvert draws
         }
@@ -1023,7 +1039,12 @@ kernel void k_update(A9_ARGS) {
             inq[C] = RL(0.0);
         }
         if ((okc & A9_OK_VALID) != 0) {
-            real hn = hc + st[S_RDEPTH];
+            real hn;
+            if (p.loss != 0u) {
+                hn = hc + st[S_RDEPTH] * nm[p.nx * p.ny + C];   // rainfall losses: the cell's share
+            } else {
+                hn = hc + st[S_RDEPTH];
+            }
             if (hn < RL(0.0)) {
                 clip = -hn * a;
                 hn = RL(0.0);

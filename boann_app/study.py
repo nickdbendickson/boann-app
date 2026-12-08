@@ -599,7 +599,10 @@ class Study(object):
                          .format(8 * g.dx, self.cfg["mesh_tol"], g.dx))
         with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
             json.dump(notes, f, indent=1)
-        if g.epsg:
+        if g.epsg and k == 1.0:
+            # a feet DEM runs as a metre copy of its grid, which is in no real coordinate system:
+            # Boann (13.x) refuses a feet crs, so the case has none and the app tags the outputs
+            # with the DEM's own crs when it puts them back on the DEM's grid (reframe_results)
             domain["crs"] = "EPSG:{}".format(g.epsg)
         tm = {"sim_time": sim_s, "initial_tstep": 1.0,
               "massint": max(30.0, min(900.0, sim_s / 300.0))}
@@ -650,6 +653,13 @@ class Study(object):
             low = n.lower()
             if low.endswith((".tif", ".tiff")):
                 raster.patch_geotiff_frame(q, k)
+                if frame.get("epsg"):                    # the DEM's crs on the feet grid
+                    try:
+                        t = raster.read_dem(q)
+                        t.epsg = int(frame["epsg"])
+                        raster.write_geotiff(q, t)
+                    except (raster.RasterError, OSError, ValueError):
+                        pass
             elif low.endswith(".geojson"):
                 raster.reframe_geojson(q, k)
             elif _is_asc(q):

@@ -7,11 +7,11 @@
 #include "kernels_dg2.metal"
 
 // the kernel is a template argument, so the compiler inlines it into the loop. The DG2 argument list
-// is the 29-buffer MF_ARGS_DG2 (the previous 27 plus tseed and ton). Params is bound at 29.
+// is the 30-buffer MF_ARGS_DG2 (the previous 27, fs, then tseed and ton). Params is bound at 30.
 template <void (*K)(const float*, const float*, float*, float*, float*, float*, float*, float*,
                     float*, float*, const uchar*, const uint*, const uint*, const uint*,
                     const float*, const float*, uint*, uint*, float*, float*, float*, float*,
-                    float*, float*, float*, float*, float*, uint*, uint*,
+                    float*, float*, float*, float*, float*, float*, uint*, uint*,
                     const Params&, uint2)>
 static void mf_dispatch(void** b, const Params& p, uint w, uint hgt) {
     MF_PAR_FOR
@@ -24,7 +24,7 @@ static void mf_dispatch(void** b, const Params& p, uint w, uint hgt) {
               (const uint*)b[13], (const float*)b[14], (const float*)b[15], (uint*)b[16],
               (uint*)b[17], (float*)b[18], (float*)b[19], (float*)b[20], (float*)b[21],
               (float*)b[22], (float*)b[23], (float*)b[24], (float*)b[25], (float*)b[26],
-              (uint*)b[27], (uint*)b[28], p, g);
+              (float*)b[27], (uint*)b[28], (uint*)b[29], p, g);
         }
     }
 }
@@ -58,11 +58,11 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
     return 0;
 }
 
-// The GPU's dry-tile skip (kernels_dg2.metal MF_TILE). ton is buffer 28. The host sets st[S_TILES].
+// The GPU's dry-tile skip (kernels_dg2.metal MF_TILE). ton is buffer 29. The host sets st[S_TILES].
 long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) {
     const Params& p = *pp;
     const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
-    const uint* ton = (const uint*)b[28];
+    const uint* ton = (const uint*)b[29];
     long long run = 0;
     size_t cells = (size_t)p.wr * p.wc;
     if (chunk < 1) chunk = nsteps > 0 ? nsteps : 1;

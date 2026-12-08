@@ -478,7 +478,7 @@ class EngineTests(unittest.TestCase):
 
 
     def test_quadtree_and_breaklines(self):
-        """Boann 11.5 (pre-release): a breakline across the valley holds the flood back, on acc
+        """Boann 13: a breakline across the valley holds the flood back, on acc
         and fv; the quadtree (fvq, accq) builds fewer cells and runs with it."""
         tmp = tempfile.mkdtemp()
         old = os.environ.get("HOME")
