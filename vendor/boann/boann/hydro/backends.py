@@ -650,7 +650,9 @@ def _compiler_smoke(cxx):
     try:
         fd, src = tempfile.mkstemp(suffix=".cpp")
         try:
-            os.write(fd, b"int main(){return 0;}\n")
+            # <algorithm> catches a clang c++ without the C++ standard headers; linking
+            # catches a toolchain missing libstdc++ (both showed up in the audit).
+            os.write(fd, b"#include <algorithm>\nint main(){return 0;}\n")
         finally:
             os.close(fd)
         fd, out = tempfile.mkstemp(suffix=".exe" if os.name == "nt" else ".bin")
