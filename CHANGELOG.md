@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2
+
+- Compiler probe (vendored Boann `find_compiler`): smoke-compile each candidate and fall
+  through to `g++` when PATH's `c++`/`clang++` cannot link (missing libstdc++ / headers).
+  Fixes false "ready" / failed CPU builds on Ubuntu clang-as-c++ hosts.
+- README checks: feet DEMs do not stop the run (they are scaled to metres); only geographic
+  degrees still stop. Matches `checks.py` and the Terrain / QGIS copy.
+
 ## 0.6.1
 
 - BOANN.lock pins boann 30dbdf3: the boann repo's history was rewritten (commit authors), so
