@@ -110,10 +110,11 @@ works. All of them are checked against GDAL to under a centimetre.
 
 A red item stops the run. An amber one is a warning to read first.
 
-- **Stops the run**: the DEM is in degrees or feet, the study area is empty, nothing adds
-  water, an inflow sits outside the area or on a no-data cell, an inflow's hours go backwards
-  or its flow goes negative, Manning's n is outside 0.01-0.25, the grid has more than 60
-  million cells, or the disk is too full.
+- **Stops the run**: the DEM is in latitude/longitude degrees, the study area is empty, nothing
+  adds water, an inflow sits outside the area or on a no-data cell, an inflow's hours go
+  backwards or its flow goes negative, Manning's n is outside 0.01-0.25, the grid has more than
+  60 million cells, or the disk is too full. A DEM in feet does **not** stop the run: the app
+  scales it to metres for Boann and puts the outputs back on the DEM's feet grid (see Terrain).
 - **Warnings**: no coordinate system, a lot of no-data, heights that don't look like metres,
   a DEM coarser than the chosen cells, cells over 30 m, a model over 8 million cells, an
   inflow near an edge, an inflow that outlasts the run, a run of over 240 h, extreme rain or

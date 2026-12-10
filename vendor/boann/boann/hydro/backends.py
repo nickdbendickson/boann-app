@@ -639,10 +639,63 @@ def threadgroup_env():
 
 # -- CPU ----------------------------------------------------------------------------------
 
+_COMPILER_UNSET = object()
+_compiler = _COMPILER_UNSET
+
+
+def _compiler_smoke(cxx):
+    """True when cxx can compile and link a tiny C++ program. A name on PATH is not enough:
+    Ubuntu's /usr/bin/c++ can be clang without libstdc++, while g++ works (audit F15)."""
+    src = out = None
+    try:
+        fd, src = tempfile.mkstemp(suffix=".cpp")
+        try:
+            # <algorithm> catches a clang c++ without the C++ standard headers; linking
+            # catches a toolchain missing libstdc++ (both showed up in the audit).
+            os.write(fd, b"#include <algorithm>\nint main(){return 0;}\n")
+        finally:
+            os.close(fd)
+        fd, out = tempfile.mkstemp(suffix=".exe" if os.name == "nt" else ".bin")
+        os.close(fd)
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        r = subprocess.run(
+            [cxx, "-std=c++14", "-x", "c++", src, "-o", out],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        for p in (src, out):
+            if not p:
+                continue
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def find_compiler():
+    """A C++ compiler that can link here ($CXX, then c++, clang++, g++). Cached after the first
+    probe. Each candidate must pass a smoke compile so a broken c++ on PATH falls through to
+    g++ when that works."""
+    global _compiler
+    if _compiler is not _COMPILER_UNSET:
+        return _compiler
+    seen = set()
     for c in (os.environ.get("CXX"), "c++", "clang++", "g++"):
-        if c and shutil.which(c):
-            return shutil.which(c)
+        if not c:
+            continue
+        path = shutil.which(c)
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if _compiler_smoke(path):
+            _compiler = path
+            return path
+    _compiler = None
     return None
 
 

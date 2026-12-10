@@ -231,6 +231,17 @@ class StudyTests(unittest.TestCase):
             f, _ = checks.run_checks(s)
             self.assertTrue(any(word in t for t in checks.blocking(f)), (name, f))
 
+    def test_feet_dem_does_not_stop(self):
+        """Feet DEMs are ok (scaled to metres); only geographic degrees stop the run."""
+        dem, src = valley(self.tmp, feet=True)
+        s = Study(os.path.join(self.tmp, "ft"))
+        s.update({"dem": dem, "hours": 1.0,
+                  "inflows": [{"name": "breach", "x": src[0], "y": src[1],
+                               "series": breach_series(80, 0.25, 1.0)}]})
+        f, _ = checks.run_checks(s)
+        self.assertFalse(checks.blocking(f), f)
+        self.assertTrue(any(lv == "ok" and "feet" in t for lv, t in f), f)
+
     def test_preset_and_cell(self):
         self.assertEqual(self.study(preset="screen").cell, 10.0)
         self.assertEqual(self.study(preset="final").solver, "fv")
@@ -775,11 +786,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/study/..%2Fetc")[0], 400)
 
 
+class CompilerProbeTests(unittest.TestCase):
+    def test_find_compiler_skips_broken_cxx(self):
+        """Smoke-compile: PATH's c++ that cannot link is skipped so a working g++ is used."""
+        root = engine.boann_root()
+        sys.path.insert(0, root)
+        try:
+            from boann.hydro import backends as be
+            be._compiler = be._COMPILER_UNSET
+            cxx = be.find_compiler()
+            if cxx is None:
+                self.skipTest("no linking C++ compiler on PATH")
+            self.assertTrue(be._compiler_smoke(cxx), cxx)
+            # On this Ubuntu image /usr/bin/c++ fails to link; g++ must win when both exist.
+            if (os.path.isfile("/usr/bin/c++") and os.path.isfile("/usr/bin/g++")
+                    and not be._compiler_smoke("/usr/bin/c++")
+                    and be._compiler_smoke("/usr/bin/g++")):
+                self.assertEqual(os.path.realpath(cxx), os.path.realpath("/usr/bin/g++"))
+        finally:
+            if sys.path and sys.path[0] == root:
+                sys.path.pop(0)
+
+
 if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests, NetTests, ServerTests):
+    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests,
+                 NetTests, ServerTests, CompilerProbeTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)
