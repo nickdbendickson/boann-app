@@ -128,6 +128,9 @@ struct Params {
     uint bbase;           // their block's offset in ser_q. Was advect, never read here
     uint n_zface;         // breakline crest faces (FV1, 11.1.0; 0: none), see mf_zface
     uint zbase;           // their block's offset in ser_q
+    float visc3d;         // DG2's eddy viscosity (Boann 14.6.0); 0 here, keeps the layout
+    float visc2d;
+    uint ndep;            // Boann 14.6.0: where the depth-varying n grids start in n2 (0 = off; FV1, DG2)
 };
 
 // Buffer layout for the FV scheme (its own order, 0..27; Params at 28). fxs / fys hold each face's
@@ -315,10 +318,11 @@ inline SRM mf_srm(float zL, float hL, float zR, float hR, float mL, float mR, fl
 #define MF_ZBLK 4u
 #define MF_NOCREST (-3.0e38f)
 
-// the crest of face (f, axis), or MF_NOCREST when it has none
-inline float mf_zface(device const float* ser_q, uchar okL, uint f, uint axis, constant Params& p) {
+// ser_q offset of crest face (f, axis)'s entry, 0xFFFFFFFF when it has none (13.4.0: structure
+// faces read their word 3)
+inline uint mf_zfind(device const float* ser_q, uchar okL, uint f, uint axis, constant Params& p) {
     if (p.n_zface == 0u || (okL & (axis == 0u ? MF_OK_CX : MF_OK_CY)) == 0u) {
-        return MF_NOCREST;
+        return 0xFFFFFFFFu;
     }
     uint key = 2u * f + axis;
     float hi = (float)(key >> 12), lo = (float)(key & 4095u);
@@ -330,9 +334,9 @@ inline float mf_zface(device const float* ser_q, uchar okL, uint f, uint axis, c
     }
     if (a < p.n_zface) {
         uint o = p.zbase + a * MF_ZBLK;
-        if (ser_q[o] == hi && ser_q[o + 1u] == lo) return ser_q[o + 2u];
+        if (ser_q[o] == hi && ser_q[o + 1u] == lo) return o;
     }
-    return MF_NOCREST;
+    return 0xFFFFFFFFu;
 }
 
 // face depths and bed terms on a crest zc above both cells (Audusse 2004 on the crest)
@@ -683,82 +687,139 @@ inline void mf_culvert_clear(device float* src, device const uint* s_cell,
     }
 }
 
-// the culverts' planned rates for this step (k_begin_fv, after the point sources); returns their
-// sum (zero but for rounding), which the step books as inflow
-inline float mf_culverts(device const float* z, device const float* h, device float* src,
-                         device const uint* s_cell, device const float* ser_q, float dt,
-                         constant Params& p) {
+// a pump on the culvert link (Boann 13.4.0; structure.py; kernels_acc9.metal's a9_pump): eqcap < 0
+// marks it, hd[2] / hd[3] its on / off intake levels, its table (nt lifts, then nt flows) the
+// curve; state word 6 says whether it runs
+inline float mf_pump(device const float* tb, uint nt, float e_in, float e_out, float on, float off,
+                     device float* stw) {
+    float run = stw[6];
+    if (run == 0.0f && e_in >= on) {
+        run = 1.0f;
+    } else if (run != 0.0f && e_in <= off) {
+        run = 0.0f;
+    }
+    stw[6] = run;
+    if (run == 0.0f) {
+        return 0.0f;
+    }
+    float lift = e_out - e_in;
+    if (lift <= tb[0]) {
+        return tb[nt];
+    }
+    for (uint j = 1u; j < nt; ++j) {
+        if (lift <= tb[j]) {
+            float f = (lift - tb[j - 1u]) / (tb[j] - tb[j - 1u]);
+            return tb[nt + j - 1u] + f * (tb[nt + j] - tb[nt + j - 1u]);
+        }
+    }
+    return tb[2u * nt - 1u];
+}
+
+// one culvert's planned rate and state for this step. Split out of the old mf_culverts loop
+// so the culverts run in parallel: this reads only the settled h / z and the culvert's own
+// header, and writes only culvert k's own state words cw[s_st..s_st+6] and its patch entries' rates
+// cw[s] (each entry belongs to one culvert). It never touches a patch cell's src or the inflow sum,
+// which mf_culvert_apply books serially so two culverts sharing a cell settle the same every run.
+// k_begin_fv (CPU) calls this for k = 0..n_culv in order, then mf_culvert_apply; on the GPU it is
+// the n_culv-thread k_culv_rate kernel and mf_culvert_apply the one-thread k_culv_apply kernel.
+inline void mf_culvert_rate(device const float* z, device const float* h, device float* src,
+                            device const uint* s_cell, device const float* ser_q, float dt,
+                            constant Params& p, uint k) {
     uint cb = mf_cbase(p);
     uint ct = mf_ctail(p);
     device const float* blk = ser_q + s_cell[cb - 1u];
     device float* cw = src + ct - cb;          // cw[s]: the float of culvert entry s
     float a = p.dx * p.dx;
-    float net = 0.0f;
-    for (uint k = 0u; k < p.n_culv; ++k) {
-        device const float* hd = blk + k * MF_CBLK;
-        uint nh = (uint)(hd[5] + 0.5f), nt = (uint)(hd[6] + 0.5f);
-        uint s_in = (uint)(hd[9] + 0.5f), n_in = (uint)(hd[10] + 0.5f);
-        uint s_out = (uint)(hd[11] + 0.5f), n_out = (uint)(hd[12] + 0.5f);
-        uint s_st = (uint)(hd[13] + 0.5f);
-        uint l_in = (uint)(hd[17] + 0.5f), m_in = (uint)(hd[18] + 0.5f);
-        uint l_out = (uint)(hd[19] + 0.5f), m_out = (uint)(hd[20] + 0.5f);
-        float e_in = mf_patch_eta(z, h, s_cell, l_in, m_in, p.dry);
-        float e_out = mf_patch_eta(z, h, s_cell, l_out, m_out, p.dry);
-        float d_in = mf_patch_depth(h, s_cell, s_in, n_in);
-        float d_out = mf_patch_depth(h, s_cell, s_out, n_out);
-        float de = e_in - e_out;
-        // blockage scenario (10.12.0): sticky once the inlet headwater reaches the trigger
-        if (cw[s_st + 6u] == 0.0f && e_in - hd[0] >= hd[23]) {
-            cw[s_st + 6u] = 1.0f;
-        }
-        bool bl = cw[s_st + 6u] != 0.0f;
-        float q = 0.0f;
-        if (de > 0.0f) {
-            q = mf_ctab(blk + (uint)(hd[bl ? 21 : 7] + 0.5f), e_in - hd[0], de, hd[2], hd[3], nh,
-                        nt);
-        } else if (de < 0.0f) {
-            q = -mf_ctab(blk + (uint)(hd[bl ? 22 : 8] + 0.5f), e_out - hd[1], -de, hd[2], hd[4],
-                         nh, nt);
-        }
-        float ain = (float)n_in * a, aout = (float)n_out * a;
-        float m = hd[16];
-        float qeq = m > 0.0f ? m * fabs(de) * (ain * aout / (ain + aout)) / dt : 3.0e38f;
+    device const float* hd = blk + k * MF_CBLK;
+    uint nh = (uint)(hd[5] + 0.5f), nt = (uint)(hd[6] + 0.5f);
+    uint s_in = (uint)(hd[9] + 0.5f), n_in = (uint)(hd[10] + 0.5f);
+    uint s_out = (uint)(hd[11] + 0.5f), n_out = (uint)(hd[12] + 0.5f);
+    uint s_st = (uint)(hd[13] + 0.5f);
+    uint l_in = (uint)(hd[17] + 0.5f), m_in = (uint)(hd[18] + 0.5f);
+    uint l_out = (uint)(hd[19] + 0.5f), m_out = (uint)(hd[20] + 0.5f);
+    float e_in = mf_patch_eta(z, h, s_cell, l_in, m_in, p.dry);
+    float e_out = mf_patch_eta(z, h, s_cell, l_out, m_out, p.dry);
+    float d_in = mf_patch_depth(h, s_cell, s_in, n_in);
+    float d_out = mf_patch_depth(h, s_cell, s_out, n_out);
+    float de = e_in - e_out;
+    // blockage scenario (10.12.0): sticky once the inlet headwater reaches the trigger
+    if (cw[s_st + 6u] == 0.0f && e_in - hd[0] >= hd[23]) {
+        cw[s_st + 6u] = 1.0f;
+    }
+    bool bl = cw[s_st + 6u] != 0.0f;
+    float q = 0.0f;
+    if (hd[16] < 0.0f) {       // a pump on the link (13.4.0): state word 6 is its run flag
+        q = mf_pump(blk + (uint)(hd[7] + 0.5f), nt, e_in, e_out, hd[2], hd[3], cw + s_st);
+    } else if (de > 0.0f) {
+        q = mf_ctab(blk + (uint)(hd[bl ? 21 : 7] + 0.5f), e_in - hd[0], de, hd[2], hd[3], nh, nt);
+    } else if (de < 0.0f) {
+        q = -mf_ctab(blk + (uint)(hd[bl ? 22 : 8] + 0.5f), e_out - hd[1], -de, hd[2], hd[4], nh,
+                     nt);
+    }
+    float ain = (float)n_in * a, aout = (float)n_out * a;
+    float m = hd[16];
+    float qeq = m > 0.0f ? m * fabs(de) * (ain * aout / (ain + aout)) / dt : 3.0e38f;
+    if (fabs(q) > qeq) {
+        q = q > 0.0f ? qeq : -qeq;
+    }
+    float tau = hd[14];
+    if (tau > 0.0f) {
+        float qp = cw[s_st];
+        q = qp + (q - qp) * fmin(1.0f, dt / tau);
         if (fabs(q) > qeq) {
             q = q > 0.0f ? qeq : -qeq;
         }
-        float tau = hd[14];
-        if (tau > 0.0f) {
-            float qp = cw[s_st];
-            q = qp + (q - qp) * fmin(1.0f, dt / tau);
-            if (fabs(q) > qeq) {
-                q = q > 0.0f ? qeq : -qeq;
-            }
-        }
-        float dsrc = q > 0.0f ? d_in : d_out;
-        if (fabs(q) * dt > hd[15] * dsrc * a) {
-            q = (q > 0.0f ? 1.0f : -1.0f) * hd[15] * dsrc * a / dt;
-        }
-        cw[s_st] = q;
-        cw[s_st + 1u] = e_in;
-        cw[s_st + 2u] = e_out;
-        cw[s_st + 3u] = fmax(cw[s_st + 3u], fabs(q));
-        cw[s_st + 4u] = fmax(cw[s_st + 4u], e_in);
-        cw[s_st + 5u] = fmax(cw[s_st + 5u], e_out);
-        float aq = fabs(q);
+    }
+    float dsrc = q > 0.0f ? d_in : d_out;
+    if (fabs(q) * dt > hd[15] * dsrc * a) {
+        q = (q > 0.0f ? 1.0f : -1.0f) * hd[15] * dsrc * a / dt;
+    }
+    cw[s_st] = q;
+    cw[s_st + 1u] = e_in;
+    cw[s_st + 2u] = e_out;
+    cw[s_st + 3u] = fmax(cw[s_st + 3u], fabs(q));
+    cw[s_st + 4u] = fmax(cw[s_st + 4u], e_in);
+    cw[s_st + 5u] = fmax(cw[s_st + 5u], e_out);
+    float aq = fabs(q);
+    uint g0 = q > 0.0f ? s_in : s_out, gn = q > 0.0f ? n_in : n_out;
+    uint r0 = q > 0.0f ? s_out : s_in, rn = q > 0.0f ? n_out : n_in;
+    for (uint s = g0; s < g0 + gn; ++s) {
+        uint c = s_cell[s];
+        float r = (aq > 0.0f && dsrc > 0.0f) ? aq * (fmax(h[c], 0.0f) / dsrc) : 0.0f;
+        cw[s] = -r;
+    }
+    float give = aq / (float)rn;
+    for (uint s = r0; s < r0 + rn; ++s) {
+        cw[s] = give;
+    }
+}
+
+// books every culvert's planned patch sources into src, serially in deck order (one thread). Reads
+// the rates mf_culvert_rate wrote into cw[], adds each to its patch cell's src, and sums them
+// giving-then-receiving per culvert exactly as the old mf_culverts loop did, so a cell shared by
+// two culverts and the returned inflow sum (zero but for rounding) stay bit-for-bit across runs.
+inline float mf_culvert_apply(device float* src, device const uint* s_cell,
+                              device const float* ser_q, constant Params& p) {
+    uint cb = mf_cbase(p);
+    uint ct = mf_ctail(p);
+    device const float* blk = ser_q + s_cell[cb - 1u];
+    device float* cw = src + ct - cb;
+    float net = 0.0f;
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        device const float* hd = blk + k * MF_CBLK;
+        uint s_in = (uint)(hd[9] + 0.5f), n_in = (uint)(hd[10] + 0.5f);
+        uint s_out = (uint)(hd[11] + 0.5f), n_out = (uint)(hd[12] + 0.5f);
+        uint s_st = (uint)(hd[13] + 0.5f);
+        float q = cw[s_st];
         uint g0 = q > 0.0f ? s_in : s_out, gn = q > 0.0f ? n_in : n_out;
         uint r0 = q > 0.0f ? s_out : s_in, rn = q > 0.0f ? n_out : n_in;
         for (uint s = g0; s < g0 + gn; ++s) {
-            uint c = s_cell[s];
-            float r = (aq > 0.0f && dsrc > 0.0f) ? aq * (fmax(h[c], 0.0f) / dsrc) : 0.0f;
-            cw[s] = -r;
-            src[c] -= r;
-            net -= r;
+            src[s_cell[s]] += cw[s];
+            net += cw[s];
         }
-        float give = aq / (float)rn;
         for (uint s = r0; s < r0 + rn; ++s) {
-            cw[s] = give;
-            src[s_cell[s]] += give;
-            net += give;
+            src[s_cell[s]] += cw[s];
+            net += cw[s];
         }
     }
     return net;
@@ -892,6 +953,117 @@ inline float mf_bdrag(device const float* ser_q, uint f, uint axis, float zL, fl
     return ser_q[o + 5u] * ser_q[o + 4u] * below / (4.0f * p.dx);
 }
 
+// -- weirs, roads and gates (FV1; Boann 13.4.0; structure.py, the ACC's a9_structure in finite-
+// volume form) ----------------------------------------------------------------------------------
+//
+// A structure face is a crest face (mf_zface) whose word 3 is 1 + its structure's row in the law
+// block after the crest entries (MF_SBLK floats: kind 1 weir / 2 gate, C, Cc, Cs, Villemonte n,
+// the gate's opening series, w = the structure's share of the face, pad). The face is
+// reconstructed on its crest or sill (the face bed when that is higher; Audusse as breaklines)
+// and its mass flux is the law, from the higher level to the lower (weir: C H^1.5 drowned by
+// Villemonte, linear from Hd / H = 0.95; gate: the sill weir while the lip is clear of the water,
+// else the smaller of it and the free sluice / submerged gate law; H on the upstream energy
+// level). The face carries that mass flux, its momentum at the giving cell's face
+// velocity on the giving side and on the other at the jet's (over the crest or through the
+// opening, but no slower than the receiving cell's depth carries it: a drowned jet spreads into
+// the pool), and each side's own hydrostatic push, as at a wall: the structure takes the
+// difference.
+// A closed gate is a wall.
+#define MF_SBLK 8u
+#define MF_SLIN 0.95f
+#define MF_SSWITCH 0.05f
+
+inline float mf_villemonte(float s, float n) {
+    if (s <= 0.0f) return 1.0f;
+    if (s >= 1.0f) return 0.0f;
+    if (s < MF_SLIN) return pow(1.0f - pow(s, n), 0.385f);
+    return pow(1.0f - pow(MF_SLIN, n), 0.385f) * (1.0f - s) / (1.0f - MF_SLIN);
+}
+
+// series k at time tm without the shared cursor (k_faces runs on many threads): linear between
+// knots, held at the ends
+inline float mf_series_ro(uint k, float tm, device const uint* ser_off,
+                          device const float* ser_t, device const float* ser_q) {
+    uint first = ser_off[k], end = ser_off[k + 1];
+    if (end <= first) return 0.0f;
+    if (tm <= ser_t[first]) return ser_q[first];
+    for (uint a = first + 1u; a < end; ++a) {
+        if (tm <= ser_t[a]) {
+            float span = ser_t[a] - ser_t[a - 1u];
+            float w = span > 0.0f ? (tm - ser_t[a - 1u]) / span : 1.0f;
+            return ser_q[a - 1u] + w * (ser_q[a] - ser_q[a - 1u]);
+        }
+    }
+    return ser_q[end - 1u];
+}
+
+// a structure face's flux. o: its crest entry; zs: its crest / sill (on the bed datum); sL / sR,
+// bL / bR: the face depths and bed terms on it; aL / aR, atL / atR: the depths and tangential
+// velocities of the face's own two cells; eL / eR, nL / nR, tL / tR, hL / hR: the level, normal
+// and tangential velocity and depth of the cells the law reads, one cell further out on each
+// side (the cell next to a crest sits in its drawdown; the face's own cell at the grid's edge)
+inline BF mf_structure(device const float* ser_q, uint o, float zs, float sL, float sR, float bL,
+                       float bR, float aL, float aR, float atL, float atR, float eL, float eR,
+                       float nL, float nR, float tL, float tR, float hL, float hR, float g,
+                       float tm, device const uint* ser_off, device const float* ser_t,
+                       constant Params& p) {
+    BF out;
+    uint w0 = p.zbase + p.n_zface * MF_ZBLK + ((uint)(ser_q[o + 3u] + 0.5f) - 1u) * MF_SBLK;
+    device const float* w = ser_q + w0;
+    float eu = fmax(eL, eR), ed = fmin(eL, eR);
+    float q = 0.0f;
+    float a = 3.0e38f;
+    if (w[0] > 1.5f) {
+        a = fmax(mf_series_ro((uint)(w[5] + 0.5f), tm, ser_off, ser_t, ser_q), 0.0f);
+    }
+    if (eu - zs > p.dry && eL != eR && a > 0.0f) {
+        // upstream energy level: + the read cell's velocity head (moving toward the face only,
+        // at most critical: h / 2), as bridges
+        float sg = eL > eR ? 1.0f : -1.0f;
+        float hu = sg > 0.0f ? hL : hR;
+        float nu = (sg > 0.0f ? nL : nR) * sg, tu = sg > 0.0f ? tL : tR;
+        float E = eu;
+        if (nu > 0.0f && hu > MF_HVEL) {
+            E = eu + fmin((nu * nu + tu * tu) / (2.0f * g), 0.5f * hu);
+        }
+        float H = E - zs, Hd = fmax(ed - zs, 0.0f);
+        q = w[1] * H * sqrt(H) * mf_villemonte(Hd / H, w[4]);
+        if (w[0] > 1.5f && H > a) {
+            float qf = w[2] * a * sqrt(2.0f * g * H) / sqrt(1.0f + w[2] * a / H);
+            float qg = qf;
+            if (Hd > a) {
+                float qs = w[3] * a * sqrt(2.0f * g * fmax(H - Hd, 0.0f));
+                float wb = fmin(fmax((Hd - a) / (MF_SSWITCH * a), 0.0f), 1.0f);
+                qg = qf + wb * (fmin(qs, qf) - qf);
+            }
+            q = fmin(q, qg);
+        }
+        q = q * w[6];
+    }
+    // the law replaces the flux (an HLLC flux reconstructed on a step passes about half the
+    // broad-crest flow, 0.93 against 1.705 H^1.5, so a cap would rarely bind), from the higher
+    // read level to the lower
+    bool fromL = eL > eR;
+    float sgv = fromL ? sL : sR;
+    // no more than the giving cell's own face depth can pass in a step (its wave speed bounds
+    // it, as the CFL step assumes): the read cell one further out can be full while this one is
+    // still filling
+    q = fmin(q, sgv * sqrt(g * sgv));
+    float qc = fromL ? q : -q;
+    // the jet: at most as fast as over the crest / through the opening, no slower than the
+    // receiving cell's own depth carries it (a drowned jet spreads into the pool)
+    float ao = fmax(fromL ? aR : aL, fmin(sgv, a));
+    float mg = sgv > MF_HVEL ? qc * qc / sgv : 0.0f;
+    float mj = ao > MF_HVEL ? qc * qc / ao : mg;
+    out.h = qc;
+    out.mn = fromL ? mg : mj;                    // the - (L) side's view
+    float mo = fromL ? mj : mg;                  // the + (R) side's view
+    out.mt = qc * (fromL ? atL : atR);
+    out.bL = bL + 0.5f * g * sL * sL;
+    out.bR = bR + 0.5f * g * sR * sR + (mo - out.mn);
+    return out;
+}
+
 kernel void k_begin_fv(MF_ARGS_FV) {
     device float* sf = (device float*)st;
     float t = sf[S_T];
@@ -943,9 +1115,9 @@ kernel void k_begin_fv(MF_ARGS_FV) {
     }
     sf[S_QIN] = qin;
     sf[S_VIN] += qin * dt;
-    if (p.n_culv != 0u) {
-        sf[S_VIN] += mf_culverts(z, h, src, s_cell, ser_q, dt, p) * dt;
-    }
+    // the culverts are planned by k_culv_rate (one thread each, parallel) and booked by
+    // k_culv_apply, dispatched after this kernel when p.n_culv != 0 (backends._fv_plan, the CPU
+    // mf_run_batch): both read the dt and the cleared patch src this kernel just set.
     // rainfall (FV1 only): one rate (m/s) over the whole grid, sampled at the step start like the
     // other series; k_cont_fv adds rate * dt of depth to every valid cell, wet or dry.
     float rr = 0.0f;
@@ -956,12 +1128,18 @@ kernel void k_begin_fv(MF_ARGS_FV) {
     sf[S_RAIND] += rr * dt;
 }
 
-// FREE-edge outflow floor: the Manning normal-depth velocity that the water-surface slope to the
-// inner cell drives, so a flooded basin that decelerates into a FREE boundary still drains instead
-// of ponding. 0 when the surface does not slope outward, and at an established outflow the cell's
-// own velocity already exceeds it, so the transmissive outflow is only ever raised, never cut.
-inline float mf_free_und(float etac, float etain, float hc, float n2c, float dx) {
-    float slope = (etain - etac) / dx;
+// FREE-edge outflow floor: the Manning normal-depth velocity of the edge cell's depth, on the
+// smaller of the water-surface fall and the bed fall to the edge cell from the cell one step
+// inward, so a flooded basin that decelerates into a FREE boundary still drains instead of
+// ponding. 0 when either does not fall outward, and at an established outflow the cell's own
+// velocity already exceeds it, so the transmissive outflow is only ever raised, never cut.
+// Boann 14.0.0: the bed fall caps it. On the surface fall alone the floor fed itself: it drained
+// the edge cell, which steepened the surface into it, which raised the floor, until the edge cell
+// held a few cm moving at 20 m/s and the momentum it carried out backed the river up behind it
+// (a 200 m channel at normal depth 1.42 m stood at 2.6 m at 2 m cells, 4.6 m at 1 m).
+inline float mf_free_und(float etac, float etain, float hc, float n2c, float dx, float zc,
+                         float zin) {
+    float slope = fmin(etain - etac, zin - zc) / dx;
     // deadband: a surface flat to within MF_SLOPE_EPS has no drainage drive, and sqrt(slope) is
     // ill-conditioned as slope -> 0, so below it the transmissive flux stands (keeps engines matched).
     if (slope <= MF_SLOPE_EPS || hc <= MF_HVEL) {
@@ -973,12 +1151,24 @@ inline float mf_free_und(float etac, float etain, float hc, float n2c, float dx)
 // one domain-edge face, built from the spec's ghost table and solved with the interior HLLC flux,
 // the ghost on the outward side. lev: the face's water level (> MF_WL_CUT on an HFIX / HVAR face);
 // fr: the edge is FREE (else closed); hi, un, ut, zi, n2i: the edge cell (grid-axis velocities);
-// etain: the surface of the cell one step inward, has_in false on a one-cell-wide grid; sgn: the
-// outward sign. The flux is in grid axes. qout / qin collect the volume rate per unit width that
-// leaves / enters through the face (FREE and water-level faces; a closed face passes none).
-inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zi, float hi, float un,
-                       float ut, float n2i, float sgn, float dx, float g,
-                       thread float* qout, thread float* qin) {
+// etain, zin: the surface and bed of the cell one step inward, has_in false on a one-cell-wide
+// grid; sgn: the outward sign; dx: centre to centre to the inward cell; cs: the edge cell's size.
+// The flux is in grid axes. qout / qin collect the volume rate per unit width that leaves / enters
+// through the face (FREE and water-level faces; a closed face passes none).
+// FREE (Boann 14.0.0): the ground and the water go on past the edge. The ghost stands one cell
+// out on a bed that keeps the fall from the inward cell to the edge cell (no fall where the bed
+// rises outward, so a high last cell never builds a sill); its surface falls by that much or by
+// the surface's own fall into the edge cell, whichever is more (so a pool against an edge whose
+// ground falls away drains, and so does water running off a flat or rising edge); it carries the
+// edge cell's velocity, the outward part raised to the floor (mf_free_und). The face is then
+// solved like an interior face (mf_srm, its bed term to the edge cell), so in uniform flow the
+// edge passes exactly what an interior face does and a river leaves the grid at normal depth. It once copied the edge cell onto its own
+// bed: each interior face of a sloping reach left a little more than that edge passed (the
+// interior face's surface-step bed term), so the river backed up about 5 % over the last cells.
+// An inward flux is never taken: a face that would draw water in is a wall.
+inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zin, float zi,
+                       float hi, float un, float ut, float n2i, float sgn, float dx, float cs,
+                       float g, thread float* qout, thread float* qin) {
     F3 fl;
     fl.h = 0.0f; fl.mn = 0.0f; fl.mt = 0.0f;
     bool level = lev > MF_WL_CUT;
@@ -988,11 +1178,26 @@ inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zi, f
     } else if (!(hi > MF_HVEL)) {
         return fl;                    // a dry cell at a FREE or closed edge: nothing crosses
     } else if (fr) {
-        float und = has_in ? mf_free_und(zi + hi, etain, hi, n2i, dx) : 0.0f;
+        float und = has_in ? mf_free_und(zi + hi, etain, hi, n2i, dx, zi, zin) : 0.0f;
         un = mf_free_un(un, und, sgn);
-        gq.h = hi;
-        gq.un = un;
-        gq.ut = ut;
+        // the bed and the surface fall outward over one cell (<= 0): the ghost's bed keeps the
+        // bed's fall, its surface the larger of the two falls
+        float dzo = has_in ? fmin(zi - zin, 0.0f) * (cs / dx) : 0.0f;
+        float deo = has_in ? fmin(zi + hi - etain, 0.0f) * (cs / dx) : 0.0f;
+        float zg = zi + dzo;
+        float hg = fmax(hi + fmin(deo - dzo, 0.0f), 0.0f);
+        float mg = sgn * dzo;              // the edge cell's and the ghost's bed slope, + axis
+        float fq = mf_froude(un, ut, hi, un, ut, hg, g);
+        SRM s = sgn > 0.0f ? mf_srm(zi, hi, zg, hg, mg, mg, fq, g)
+                           : mf_srm(zg, hg, zi, hi, mg, mg, fq, g);
+        fl = mf_hllc(s.sL, un, ut, s.sR, un, ut, g);
+        float qo = sgn > 0.0f ? fl.h : -fl.h;
+        if (qo >= 0.0f) {
+            fl.mn += sgn > 0.0f ? s.bL : s.bR;    // the edge cell's bed term rides the flux
+            *qout += qo;
+            return fl;
+        }
+        gq = mf_ghost_wall(hi, un, ut);
     } else {
         gq = mf_ghost_wall(hi, un, ut);
     }
@@ -1006,6 +1211,38 @@ inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zi, f
         }
     }
     return fl;
+}
+
+// -- depth-varying Manning n (Boann 14.6.0, roughness.py; Params.ndep > 0) ----------------------
+// Five grids follow in n2 from n2[ndep]: y1, n1, y2, n2 (the curve: n1 at depth y1 or less, n2 at y2 or
+// more, straight between) and the ice underside n (0: no cover); y1 < 0: the cell has no curve and
+// keeps the n the host wrote. k_ndep_* writes each curve cell's n^2 at its depth at the step's start,
+// under a cover the Belokon-Sabaneev composite of the curve's n and the ice's, times 2^(2/3) for the
+// hydraulic radius h / 2 (ice.py). One step's lag: friction inside the step uses the step-start depth.
+// The kernels declare n2 read-only; this kernel alone writes it (its own cell, before any reader).
+inline float mf_ndep_n(device const float* g, uint i, uint cells, float hh) {
+    float y1 = g[i], n1 = g[cells + i], y2 = g[2u * cells + i], nn = g[3u * cells + i];
+    float ni = g[4u * cells + i];
+    float f = fmin(fmax((hh - y1) / (y2 - y1), 0.0f), 1.0f);
+    float n = n1 + (nn - n1) * f;
+    if (ni > 0.0f) {
+        n = 1.5874011f * pow(0.5f * (pow(n, 1.5f) + pow(ni, 1.5f)), 2.0f / 3.0f);
+    }
+    return n;
+}
+
+kernel void k_ndep_fv(MF_ARGS_FV) {
+    device float* sf = (device float*)st;
+    if (p.ndep == 0u || sf[S_DT] <= 0.0f || gid.x >= p.wc || gid.y >= p.wr) {
+        return;
+    }
+    uint i = (p.r0 + gid.y) * p.nx + p.c0 + gid.x;
+    device const float* g = n2 + p.ndep;
+    if (g[i] < 0.0f) {
+        return;
+    }
+    float n = mf_ndep_n(g, i, p.nx * p.ny, h[i]);
+    ((device float*)n2)[i] = n * n;
 }
 
 // every face of the window: HLLC flux of the hydrostatically reconstructed states. Thread (x, y)
@@ -1042,19 +1279,36 @@ kernel void k_faces_fv(MF_ARGS_FV) {
             if (ok[l] != 0 && ok[rr] != 0) {
                 float zl = z[l], zr = z[rr];
                 // each cell's minmod bed slope along x (0 next to the edge or NoData)
-                float mL = (c >= 2u && ok[l - 1u] != 0) ? mf_mm(zl - z[l - 1u], zr - zl) : 0.0f;
-                float mR = (c + 1u < nx && ok[rr + 1u] != 0) ? mf_mm(zr - zl, z[rr + 1u] - zr) : 0.0f;
+                float mL = (c >= 2u && ok[l - 1u] != 0) ? mf_mm(zl - z[l - 1u], zr - zl)
+                          : (c == 1u && (p.free_mask & MF_W) != 0u) ? fmax(zr - zl, 0.0f) : 0.0f;
+                float mR = (c + 1u < nx && ok[rr + 1u] != 0) ? mf_mm(zr - zl, z[rr + 1u] - zr)
+                          : (c + 1u == nx && (p.free_mask & MF_E) != 0u) ? fmin(zr - zl, 0.0f) : 0.0f;
                 float uL = mf_vel(hu[l], h[l]);
                 float vL = mf_vel(hv[l], h[l]);
                 float uR = mf_vel(hu[rr], h[rr]);
                 float vR = mf_vel(hv[rr], h[rr]);
-                float zc = mf_zface(ser_q, ok[l], f, 0u, p);
+                uint zo = mf_zfind(ser_q, ok[l], f, 0u, p);
+                float zc = zo != 0xFFFFFFFFu ? ser_q[zo + 2u] : MF_NOCREST;
                 bool crest = zc > fmax(zl, zr);
                 SRM s = crest ? mf_crest(zl, h[l], zr, h[rr], zc, g)
                               : mf_srm(zl, h[l], zr, h[rr], mL, mR,
                                        mf_froude(uL, vL, h[l], uR, vR, h[rr], g), g);
                 fl = mf_hllc(s.sL, uL, vL, s.sR, uR, vR, g);
-                if (crest) {
+                bool sface = zo != 0xFFFFFFFFu && ser_q[zo + 3u] > 0.5f;
+                if (sface) {
+                    // a weir, road or gate face (13.4.0): on its crest / sill, the law's flux
+                    float zs = fmax(zc, fmax(zl, zr));
+                    s = mf_crest(zl, h[l], zr, h[rr], zs, g);
+                    uint l2 = (c >= 2u && ok[l - 1u] != 0) ? l - 1u : l;
+                    uint r2 = (c + 1u < nx && ok[rr + 1u] != 0) ? rr + 1u : rr;
+                    BF sf2 = mf_structure(ser_q, zo, zs, s.sL, s.sR, s.bL, s.bR, h[l], h[rr], vL,
+                                          vR, z[l2] + h[l2], z[r2] + h[r2],
+                                          mf_vel(hu[l2], h[l2]), mf_vel(hu[r2], h[r2]),
+                                          mf_vel(hv[l2], h[l2]), mf_vel(hv[r2], h[r2]), h[l2],
+                                          h[r2], g, p.t0 + ((device float*)st)[S_T], ser_off,
+                                          ser_t, p);
+                    fl.h = sf2.h; fl.mn = sf2.mn; fl.mt = sf2.mt; s.bL = sf2.bL; s.bR = sf2.bR;
+                } else if (crest) {
                     fl = mf_crest_cap(fl, zl + h[l], zr + h[rr], zc);
                 }
                 bxL = s.bL;
@@ -1085,8 +1339,8 @@ kernel void k_faces_fv(MF_ARGS_FV) {
                 float hi = h[i];
                 uint jn = nx > 1u ? (west ? i + 1u : i - 1u) : i;   // one step inward
                 fl = mf_edge_face(lev, (p.free_mask & (west ? MF_W : MF_E)) != 0u, nx > 1u,
-                                  z[jn] + h[jn], z[i], hi, mf_vel(hu[i], hi),
-                                  mf_vel(hv[i], hi), n2[i], west ? -1.0f : 1.0f, p.dx, g,
+                                  z[jn] + h[jn], z[jn], z[i], hi, mf_vel(hu[i], hi),
+                                  mf_vel(hv[i], hi), n2[i], west ? -1.0f : 1.0f, p.dx, p.dx, g,
                                   &outflow, &wlin);
             }
         }
@@ -1107,20 +1361,37 @@ kernel void k_faces_fv(MF_ARGS_FV) {
             if (ok[u] != 0 && ok[d] != 0) {
                 float zu = z[u], zd = z[d];
                 // each cell's minmod bed slope along +y (south; 0 next to the edge or NoData)
-                float mU = (r >= 2u && ok[u - nx] != 0) ? mf_mm(zu - z[u - nx], zd - zu) : 0.0f;
-                float mD = (r + 1u < ny && ok[d + nx] != 0) ? mf_mm(zd - zu, z[d + nx] - zd) : 0.0f;
+                float mU = (r >= 2u && ok[u - nx] != 0) ? mf_mm(zu - z[u - nx], zd - zu)
+                          : (r == 1u && (p.free_mask & MF_N) != 0u) ? fmax(zd - zu, 0.0f) : 0.0f;
+                float mD = (r + 1u < ny && ok[d + nx] != 0) ? mf_mm(zd - zu, z[d + nx] - zd)
+                          : (r + 1u == ny && (p.free_mask & MF_S) != 0u) ? fmin(zd - zu, 0.0f) : 0.0f;
                 // normal velocity is +y (toward larger row index = south); tangential is +x
                 float nU = mf_vel(hv[u], h[u]);
                 float tU = mf_vel(hu[u], h[u]);
                 float nD = mf_vel(hv[d], h[d]);
                 float tD = mf_vel(hu[d], h[d]);
-                float zc = mf_zface(ser_q, ok[u], f, 1u, p);
+                uint zo = mf_zfind(ser_q, ok[u], f, 1u, p);
+                float zc = zo != 0xFFFFFFFFu ? ser_q[zo + 2u] : MF_NOCREST;
                 bool crest = zc > fmax(zu, zd);
                 SRM s = crest ? mf_crest(zu, h[u], zd, h[d], zc, g)
                               : mf_srm(zu, h[u], zd, h[d], mU, mD,
                                        mf_froude(nU, tU, h[u], nD, tD, h[d], g), g);
                 fl = mf_hllc(s.sL, nU, tU, s.sR, nD, tD, g);
-                if (crest) {
+                bool sface = zo != 0xFFFFFFFFu && ser_q[zo + 3u] > 0.5f;
+                if (sface) {
+                    // a weir, road or gate face (13.4.0): on its crest / sill, the law's flux
+                    float zs = fmax(zc, fmax(zu, zd));
+                    s = mf_crest(zu, h[u], zd, h[d], zs, g);
+                    uint u2 = (r >= 2u && ok[u - nx] != 0) ? u - nx : u;
+                    uint d2 = (r + 1u < ny && ok[d + nx] != 0) ? d + nx : d;
+                    BF sf2 = mf_structure(ser_q, zo, zs, s.sL, s.sR, s.bL, s.bR, h[u], h[d], tU,
+                                          tD, z[u2] + h[u2], z[d2] + h[d2],
+                                          mf_vel(hv[u2], h[u2]), mf_vel(hv[d2], h[d2]),
+                                          mf_vel(hu[u2], h[u2]), mf_vel(hu[d2], h[d2]), h[u2],
+                                          h[d2], g, p.t0 + ((device float*)st)[S_T], ser_off,
+                                          ser_t, p);
+                    fl.h = sf2.h; fl.mn = sf2.mn; fl.mt = sf2.mt; s.bL = sf2.bL; s.bR = sf2.bR;
+                } else if (crest) {
                     fl = mf_crest_cap(fl, zu + h[u], zd + h[d], zc);
                 }
                 byU = s.bL;
@@ -1151,8 +1422,8 @@ kernel void k_faces_fv(MF_ARGS_FV) {
                 float hi = h[i];
                 uint jn = ny > 1u ? (north ? i + nx : i - nx) : i;   // one step inward
                 fl = mf_edge_face(lev, (p.free_mask & (north ? MF_N : MF_S)) != 0u, ny > 1u,
-                                  z[jn] + h[jn], z[i], hi, mf_vel(hv[i], hi),
-                                  mf_vel(hu[i], hi), n2[i], north ? -1.0f : 1.0f, p.dx, g,
+                                  z[jn] + h[jn], z[jn], z[i], hi, mf_vel(hv[i], hi),
+                                  mf_vel(hu[i], hi), n2[i], north ? -1.0f : 1.0f, p.dx, p.dx, g,
                                   &outflow, &wlin);
             }
         }
@@ -1354,6 +1625,33 @@ kernel void k_end_fv(MF_ARGS_FV) {
         sf[S_VIN] += qb * dt;
     }
     st[S_WMAX] = st[S_WNEXT];
+}
+
+// one thread per culvert: plan its rate and state for this step (mf_culvert_rate). Runs after
+// k_begin_fv has published dt and cleared the patch src, and before k_culv_apply books the
+// sources. The culverts read only the settled h / z, so they are independent and parallel.
+kernel void k_culv_rate(MF_ARGS_FV) {
+    if (gid.x >= p.n_culv) {
+        return;
+    }
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (dt <= 0.0f) {
+        return;
+    }
+    mf_culvert_rate(z, h, src, s_cell, ser_q, dt, p, gid.x);
+}
+
+// one thread: book every culvert's planned patch sources into src in deck order and add their
+// inflow to Vin (mf_culvert_apply), after k_culv_rate. Serial so a cell two culverts share and
+// the booked inflow stay bit-for-bit, matching the old in-k_begin_fv loop.
+kernel void k_culv_apply(MF_ARGS_FV) {
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (dt <= 0.0f) {
+        return;
+    }
+    sf[S_VIN] += mf_culvert_apply(src, s_cell, ser_q, p) * dt;
 }
 
 // -- dry-tile skip (see MF_TILE) ---------------------------------------------------------------

@@ -32,6 +32,8 @@ def strip(boann_root):
             gone.append(p)
     gone += strip_prebuilt(os.path.join(hydro, "prebuilt"))
     _guard_init(os.path.join(hydro, "__init__.py"))
+    for init in (os.path.join(hydro, "__init__.py"), os.path.join(boann_root, "boann", "__init__.py")):
+        _drop_dg2_names(init)
     for d, _dirs, names in os.walk(hydro):      # cached bytecode of the engine
         for n in names:
             if "dg2" in n.lower() and n.endswith(".pyc"):
@@ -54,6 +56,20 @@ def _guard_init(path):
                     "    " + ln, "except ImportError:", "    pass"]
         else:
             out.append(ln)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out))
+
+
+def _drop_dg2_names(path):
+    """The re-exports of DG2's names (boann/__init__.py imports them from hydro, both list them in
+    __all__) go too, so `import boann` works without engine_dg2."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    out = [ln for ln in lines
+           if ln.strip() not in ("DG2_NAME, DG2_VERSION, run_par_dg2,",
+                                 '"DG2_NAME", "DG2_VERSION", "run_par_dg2",')]
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out))
 

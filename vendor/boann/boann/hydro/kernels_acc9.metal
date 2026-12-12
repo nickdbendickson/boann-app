@@ -141,6 +141,7 @@ struct Params {
     uint zbase;           // where the crest block starts in ser_ab
     uint loss;            // 1: rainfall losses (losses.py): nm[nx*ny + C] is cell C's share of the
                           // rain that reaches the grid (0..1); 0: every cell gets all of it
+    uint ndep;            // Boann 14.6.0: where the depth-varying n grids start in nm (0 = off; k_ndep)
     real dx;
     real dt_max;          // initial_tstep
     real alpha;           // min(cfl, CFL_MAX)
@@ -312,12 +313,10 @@ inline uint a9_bface(device const real* ser_ab, uint f, uint axis, constant Para
 // pad. The face's west / north cell carries ok bit A9_OK_CX (x face) or A9_OK_CY (y face).
 #define A9_ZBLK 4u
 
-// the face bed of interior face (f, axis) between cells L and R: max(zL, zR), or its crest
-inline real a9_zface(device const real* ser_ab, uchar okL, uint f, uint axis, real zL, real zR,
-                     constant Params& p) {
-    real zf = a9_max(zL, zR);
+// ser_ab offset of crest face (f, axis)'s entry; A9_NOFACE when it has none
+inline uint a9_zfind(device const real* ser_ab, uchar okL, uint f, uint axis, constant Params& p) {
     if (p.n_zface == 0u || (okL & (axis == 0u ? A9_OK_CX : A9_OK_CY)) == 0) {
-        return zf;
+        return A9_NOFACE;
     }
     const uint key = 2u * f + axis;
     const real hi = (real)(key >> 12), lo = (real)(key & 4095u);
@@ -335,10 +334,96 @@ inline real a9_zface(device const real* ser_ab, uchar okL, uint f, uint axis, re
     if (a < p.n_zface) {
         device const real* e = blk + a * A9_ZBLK;
         if (e[0] == hi && e[1] == lo) {
-            zf = a9_max(zf, e[2]);
+            return p.zbase + a * A9_ZBLK;
         }
     }
+    return A9_NOFACE;
+}
+
+// the face bed of interior face (f, axis) between cells L and R: max(zL, zR), or its crest
+inline real a9_zface(device const real* ser_ab, uchar okL, uint f, uint axis, real zL, real zR,
+                     constant Params& p) {
+    real zf = a9_max(zL, zR);
+    const uint zo = a9_zfind(ser_ab, okL, f, axis, p);
+    if (zo != A9_NOFACE) {
+        zf = a9_max(zf, ser_ab[zo + 2u]);
+    }
     return zf;
+}
+
+// -- weirs, roads and gates (Boann 13.4.0; structure.py) ----------------------------------------
+//
+// A structure face is a crest face whose word 3 is 1 + its structure's row in the law block that
+// follows the crest entries (A9_SBLK reals per row: kind 1 weir / 2 gate, C, Cc, Cs,
+// Villemonte n, the gate's opening series, w, pad; w = the structure's share of the face). Its
+// face update (on the crest as face bed) is capped at the law, in either direction (13.4.0; a law
+// that replaced the update set a low-friction pool ringing, +-0.5 m on a 2 m grid), the law from
+// the higher level to the lower,
+//   weir    q = C H^1.5 F(Hd / H), F = (1 - s^n)^0.385 (Villemonte 1947), linear from s = 0.95
+//           to 0 at s = 1 so the law keeps a finite slope;
+//   gate    the sill weir while the lip is clear of the water (H <= a), else the smaller of the
+//           sill weir and the gate: free sluice Cc a sqrt(2 g H) / sqrt(1 + Cc a / H), blended
+//           into the submerged Cs a sqrt(2 g (H - Hd)) over the first 5 % of the opening once
+//           the tailwater is above the lip;
+// H the upstream ENERGY level over the crest (or sill; the face bed when it is higher), Hd the
+// downstream water level over it, a the opening.
+// The cap never raises a discharge; a closed gate (a = 0) passes nothing.
+#define A9_SBLK 8u
+#define A9_SLIN RL(0.95)
+#define A9_SSWITCH RL(0.05)
+
+inline real a9_villemonte(real s, real n) {
+    if (s <= RL(0.0)) {
+        return RL(1.0);
+    }
+    if (s >= RL(1.0)) {
+        return RL(0.0);
+    }
+    if (s < A9_SLIN) {
+        return pow(RL(1.0) - pow(s, n), RL(0.385));
+    }
+    return pow(RL(1.0) - pow(A9_SLIN, n), RL(0.385)) * (RL(1.0) - s) / (RL(1.0) - A9_SLIN);
+}
+
+inline real a9_structure(device const real* ser_ab, uint zo, real qn, real qo, real etaL,
+                         real etaR, real zL, real zR, real tm, constant Params& p) {
+    device const real* e = ser_ab + zo;
+    device const real* w = ser_ab + p.zbase + p.n_zface * A9_ZBLK +
+                           ((uint)(e[3] + RL(0.5)) - 1u) * A9_SBLK;
+    const real zs = a9_max(e[2], a9_max(zL, zR));
+    const real eu = a9_max(etaL, etaR), ed = a9_min(etaL, etaR);
+    if (!(eu - zs > p.h_dry) || etaL == etaR) {
+        return RL(0.0);
+    }
+    // upstream energy level: + the approach velocity head (the face's last discharge over the
+    // upstream cell's depth, toward the structure only, at most critical: h / 2), as bridges
+    const real sg = etaL > etaR ? RL(1.0) : RL(-1.0);
+    const real hu = eu - (etaL > etaR ? zL : zR), qa = qo * sg;
+    real E = eu;
+    if (qa > RL(0.0) && hu > p.h_dry) {
+        E = eu + a9_min(qa * qa / (RL(2.0) * p.g * hu * hu), RL(0.5) * hu);
+    }
+    const real H = E - zs;
+    const real Hd = a9_max(ed - zs, RL(0.0));
+    real q = w[1] * H * sqrt(H) * a9_villemonte(Hd / H, w[4]);
+    if (w[0] > RL(1.5)) {
+        const real a = a9_max(a9_series(ser_ab, (uint)(w[5] + RL(0.5)), tm), RL(0.0));
+        if (a <= RL(0.0)) {
+            return RL(0.0);
+        }
+        if (H > a) {
+            const real qf = w[2] * a * sqrt(RL(2.0) * p.g * H) / sqrt(RL(1.0) + w[2] * a / H);
+            real qg = qf;
+            if (Hd > a) {
+                const real qs = w[3] * a * sqrt(RL(2.0) * p.g * (H - Hd));
+                const real wb = a9_min(a9_max((Hd - a) / (A9_SSWITCH * a), RL(0.0)), RL(1.0));
+                qg = qf + wb * (a9_min(qs, qf) - qf);
+            }
+            q = a9_min(q, qg);
+        }
+    }
+    q = q * w[6];
+    return fabs(qn) > q ? (qn > RL(0.0) ? q : -q) : qn;
 }
 
 // the crest's free-overflow cap (Boann 11.1.0): a face on a crest above both cells passes at
@@ -668,6 +753,36 @@ inline real a9_patch_water(device const real* h, device const uint* s_cell, uint
     return w;
 }
 
+// a pump on the culvert link (Boann 13.4.0; structure.py): eqcap < 0 marks it, hd[2] / hd[3] are
+// its on / off intake levels, its table (nt lifts, then nt flows) the pump curve. It starts when
+// the intake level reaches on and stops when it falls to off (state word 6); Q from the curve at
+// the static lift (outlet level - intake level), the first flow below the first lift and the
+// last past the last; then the link's relaxation and draw cap as for a culvert.
+inline real a9_pump(device const real* tb, uint nt, real e_in, real e_out, real on, real off,
+                    device real* stw) {
+    real run = stw[6];
+    if (run == RL(0.0) && e_in >= on) {
+        run = RL(1.0);
+    } else if (run != RL(0.0) && e_in <= off) {
+        run = RL(0.0);
+    }
+    stw[6] = run;
+    if (run == RL(0.0)) {
+        return RL(0.0);
+    }
+    const real lift = e_out - e_in;
+    if (lift <= tb[0]) {
+        return tb[nt];
+    }
+    for (uint j = 1u; j < nt; ++j) {
+        if (lift <= tb[j]) {
+            const real f = (lift - tb[j - 1u]) / (tb[j] - tb[j - 1u]);
+            return tb[nt + j - 1u] + f * (tb[nt + j] - tb[nt + j - 1u]);
+        }
+    }
+    return tb[2u * nt - 1u];
+}
+
 inline void a9_culverts(device const real* z, device const real* h, device real* inq,
                         device const uint* s_cell, device const real* ser_ab, device real* sdh,
                         device real* st, constant Params& p) {
@@ -696,7 +811,9 @@ inline void a9_culverts(device const real* z, device const real* h, device real*
         }
         const bool bl = sdh[s_st + 6u] != RL(0.0);
         real q = RL(0.0);
-        if (de > RL(0.0)) {
+        if (hd[16] < RL(0.0)) {
+            q = a9_pump(blk + (uint)(hd[7] + RL(0.5)), nt, e_in, e_out, hd[2], hd[3], sdh + s_st);
+        } else if (de > RL(0.0)) {
             q = a9_ctab(blk + (uint)(hd[bl ? 21 : 7] + RL(0.5)), e_in - hd[0], de, hd[2], hd[3],
                         nh, nt);
         } else if (de < RL(0.0)) {
@@ -788,6 +905,34 @@ kernel void k_tiles(A9_ARGS) {
     tile[nr * nc + tr * nc + tc] = run;
 }
 
+// -- depth-varying Manning n (Boann 14.6.0, roughness.py; Params.ndep > 0) ----------------------
+// Five grids follow in nm from nm[ndep]: y1, n1, y2, n2 (the curve: n1 at depth y1 or less, n2 at y2
+// or more, straight between) and the ice underside n (0: no cover); y1 < 0: the cell has no curve
+// and keeps the n the host wrote. k_ndep writes each curve cell's n at its depth at the step's
+// start (before k_faces reads it), under a cover the Belokon-Sabaneev composite of the curve's n and
+// the ice's, times 2^(2/3) for the hydraulic radius h / 2 (ice.py). The kernels declare nm
+// read-only; this kernel alone writes it (its own cell, before any reader of the step).
+kernel void k_ndep(A9_ARGS) {
+    if (p.ndep == 0u || !a9_stepping(st, p) || gid.x >= p.wc || gid.y >= p.wr) {
+        return;
+    }
+    const uint C = (p.r0 + gid.y) * p.nx + p.c0 + gid.x;
+    const uint cells = p.nx * p.ny;
+    device const real* g = nm + p.ndep;
+    real y1 = g[C];
+    if (y1 < RL(0.0)) {
+        return;
+    }
+    real n1 = g[cells + C], y2 = g[2u * cells + C], nn = g[3u * cells + C], ni = g[4u * cells + C];
+    real f = a9_min(a9_max((h[C] - y1) / (y2 - y1), RL(0.0)), RL(1.0));
+    real n = n1 + (nn - n1) * f;
+    if (ni > RL(0.0)) {
+        n = RL(1.5874010519681994) * pow(RL(0.5) * (pow(n, RL(1.5)) + pow(ni, RL(1.5))),
+                                         RL(2.0) / RL(3.0));
+    }
+    ((device real*)nm)[C] = n;
+}
+
 kernel void k_faces(A9_ARGS) {
     if (!a9_stepping(st, p)) {
         return;
@@ -812,7 +957,11 @@ kernel void k_faces(A9_ARGS) {
                            qy[(r + 1u) * nx + c]) * RL(0.25);
                 real nf = RL(0.5) * (nm[L] + nm[R]);
                 uint be = (ok[L] & A9_OK_BX) != 0 ? a9_bface(ser_ab, f, 0u, p) : A9_NOFACE;
-                real zf = a9_zface(ser_ab, ok[L], f, 0u, z[L], z[R], p);
+                const uint zo = a9_zfind(ser_ab, ok[L], f, 0u, p);
+                real zf = a9_max(z[L], z[R]);
+                if (zo != A9_NOFACE) {
+                    zf = a9_max(zf, ser_ab[zo + 2u]);
+                }
                 if (be != A9_NOFACE) {
                     qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], zf, qx[f],
                                    qx[f - 1u], qx[f + 1u], qp, nf * nf, dt, p);
@@ -820,7 +969,11 @@ kernel void k_faces(A9_ARGS) {
                     qn = a9_face(z[L] + h[L], z[R] + h[R], zf, qx[f], qx[f - 1u],
                                  qx[f + 1u], qp, nf * nf, dt, p);
                 }
-                if (zf > a9_max(z[L], z[R])) {
+                if (zo != A9_NOFACE && ser_ab[zo + 3u] > RL(0.5)) {
+                    // a weir, road or gate face (Boann 13.4.0): the update capped at the law
+                    qn = a9_structure(ser_ab, zo, qn, qx[f], z[L] + h[L], z[R] + h[R], z[L], z[R],
+                                      st[S_TMID], p);
+                } else if (zf > a9_max(z[L], z[R])) {
                     qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf);
                 }
             }
@@ -860,7 +1013,11 @@ kernel void k_faces(A9_ARGS) {
                 real qp = (((qx[wf] + qx[wf + 1u]) + qx[sf]) + qx[sf + 1u]) * RL(0.25);
                 real nf = RL(0.5) * (nm[L] + nm[R]);
                 uint be = (ok[L] & A9_OK_BY) != 0 ? a9_bface(ser_ab, f, 1u, p) : A9_NOFACE;
-                real zf = a9_zface(ser_ab, ok[L], f, 1u, z[L], z[R], p);
+                const uint zo = a9_zfind(ser_ab, ok[L], f, 1u, p);
+                real zf = a9_max(z[L], z[R]);
+                if (zo != A9_NOFACE) {
+                    zf = a9_max(zf, ser_ab[zo + 2u]);
+                }
                 if (be != A9_NOFACE) {
                     qn = a9_bridge(ser_ab, be, z[L] + h[L], z[R] + h[R], z[L], z[R], zf, qy[f],
                                    qy[f - nx], qy[f + nx], qp, nf * nf, dt, p);
@@ -868,7 +1025,11 @@ kernel void k_faces(A9_ARGS) {
                     qn = a9_face(z[L] + h[L], z[R] + h[R], zf, qy[f], qy[f - nx],
                                  qy[f + nx], qp, nf * nf, dt, p);
                 }
-                if (zf > a9_max(z[L], z[R])) {
+                if (zo != A9_NOFACE && ser_ab[zo + 3u] > RL(0.5)) {
+                    // a weir, road or gate face (Boann 13.4.0): the update capped at the law
+                    qn = a9_structure(ser_ab, zo, qn, qy[f], z[L] + h[L], z[R] + h[R], z[L], z[R],
+                                      st[S_TMID], p);
+                } else if (zf > a9_max(z[L], z[R])) {
                     qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf);
                 }
             }

@@ -77,6 +77,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         a9_dispatch<k_head>(b, p, 1, 1);
         a9_dispatch<k_tiles>(b, p, ((p.c0 + p.wc) >> A9_TSH) - (p.c0 >> A9_TSH) + 1,
                              ((p.r0 + p.wr) >> A9_TSH) - (p.r0 >> A9_TSH) + 1);
+        if (p.ndep != 0u) a9_dispatch<k_ndep>(b, p, p.wc, p.wr);   // Boann 14.6.0 (_plan)
         a9_dispatch_run<k_faces>(b, p, p.wc + 1, p.wr + 1);
         a9_dispatch_run<k_scale>(b, p, p.wc, p.wr);
         a9_dispatch_run<k_update>(b, p, p.wc, p.wr);

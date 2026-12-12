@@ -34,6 +34,8 @@ import math
 
 import numpy as np
 
+from . import gdalsafe as GS
+
 MIN_CELL_M = 4.0           # finer model cells are not burned (they already hold the crest)
 FINE_MAX_PX_M = 2.0        # a DEM this fine or finer can serve as the crest source
 MAX_RAISE_M = 5.0          # a larger raise is a hill or a mis-drawn line, not an embankment
@@ -131,9 +133,19 @@ def burn(base, fine_max, lines_mask, keep=None, max_raise_m=MAX_RAISE_M):
 
 # ------------------------------------------------------------------------------ files --
 def _gdal():
+    # never gdal.UseExceptions(): it switches GDAL for the whole process, and in QGIS that is
+    # QGIS and every plugin (this package loads there with the Runner, core/metalterrain). Opens,
+    # bands and closes go through gdalsafe.py and the other GDAL / OSR calls that can fail through
+    # GS.call, which raise RuntimeError naming the file in both modes (Boann 14.1.0)
     from osgeo import gdal, osr
-    gdal.UseExceptions()
     return gdal, osr
+
+
+def _srs(osr, wkt, path):
+    """osr.SpatialReference of the raster `path`'s `wkt`, or RuntimeError (both modes)."""
+    srs = osr.SpatialReference()
+    GS.call("reading the coordinate system of {}".format(path), srs.ImportFromWkt, wkt)
+    return srs
 
 
 def _warp_options(gdal, **kw):
@@ -150,14 +162,13 @@ def pixel_size(path):
     """A raster's pixel size in its CRS's linear unit converted to metres (degrees at its centre
     latitude), or None when the raster has no CRS."""
     gdal, osr = _gdal()
-    ds = gdal.Open(path)
+    ds = GS.open_raster(path)
     gt = ds.GetGeoTransform()
     px = min(abs(gt[1]), abs(gt[5]))
     wkt = ds.GetProjection()
     if not wkt:
         return None
-    srs = osr.SpatialReference()
-    srs.ImportFromWkt(wkt)
+    srs = _srs(osr, wkt, path)
     if srs.IsGeographic():
         lat = gt[3] + gt[5] * ds.RasterYSize / 2.0
         return float(px * 111320.0 * max(math.cos(math.radians(lat)), 0.1))
@@ -168,15 +179,28 @@ def fine_max(path, bounds, shape, dst_srs, z_to_m=1.0, nodata=None):
     """Per-cell maximum of the fine DEM `path` on the grid `bounds` (xmin, ymin, xmax, ymax)
     x `shape` (ny, nx) in `dst_srs` (WKT or 'EPSG:n'), in metres (x z_to_m); NaN where the
     fine DEM has no data."""
-    gdal, _ = _gdal()
+    gdal, osr = _gdal()
+    what = "reading the fine DEM {}".format(path)
+    if not dst_srs:
+        raise RuntimeError("{} failed: the model DEM has no coordinate system to warp it to"
+                           .format(what))
+    GS.call("{} (the model DEM's coordinate system)".format(what),
+            osr.SpatialReference().SetFromUserInput, dst_srs)
     ny, nx = shape
-    opts = _warp_options(gdal, format="MEM", dstSRS=dst_srs, outputBounds=bounds, width=nx,
-                         height=ny, resampleAlg="max", dstNodata=NODATA, srcNodata=nodata,
-                         outputType=gdal.GDT_Float32, multithread=True)
-    out = gdal.Warp("", path, options=opts)
-    if out is None:
-        raise RuntimeError("could not read the fine DEM {}".format(path))
-    a = out.GetRasterBand(1).ReadAsArray().astype(np.float64)
+    gdal.ErrorReset()
+    try:
+        opts = _warp_options(gdal, format="MEM", dstSRS=dst_srs, outputBounds=bounds,
+                             width=nx, height=ny, resampleAlg="max", dstNodata=NODATA,
+                             srcNodata=nodata, outputType=gdal.GDT_Float32, multithread=True)
+    except RuntimeError as e:
+        raise RuntimeError("{} failed: {}".format(what, e)) from None
+    # with exceptions off a bad option gives an options object holding nothing, and gdal.Warp
+    # then raises TypeError: check it here
+    if getattr(opts[0] if isinstance(opts, tuple) else opts, "this", True) is None:
+        raise RuntimeError("{} failed: {}".format(what, GS.last_error(gdal) or "warp options"))
+    src = GS.open_raster(path)      # given a path it cannot open, gdal.Warp raises TypeError
+    out = GS.call(what, gdal.Warp, "", src, options=opts)
+    a = GS.call(what, GS.band(out, path).ReadAsArray).astype(np.float64)
     a[a == NODATA] = np.nan
     a[a < -1000] = np.nan
     return a * float(z_to_m or 1.0)
@@ -222,22 +246,21 @@ def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0
     are x z_to_m to metres and are written back in the DEM's own unit. Returns the stats dict
     (with "skipped" set when the DEM's cells are finer than min_cell_m)."""
     gdal, osr = _gdal()
-    ds = gdal.Open(dem_in)
+    ds = GS.open_raster(dem_in)
     gt = ds.GetGeoTransform()
     if abs(gt[2]) > 0 or abs(gt[4]) > 0 or abs(abs(gt[1]) - abs(gt[5])) > 1e-9 * abs(gt[1]):
         raise ValueError("the DEM must be north-up with square cells")
     wkt = ds.GetProjection()
-    band = ds.GetRasterBand(1)
+    band = GS.band(ds, dem_in)
     nd = band.GetNoDataValue()
-    z = band.ReadAsArray().astype(np.float64)
+    z = GS.call("reading {}".format(dem_in), band.ReadAsArray).astype(np.float64)
     bad = ~np.isfinite(z) | ((z == nd) if nd is not None else False)
     dx = abs(gt[1])
     ny, nx = z.shape
     x0, y0 = gt[0], gt[3]
     unit_m = 1.0
     if wkt:
-        srs = osr.SpatialReference()
-        srs.ImportFromWkt(wkt)
+        srs = _srs(osr, wkt, dem_in)
         unit_m = 1.0 if srs.IsGeographic() else (srs.GetLinearUnits() or 1.0)
     cell_m = dx * unit_m
     zm = np.where(bad, np.nan, z * z_to_m)
@@ -255,14 +278,25 @@ def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0
         out, st = burn(zm, fm, mask, keep, max_raise_m)
         st["fine_missing"] = int((mask & ~keep & ~np.isfinite(fm)).sum())
         stats.update(st)
-    res = np.where(np.isfinite(out), out / z_to_m, NODATA if nd is None else nd)
+    res = np.where(np.isfinite(out), out / z_to_m, NODATA if nd is None else nd).astype(np.float32)
     drv = gdal.GetDriverByName("GTiff")
-    o = drv.Create(dem_out, nx, ny, 1, gdal.GDT_Float32, ["COMPRESS=DEFLATE", "TILED=YES"])
-    o.SetGeoTransform(gt)
-    if wkt:
-        o.SetProjection(wkt)
-    ob = o.GetRasterBand(1)
-    ob.SetNoDataValue(NODATA if nd is None else nd)
-    ob.WriteArray(res.astype(np.float32))
+    o = GS.create(drv, dem_out, nx, ny, 1, gdal.GDT_Float32, ["COMPRESS=DEFLATE", "TILED=YES"])
+    what = "writing {}".format(dem_out)
+    ob = None
+    try:
+        GS.call(what, o.SetGeoTransform, gt)
+        if wkt:
+            GS.call(what, o.SetProjection, wkt)
+        ob = GS.band(o, dem_out)
+        GS.call(what, ob.SetNoDataValue, NODATA if nd is None else nd)
+        GS.call(what, ob.WriteArray, res)
+    except BaseException:
+        ob = None
+        GS.abandon(o)               # close it now; the error above is the one to report
+        o = None                    # (before GDAL 3.8, dropping it is what closes it)
+        raise
+    ob = None
+    GS.close(o, what)
     o = None
+    GS.reads_back(dem_out, res, what)       # a write error GDAL did not report
     return stats

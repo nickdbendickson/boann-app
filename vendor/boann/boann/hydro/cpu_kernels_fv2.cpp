@@ -44,6 +44,10 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
     for (int s = 0; s < nsteps; ++s) {
         mf_dispatch<k_stage_p_fv2>(b, p, 1, 1);
         mf_dispatch<k_begin_fv2>(b, p, 1, 1);
+        if (p.n_culv != 0u) {
+            mf_dispatch<k_culv_rate_fv2>(b, p, p.n_culv, 1);
+            mf_dispatch<k_culv_apply_fv2>(b, p, 1, 1);
+        }
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);
@@ -83,6 +87,10 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
         }
         mf_dispatch<k_stage_p_fv2>(b, p, 1, 1);
         mf_dispatch<k_begin_fv2>(b, p, 1, 1);
+        if (p.n_culv != 0u) {
+            mf_dispatch<k_culv_rate_fv2>(b, p, p.n_culv, 1);
+            mf_dispatch<k_culv_apply_fv2>(b, p, 1, 1);
+        }
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);

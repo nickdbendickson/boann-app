@@ -582,7 +582,7 @@ BREACH_KEYS = ("version", "start_s", "formation_s", "invert_start_m", "invert_fi
                "bottom_width_final_m", "side_slope_h", "update_s", "cells", "pool_mask")
 
 # solvers whose bed may change during a run (spec: NIT builds its tables from the start bed)
-BREACH_SOLVERS = ("acc", "fv", "fv1", "fv2", "dg2")
+BREACH_SOLVERS = ("acc", "fv", "fv1", "fv2", "dg2", "fvq", "accq")   # quadtree: Boann 13.6.0
 
 
 class Breach:

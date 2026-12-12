@@ -58,7 +58,8 @@ DEFAULT_ARRIVAL_BANDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 48.0)     # 
 
 # the input-file keys of a case whose files are hashed into run.json
 INPUT_KEYS = ("demfile", "startfile", "manningfile", "bcifile", "bdyfile", "gaugefile",
-              "rainfall", "breachfile", "pointfile", "flowlines", "restartfile", "crs")
+              "rainfall", "breachfile", "pointfile", "flowlines", "restartfile", "crs",
+              "reservoirfile")
 
 
 # -- coordinate system -----------------------------------------------------------------------
@@ -78,29 +79,41 @@ class Crs(object):
 
     @property
     def geographic(self):
+        from .crs_units import epsg_geographic, wkt_geographic
         if self.wkt:
-            w = self.wkt.lstrip().upper()
-            return w.startswith(("GEOGCS", "GEOGCRS", "GEODCRS"))
-        from .crs_units import epsg_geographic      # 12.5.0: the registry's list, not 4000-4999
+            return wkt_geographic(self.wkt)         # searched: a compound or bound system wraps it
         return epsg_geographic(self.epsg)
+
+    @property
+    def authority(self):
+        """'ESRI' for a code Boann reads as ESRI's (crs_units.esri_code: from 37000 up, not
+        900913, and the few below it EPSG has no system for), else 'EPSG'."""
+        from .crs_units import esri_code
+        return "ESRI" if esri_code(self.epsg) else "EPSG"
+
+    @property
+    def in_geokey(self):
+        """True when a GeoTIFF GeoKey holds the system as its code: an EPSG code below 32767.
+        Any other system is user-defined there, which GDAL reads as a local system with no
+        georeference (manifest_warnings says so)."""
+        return bool(self.epsg and self.epsg < 32767 and self.authority == "EPSG")
 
     def label(self):
         if self.epsg:
-            return "EPSG:{}".format(self.epsg)
+            return "{}:{}".format(self.authority, self.epsg)
         return "WKT" if self.wkt else "none"
 
     def as_dict(self):
         return {"epsg": self.epsg, "wkt": self.wkt, "source": self.source}
 
 
-_EPSG_RE = re.compile(r"^\s*(?:EPSG\s*:\s*)?(\d{4,6})\s*$", re.I)
-_WKT_EPSG_RE = re.compile(r'(?:AUTHORITY\["EPSG",\s*"?|ID\["EPSG",\s*)(\d{4,6})', re.I)
+_EPSG_RE = re.compile(r"^\s*(?:(EPSG|ESRI)\s*:\s*)?(\d{4,6})\s*$", re.I)
 
 
 def _wkt_epsg(wkt):
-    """The EPSG code of the whole CRS in a WKT (its last authority), or None."""
-    found = _WKT_EPSG_RE.findall(wkt or "")
-    return int(found[-1]) if found else None
+    """The EPSG code of the CRS in a WKT (its horizontal system's own authority), or None."""
+    from .crs_units import wkt_epsg
+    return wkt_epsg(wkt)
 
 
 _DATUMS = {   # geographic EPSG: (name, datum, spheroid, a, 1/f, datum EPSG, spheroid EPSG)
@@ -141,8 +154,39 @@ def builtin_wkt(epsg):
                 cm=6 * zone - 183, fn=10000000 if south else 0, c=epsg)
 
 
+def is_crs_code(value):
+    """True for a crs value parse_crs reads as a code ('EPSG:26914', '26914', 'ESRI:102003'),
+    not as WKT or a file (ensemble.write_member keeps such a value as it is)."""
+    return bool(_EPSG_RE.match(str(value)))
+
+
+def _read_crs_text(path):
+    """Read a .prj / WKT file as text, honouring a UTF-8, UTF-16 or UTF-32 byte-order mark (some
+    Windows tools write .prj in UTF-16, whose bytes read as UTF-8 split every unit word with NULs
+    and so passed every check). A file with no BOM is read as UTF-8; NUL bytes left after decoding
+    (a BOM-less UTF-16 / UTF-32 file) raise, rather than run as a grid with no readable unit."""
+    import codecs
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:4] in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+        enc = "utf-32"                                   # the codec strips the BOM and picks the byte order
+    elif raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        enc = "utf-16"
+    elif raw[:3] == codecs.BOM_UTF8:
+        enc = "utf-8-sig"
+    else:
+        enc = "utf-8"
+    text = raw.decode(enc, errors="replace").strip()
+    if "\x00" in text:
+        raise ValueError(
+            "crs file '{}' has NUL bytes: it may be UTF-16 or UTF-32 with no byte-order mark. Save "
+            "it as UTF-8, or as UTF-16 with a byte-order mark.".format(path))
+    return text
+
+
 def parse_crs(value, base_dir="."):
-    """Crs from a case's crs value: 'EPSG:26914', '26914', WKT text or a path to a WKT file."""
+    """Crs from a case's crs value: 'EPSG:26914', '26914', 'ESRI:102003' (Boann 14.1.0), WKT
+    text or a path to a WKT file."""
     if value is None or value is True:
         return Crs()
     s = str(value).strip()
@@ -150,11 +194,27 @@ def parse_crs(value, base_dir="."):
         return Crs()
     m = _EPSG_RE.match(s)
     if m:
-        return Crs(epsg=int(m.group(1)), source="crs key")
+        code = int(m.group(2))
+        if (m.group(1) or "").upper() == "ESRI":
+            from .crs_units import ESRI_NOT_EPSG, esri_code
+            if code in ESRI_NOT_EPSG:
+                raise ValueError(
+                    "crs '{0}': ESRI:{1} ({2}) is another system than EPSG:{1}, which Boann reads "
+                    "a bare {1} as: give the system's WKT as a .prj".format(
+                        s, code, ESRI_NOT_EPSG[code]))
+            if code >= 900000:
+                raise ValueError("crs '{}': ESRI has no code from 900000 up: give the system's "
+                                 "WKT as a .prj".format(s))
+            if not esri_code(code):
+                raise ValueError(
+                    "crs '{}': below 37000 Boann reads a code as EPSG's (an ArcGIS WKID there is "
+                    "the EPSG code of the same system), and ESRI's own codes there are the few "
+                    "EPSG has no system for: give crs EPSG:{} if that is the system, or its WKT "
+                    "as a .prj".format(s, code))
+        return Crs(epsg=code, source="crs key")
     path = s if os.path.isabs(s) else os.path.join(base_dir, s)
     if os.path.isfile(path):
-        with open(path, encoding="utf-8", errors="replace") as f:
-            wkt = f.read().strip()
+        wkt = _read_crs_text(path)
         return Crs(epsg=_wkt_epsg(wkt), wkt=wkt, source=path)
     if "[" in s:
         return Crs(epsg=_wkt_epsg(s), wkt=s, source="crs key")
@@ -185,15 +245,17 @@ def _geokeys(crs):
     """GeoKeyDirectory (list of shorts) and GeoAsciiParams text for a Crs."""
     keys = [(1025, 0, 1, 1)]                                   # raster is pixel-is-area
     ascii_params = ""
-    if crs and crs.epsg:
+    # a GeoKey holds an EPSG code below 32767 (a SHORT); an ESRI code (ESRI:102003) or one above
+    # is user-defined, so a case on one no longer fails writing its first GeoTIFF (Boann 14.1.0)
+    if crs and crs.in_geokey:
         if crs.geographic:
             keys += [(1024, 0, 1, 2), (2048, 0, 1, crs.epsg)]
         else:
             keys += [(1024, 0, 1, 1), (3072, 0, 1, crs.epsg)]
-    elif crs and crs.wkt:
-        # a CRS with no EPSG code: user-defined, its WKT carried as the citation GIS readers
-        # take an ESRI-style WKT from
-        cit = "ESRI PE String = " + " ".join(crs.wkt.split()) + "|"
+    elif crs and (crs.wkt or crs.epsg):
+        # a CRS with no EPSG code a GeoKey holds: user-defined, its WKT carried as the citation
+        # GIS readers take an ESRI-style WKT from (with no WKT, the code's name)
+        cit = ("ESRI PE String = " + " ".join(crs.wkt.split()) if crs.wkt else crs.label()) + "|"
         if crs.geographic:
             keys += [(1024, 0, 1, 2), (2048, 0, 1, 32767), (2049, 34737, len(cit), 0)]
         else:
@@ -391,7 +453,7 @@ class NetcdfFrames(object):
         if wkt:
             gm += [("crs_wkt", wkt), ("spatial_ref", wkt)]
         if crs.epsg:
-            gm += [("epsg_code", "EPSG:{}".format(crs.epsg))]
+            gm += [("epsg_code", crs.label())]
         gm += [("GeoTransform", "{!r} {!r} 0 {!r} 0 {!r}".format(
             float(xll), float(dx), float(yll + ny * dx), -float(dx)))]
         grid_atts = [("_FillValue", (_NC_FLOAT, [NODATA])), ("grid_mapping", "crs")]
@@ -717,7 +779,8 @@ def write_geojson(path, features, crs=None, name=None, ndigits=3):
         fc["name"] = name
     if crs and crs.epsg:
         fc["crs"] = {"type": "name",
-                     "properties": {"name": "urn:ogc:def:crs:EPSG::{}".format(crs.epsg)}}
+                     "properties": {"name": "urn:ogc:def:crs:{}::{}".format(crs.authority,
+                                                                            crs.epsg)}}
     feats = []
     for props, polys in features:
         if not polys:
@@ -765,7 +828,7 @@ def input_files(par_path, par):
     return out
 
 
-def manifest_warnings(stats, mass_pct, crs):
+def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
     w = []
     if mass_pct is not None and abs(mass_pct) > 1.0:
         w.append("cumulative volume error {:.2f}% is over 1%".format(mass_pct))
@@ -778,6 +841,33 @@ def manifest_warnings(stats, mass_pct, crs):
     if not crs:
         w.append("no coordinate system: set crs in the case (e.g. crs EPSG:26914) or put a .prj "
                  "beside the DEM; outputs carry map coordinates only")
+    elif tif and not crs.in_geokey:
+        # Boann 14.1.0: a GeoKey holds only an EPSG code below 32767; the user-defined key a
+        # GeoTIFF gets for any other system (an ESRI code, a WKT with no such code) names it, and
+        # GDAL 3.8 reads that as a local system with no georeference (#653)
+        if crs.wkt:
+            w.append("the GeoTIFFs carry the coordinate system (a WKT with no EPSG code a GeoKey "
+                     "holds) only as text in a user-defined GeoKey, and GDAL reads them as a "
+                     "local system with no georeference: assign it to them before use (for "
+                     "example gdal_edit.py -a_srs <the .prj> <the .tif>)")
+        else:
+            w.append("the GeoTIFFs name {0} in a user-defined GeoKey (a GeoKey holds only an "
+                     "EPSG code below 32767) but carry none of its parameters, and GDAL reads "
+                     "them as a local system with no georeference: assign it to them before use "
+                     "(for example gdal_edit.py -a_srs {0} <the .tif>){1}".format(
+                         crs.label(), "; the GeoJSON files name it" if geojson else ""))
+    assumed = [k for k in ("z_units", "xy_units") if "assumed" in str(stats.get(k) or "")]
+    if assumed:
+        # Boann 14.1.0: deckio.resolve_units' undeclared units, kept in the record (run.json's
+        # units) and named here, not only in a Python warning at the run
+        w.append("the deck declares no {0}: Boann read the grid as metres, unverified (it does "
+                 "not check a grid's unit from its values, and a grid in feet read as metres "
+                 "gives depths about 3.28 times too deep); once the grid is known to be in "
+                 "metres, set {1} in the deck ([domain] in a TOML case)".format(
+                     " or ".join(assumed), " and ".join(k + " metres" for k in assumed)))
+    bl = stats.get("breaklines")
+    if isinstance(bl, dict):                  # breakline.load's unit warnings (Boann 14.1.0)
+        w.extend(str(m) for m in bl.get("warnings") or ())
     return w
 
 
@@ -853,6 +943,17 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
                 out = "{}_{}.tif".format(root, name)
                 write_geotiff(out, a, xll, yll, dx, crs, units=units, description=desc)
                 written.append(out)
+    if "tif" in want and ".max" in grids and ".maxVc" in grids:
+        # Boann 13.4.0: ARR 2019 hazard class H1-H6 (hazard.py) from the peak grids
+        from .hazard import arr_classes
+        a, xll, yll, dx = grids[".max"]
+        dv = grids[".maxDV"][0] if ".maxDV" in grids else None
+        if grids[".maxVc"][0].shape == a.shape and (dv is None or dv.shape == a.shape):
+            cls = arr_classes(a, grids[".maxVc"][0], dv).astype(np.float64)
+            out = "{}_hazard_arr.tif".format(root)
+            write_geotiff(out, np.where(np.isfinite(a), cls, np.nan), xll, yll, dx, crs,
+                          units="1", description="ARR 2019 hazard class (0 dry, 1-6 = H1-H6)")
+            written.append(out)
     if "nc" in want and grids and not stats.get("netcdf_path"):
         # the peak grids in one NetCDF (an engine that streams time frames writes its own)
         first = next(iter(grids.values()))
@@ -916,6 +1017,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         "wall_s": stats.get("wall_s"), "sim_time_s": stats.get("sim_time_s"),
         "steps": stats.get("steps"), "cells": stats.get("cells"),
         "crs": crs.as_dict(),
+        "units": {"z": stats.get("z_units"), "xy": stats.get("xy_units")},
         "case": os.path.abspath(par_path),
         "settings": {k: (v if v is not True else True) for k, v in sorted(par.items())},
         "inputs": input_files(par_path, par),
@@ -929,13 +1031,17 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
                           if held > 0 and stats.get("mass_error_m3") is not None else None),
             "cumulative_error_pct_mass_log": mass_pct,
         },
-        "warnings": manifest_warnings(stats, mass_pct, crs),
+        "warnings": manifest_warnings(stats, mass_pct, crs, tif="tif" in want,
+                                      geojson="geojson" in want),
     }
     if stats.get("losses"):
         run["losses"] = dict(stats["losses"])
         for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3"):
             if stats.get(k) is not None:
                 run["losses"][k] = stats[k]
+    if stats.get("reservoir_mode"):
+        run["reservoir"] = {k[len("reservoir_"):]: v for k, v in stats.items()
+                            if k.startswith("reservoir_")}
     if stats.get("samples"):
         run["sampling"] = {"sampleint_s": stats.get("sample_interval_s"),
                            "samples": stats.get("samples"),

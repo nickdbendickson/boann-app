@@ -32,20 +32,22 @@ On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of
 | `backends.py` | `MetalBackend` / `CpuBackend`, parameterised by a `Spec`: one Metal/`ctypes` and one C++ build path. |
 | `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
 | `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
-| `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT and FV1 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
-| `losses.py`, `losses_prep.py` | Rainfall losses for rain on the grid (SCS curve number, Green-Ampt) on ACC, NIT and FV1, and `boann losses`, which writes their grids from land cover and soils. See the rainfall losses section below. |
+| `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT, FV1, FV2 and DG2 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
+| `losses.py`, `losses_prep.py` | Rainfall losses for rain on the grid (SCS curve number, Green-Ampt) on ACC, NIT, FV1, FV2 and DG2, and `boann losses`, which writes their grids from land cover and soils. See the rainfall losses section below. |
+| `reservoir.py` | A level-pool reservoir with a breach as a boundary (`reservoirfile`): routes the pool through an overtopping, piping or erosion breach and puts the outflow on the grid as point inflows. See the reservoir section below. |
+| `hazard.py` | ARR 2019 hazard classes H1-H6 from a run's peak depth, speed and depth x speed (`<resroot>_hazard_arr.tif`, and the ensemble's hazard maps). |
 | `case_template.py` | `boann init`: a commented starting TOML case with the recommended settings (everyday = ACC on 4 m cells, final = FV1 on 4 m cells for a result you sign, screen = ACC on 10 m cells). |
 | `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. |
 | `bc9.py` | The boundary loader (edges, points, series, gauges, breach notch), written fresh from the Boann 9 spec. |
 | `cases.py` | Synthetic valley decks for the tests and the speed test. |
 | `bench.py` | The speed test (GPU, CPU build, and another program with `--ref-exe`), with `--profile`. |
-| `cli.py`, `boann.py`, `version.py` | The standalone command line, its launcher, and Boann's own version number. |
+| `cli.py`, `boann.py`, `version.py` | The command line (`cli.py`), a legacy flat-folder launcher (`boann.py`; prefer the repo-root `boann.py` / `python -m boann.hydro` / installed `boann`), and Boann's version number. |
 
 Nothing to install on a Mac: Metal compiles the kernel source at run time, and the framework is
 called with `ctypes` (no PyObjC, no Xcode). It needs a Mac with a Metal GPU (Apple silicon; no
-float atomics are used, so the paravirtual GPU of a macOS virtual machine works too). The CPU build needs a C++ compiler (`c++`, `clang++` or
-`g++`); it is compiled once into `~/Library/Caches/DamSafety/metalflood` (macOS) or
-`~/.cache/DamSafety/metalflood`.
+float atomics are used, so the paravirtual GPU of a macOS virtual machine works too). The CPU build needs a working C++ compiler (`g++`, `clang++` or `c++`, probed with a real
+compile smoke so a PATH stub without headers is skipped); it is compiled once into
+`~/Library/Caches/DamSafety/metalflood` (macOS) or `~/.cache/DamSafety/metalflood`.
 
 ## Run it
 
@@ -63,10 +65,12 @@ python3 boann.py solvers      # the solvers and the Runner engine words that pic
 python3 boann.py version      # Boann's version (version.py) and each solver's
 ```
 
-`boann.py` loads this folder as a package named `boann`; nothing here imports from outside it
-(`cli.py`, `tests/test_boann_cli.py`). The sub-grid-channel solver (`sgc`) was retired in Boann
-8.8.0; `--solver sgc` now stops with a pointer to the sub-grid local-inertial solver. Boann's version is recorded in the Runner's `run_manifest.json`
-as `software.boann`.
+From a Boann checkout use the repo-root `boann.py`, `python -m boann.hydro`, or after
+`pip install .` the `boann` command. The `boann.py` beside this README is only the legacy
+flat-folder launcher (when this `hydro/` tree is copied alone). Nothing here imports from
+outside the package. The sub-grid-channel solver (`sgc`) was retired in Boann 8.8.0;
+`--solver sgc` now stops with a pointer to the sub-grid local-inertial solver. Boann's
+version is recorded in the Runner's `run_manifest.json` as `software.boann`.
 
 From inside a plugin (and the older ACC-only form):
 
@@ -93,7 +97,7 @@ library only). The engine's own files do not change.
 | `<resroot>_results.nc` | Only when asked for (`nc`): the peak grids in one CF-1.8 NetCDF (classic, 64-bit offsets). |
 | `<resroot>_run.json` | Always: Boann and solver versions, device, command, the case's settings, every input file with its SHA-256, every output with its SHA-256, the CRS, the mass balance, the smallest time step and when, and warnings (volume error over 1 %, clipped water over 0.1 %, no coordinate system). |
 
-Case keys: `crs` (`EPSG:26914`, `26914`, WKT, or a path to a .prj; without it a `.prj` beside the
+Case keys: `crs` (`EPSG:26914`, `26914`, `ESRI:102003`, WKT, or a path to a .prj; without it a `.prj` beside the
 DEM is used), `outputs` (`tif`, `csv`, `geojson`, `nc`, `all` or `none`; default
 `tif csv geojson`), `extent_depths`, `arrival_bands`. `--outputs` on the command line overrides
 `outputs`. The GeoJSON polygons are traced cell by cell (cells that touch only at a corner are
@@ -101,7 +105,7 @@ separate polygons; every ring is simple) in the case's own coordinates, named in
 member. The NetCDF names its CRS with WKT, built in for WGS 84 / NAD83 geographic and their UTM
 zones, or taken from the `crs` key's WKT or .prj.
 
-## Units and the coordinate system (Boann 12.5.0)
+## Units and the coordinate system (Boann 12.5.0, more .prj texts 13.5.1, the deck's declaration 14.1.0)
 
 Boann computes in SI and reads every number of a case as SI: the DEM's cell size and heights in
 metres, depths in metres, flows in m3/s (a `.bdy` series in m2/s, per metre of width), Manning's
@@ -110,13 +114,70 @@ their unit (`m`, `m/s`, `m2/s`, `h`).
 
 `boann run` therefore stops before the solver starts when the case's coordinate system is in
 feet (a State Plane system in feet, for example EPSG:2265) or in degrees (EPSG:4326, EPSG:4269):
-such a grid would run and give a wrong flood, a 10 ft cell read as 10 m. Reproject the DEM to a
-metre system first (`gdalwarp -t_srs EPSG:26914 -tr 10 10 in.tif out.tif`) and convert heights in
-feet to metres. The unit is read from the WKT (the `crs` key or the `.prj` beside the DEM), or,
-for a bare EPSG code, from the EPSG registry's list of projected codes that are not in metres
-and of geographic codes (`crs_units.py`). A case with no `crs` and no `.prj` cannot be judged
-and runs with the "no coordinate system" warning; a height in feet in a metre system is not
+such a grid would run and give a wrong flood, a 10 ft cell read as 10 m. Since Boann 13.5.1 it
+also stops when the `.prj` gives the heights in feet (a vertical system in feet, or an ArcInfo
+`.prj`'s `Zunits`), on a geographic system wrapped in a compound or bound system, on a bound
+system (`BOUNDCRS`) in feet, on Mercator and Plate Carree projections (Web Mercator, EPSG:3857:
+a grid metre is about 0.67 m on the ground in North Dakota; in WKT, or by any EPSG or ESRI code
+PROJ 9.4 registers for them on the Earth), on a local (site) system in feet, and on an old
+ArcInfo keyword `.prj` in feet or degrees; a `.prj` saved with a byte-order mark is read. The
+message names the route for the case's system, each followed with GDAL 3.8: rescale a local
+system's header (for a local system in metres with heights in feet, convert only the heights);
+reproject an ArcInfo grid (its `.prj` saved without a byte-order mark, which GDAL does not read) and then convert its heights; or reproject with
+`gdalwarp -s_srs <the .prj>` to a metre system that keeps the `.prj`'s vertical datum in metres
+(`EPSG:26914+5703` for NAVD88, `+7968` for NGVD29), which converts heights in feet as it goes
+(do not convert them again). For any other vertical system, or none, use `-t_srs EPSG:26914
+-novshift` (without it GDAL moves a 3D geographic system's heights to the target's datum); then
+multiply heights in feet by 0.3048 (US survey feet 0.3048006), keeping floating point (`-ot Float32`). The unit is read from the WKT (the `crs` key or the `.prj` beside the DEM;
+the EPSG code is the horizontal system's own, else a compound system's own), or, for a bare EPSG
+code, from the EPSG registry's lists of projected codes that are not in metres, of geographic
+codes, of Mercator and Plate Carree codes and (Boann 14.1.0) of compound codes whose horizontal
+part those lists stop, with their heights' unit and vertical datum (`crs_units.py`; such as
+EPSG:8707, ND North ft + NAVD88 ft, and EPSG:5498, NAD83 + NAVD88), and, since 14.1.0, of ESRI's
+projected codes not in metres and geographic codes, from 37000 up and the few below it that EPSG
+has no system for (NAD27 Michigan, Hawaii, Puerto Rico and St Croix in feet; a bare `102720`, ND
+North ft as ArcGIS shows it, ran in feet before and failed writing its first GeoTIFF). Below
+37000 Boann reads a code as EPSG's; `crs ESRI:102003` names an ESRI code outright. An ESRI code in
+metres, such as `102003`, now runs, but a GeoKey holds only an EPSG code below 32767: its GeoTIFFs
+name `ESRI:102003` in a user-defined GeoKey with none of its parameters, and GDAL reads them as a
+local system with no georeference (as it does a WKT with no EPSG code), so `run.json` warns,
+and the system is assigned to them before use (`gdal_edit.py -a_srs ESRI:102003 <the .tif>`).
+The GeoJSON files name it (`urn:ogc:def:crs:ESRI::102003`). A case with no `crs` and no `.prj` cannot be judged and runs with the "no
+coordinate system" warning; a height in feet under a `.prj` that says nothing of heights is not
 detected either, so check the DEM's vertical unit yourself.
+
+**The deck's declaration (Boann 14.1.0, the DEM unit contract).** `z_units` and `xy_units` in the
+`.par` (`[domain] z_units` / `xy_units` in a TOML case) say what the DEM's heights and coordinates
+are in. `metres` runs. A feet unit (`feet`, `ft`, `US survey feet` and the like) stops `boann run`
+before the solver starts, with how to convert; any other unit stops too. Left unset, the run warns
+and assumes metres. The run's stats and `run.json`'s `units` record the basis (`metres (declared)`
+or `metres (assumed; unverified)`), and `run.json`'s `warnings` name an assumed one. No check reads
+a grid's unit from its values: a grid in feet declared metres, or left undeclared, runs, with
+depths about 3.28 times too deep. Only a `breaklinedem` in metres, compared with the grid, can show
+it: its datum warning or stop then says the DEM reads as feet. The coordinate-system check above
+runs first, so a case whose coordinate system is in feet or degrees gets the route for that system.
+When the deck declares feet too, that stop says what its route does to the heights, so they are
+converted once: a reprojection that keeps a NAVD88 or NGVD29 vertical system in feet, in metres,
+converts them; one from a vertical system in metres (EPSG:4269+5703, 2265+5703), from none or with
+`-novshift`, and a local or ArcInfo system, convert nothing, and they are multiplied by 0.3048
+once. A system from the `crs` key is named for `gdalwarp -s_srs`, which does not read the deck. A
+bare code comes with `--config OSR_USE_NON_DEPRECATED NO`, as GDAL otherwise reads a deprecated
+code as its replacement (EPSG:6871, Pseudo-Mercator + EGM2008, as World Mercator, 21 km off at 47.5
+N; EPSG:7408, Amersfoort degrees + NAP, as RD New metres), and an ESRI code as `ESRI:` (PROJ has no
+`EPSG:102100`). A bare code of a horizontal system has no vertical datum to keep, so its target has
+none and `-novshift` (else GDAL moves a 3D geographic code's heights, EPSG:4957's by 0.8 m, to the
+target's datum); a compound code keeps its vertical datum in the target, as a `.prj` does. A file
+the key names is saved without a byte-order mark, which GDAL does not read (it refuses a WKT file
+with one). An ArcInfo `.prj` the key names is copied beside the DEM first, the only place GDAL
+reads one (without it, gdalwarp only relabels the grid). The key is changed after, to the system
+gdalwarp wrote (a local system's, in metres, as rescaled), as `boann run` reads it before any
+`.prj`. Past that check, the declaration's message says to change only the declaration when the
+heights or the grid are in metres, and to convert them once otherwise; it never counts a
+reprojection from a vertical system in metres as their conversion, and says that `boann run` reads
+no heights from a system with no vertical part, or from an EPSG code newer than its lists. A deck
+that says its heights are in feet is stopped even when its coordinate system says nothing of
+heights, or there is none, which the check above cannot see. The declaration covers breaklines too
+(below).
 
 Gravity: ACC and NIT use g = 9.81 m/s2; FV1, FV2, DG2, the sub-grid FV scheme and the culvert
 and bridge rules use 9.80665. The two are 0.03 % apart, far below any other error in a flood
@@ -162,6 +223,86 @@ same:
 | `ensemble_peak_depth_p10 / p50 / p90 / max.tif` | Percentiles and envelope of peak depth (dry = 0). |
 | `ensemble_arrival_p10 / p50 / p90.tif` | Percentiles of arrival time in hours; a member that never wets the cell counts as never (NODATA). |
 | `ensemble.json` | The members, their settings, wall time, mass error and wet area, and every map with its SHA-256. |
+
+### Breach ensembles and hazard maps (Boann 13.4.0)
+
+With a `reservoirfile` case (next section) the members can also change the breach: `res_width`,
+`res_hours`, `res_bottom`, `res_side_slope`, `res_start_level`, `res_trigger`, `res_weir_c`,
+`res_kd`, `res_tau_c`, `res_mode` and `res_progression` replace those entries of the reservoir
+file in a copy beside the member. `--sample N --dist KEY=SPEC` adds N members drawn by Latin
+hypercube (`--seed`, default 1), one independent draw per key, with SPEC one of
+`tri:min,mode,max`, `uniform:min,max`, `lognormal:median,sigma` (sigma of ln x),
+`choice:a,b,c` or `fixed:v`:
+
+    boann ensemble dam.toml --sample 50 --dist res_width=tri:20,35,60 \
+        --dist res_hours=lognormal:1.0,0.5 --dist res_mode=choice:overtopping,piping
+
+Every ensemble now also writes `ensemble_hazard_ge_H3 / H4 / H5 / H6.tif`, the share of members
+whose ARR 2019 hazard class reaches that class, and `ensemble_hazard_max.tif`, the highest class
+of any member; `ensemble.json` lists each member's breach peak and its time. A single run writes
+`<resroot>_hazard_arr.tif` with its tif products. Breach width and time are the most uncertain
+inputs of a dam-break study (FEMA P-946 asks for a sensitivity analysis); 30 to 100 members are a
+practical start, and the maps are only as good as the ranges given.
+
+## Level-pool reservoir with a breach (`reservoirfile`, Boann 13.4.0)
+
+For a dam whose reservoir is not in the DEM (lidar shows the water surface, not the bed), put a
+`reservoirfile dam.reservoir.json` in the deck (TOML: `[sources] reservoir = ...`). `boann run`
+routes the pool through the breach before the solver starts and writes `<deck>.reservoir.par /
+.bci / .bdy` beside the deck: the deck's own boundaries plus one QVAR point per valid cell along
+the `inject` line, sharing the outflow equally. Every solver that takes point inflows runs it
+(acc, fv, fv2, dg2, nit, fvq, accq). The routing is level pool (no wave inside the reservoir),
+which USACE guidance finds close to dynamic routing by the time the wave is downstream for most
+small reservoirs. The downstream water level drowns the breach through an optional `tailwater`
+rating, or with `"tailwater": "grid"` through the grid's own level at `tailwater_point` (Boann 13.5.0) (default
+the middle of the inject line): the run is then repeated, each pass routing the pool against the
+level the last pass computed (half old, half new, so the passes settle), up to `passes`
+(default 4) runs or until the peak outflow moves less than `tol` (default 0.01 = 1 %). The run
+stats list the peak of each pass.
+
+```json
+{"version": 1,
+ "inject": [[512300.0, 5201450.0], [512300.0, 5201610.0]],
+ "area": [[300.0, 0.0], [305.0, 200000.0], [312.0, 600000.0]],
+ "start_level": 310.5, "crest": 311.0, "inflow_cms": 5.0,
+ "spillway": [[310.0, 0.0], [311.0, 20.0]],
+ "tailwater": [[0.0, 300.0], [500.0, 303.5], [2000.0, 305.5]],
+ "breach": {"mode": "overtopping", "bottom": 302.0, "width": "froehlich2008",
+            "hours": "froehlich2008", "start_h": 0.25, "progression": "linear"}}
+```
+
+| Key | Meaning |
+|---|---|
+| `inject` | One `[x, y]` point, or a polyline of points: the cells it passes through take the outflow. |
+| `storage` / `area` / `area_m2` + `floor` | Stage-storage `[[level, m3], ...]`, stage-area `[[level, m2], ...]` (volume by the trapezoid rule), or a prism. A string is a CSV path (`level,value` rows). |
+| `start_level`, `crest` | Pool level at t = 0 and the top of the dam, m. |
+| `inflow` / `inflow_cms` | Inflow to the pool `[[t_h, m3/s], ...]` (or CSV), or a constant. |
+| `spillway` | Optional rating `[[level, m3/s], ...]`; its flow is put on the grid with the breach flow. |
+| `tailwater` | Optional downstream rating `[[m3/s, level], ...]` that drowns the breach (Villemonte), or `"grid"` for the grid's own level (repeated passes; `tailwater_point`, `passes`, `tol`). |
+| `breach.mode` | `overtopping`, `piping` or `erosion`. |
+| `breach.bottom`, `width`, `hours`, `side_slope` | Final invert, final bottom width, formation time and side slope (H:V). `froehlich2008` (the default for width and hours) fills them from Froehlich (2008). |
+| `breach.start_h` / `trigger_level` | Start at a time, or when the pool first reaches a level (default: the crest; piping starts at t = 0). |
+| `breach.progression` | `linear` or `sine` growth over the formation time. |
+| `breach.weir_c` | Multiplier (0.3-1.5) on the ideal critical-flow weir: 1.705 b H^1.5 + 1.268 z H^2.5 (SI). |
+| `breach.pipe_level`, `pipe_cd` | Piping: pipe invert (default the bottom) and orifice coefficient (0.6). |
+| `breach.kd_cm3_per_Ns`, `tau_c_Pa`, `n`, `b0` | Erosion: erodibility, critical shear, Manning n of the opening, starting notch width. |
+| `dt_s` | Routing step (RK4, default 2 s). |
+
+The breach is a trapezoid whose invert falls and whose bottom widens over the formation time
+(overtopping); a square pipe that flows as an orifice until the pool drops below its top or the
+formation ends, then a trapezoid at the pipe invert (piping); or a notch grown by the excess-shear
+law eps = kd (tau - tau_c), tau from the opening's flow at critical depth (erosion). The erosion
+mode has no headcut or slope failure, so its timing rests on kd, which varies by orders of
+magnitude between soils: sweep it with `boann ensemble --dist res_kd=...`. The full equations
+are in `reservoir.py`'s notes.
+
+`<resroot>.reservoir.csv` holds the routed pool every step (time, level, volume, inflow, breach
+and spillway flow, tailwater, breach invert and bottom width), written once the run has finished
+(Boann 14.1.0: a case the engine stops, on a breakline in feet for example, leaves an earlier
+run's table as it was; the derived deck is written beside the deck before the engine runs); the run's stats and `run.json`
+carry the peak, its time, the volume released and the parameters used (and where Froehlich's
+filled them in). The flow series on the grid is thinned to stay within 0.2 % of the peak and
+scaled to keep the routed volume.
 
 ## Where the time goes (Runner 3.80.0, Boann 5.2.0)
 
@@ -252,7 +393,7 @@ in Boann 9.0.0, when the 8.x ACC kernels were deleted. `acc9` still names it.
   against Boann 8.4: max depth P99 1 mm, P99 3 mm beyond 300 m of the breach, breach inflow cells
   the same at cfl 0.5 and 0.7).
 
-## Culverts (`culvertfile`; ACC Boann 10.6.0, NIT and FV1 10.7.0)
+## Culverts (`culvertfile`; ACC Boann 10.6.0, NIT and FV1 10.7.0, DG2 14.4.0, FV2 14.10.0)
 
 A culvert is a link that moves water from one patch of cells to another; the embankment it runs
 under stays in the DEM, so water that tops the embankment flows over it in 2-D as before.
@@ -291,9 +432,10 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
 - **Outputs.** `<resroot>.culvert`: per mass row, each culvert's Q (m3/s, + downstream) and the
   two levels; the run log and stats carry each culvert's peak Q and levels.
 - **Not yet.** GPU runs (Metal/OpenCL compile the same source but are not yet run against the
-  CPU build; `tools/boann_culvert_gpu_check.py` does that on a GPU computer), FV2, DG2 and
-  sub-grid FV (they stop with a message on a culvert deck), momentum at the outlet.
-- **Blockage scenario (Boann 10.12.0; ACC, NIT, FV1; off by default).** After De Vos et al.
+  CPU build; `tools/boann_culvert_gpu_check.py` does that on a GPU computer), momentum at the outlet.
+  Sub-grid FV runs culverts since 14.11.0 (see "Structures, culverts, bridges and breaklines on
+  sub-grid FV"); FV2 since 14.10.0.
+- **Blockage scenario (Boann 10.12.0; ACC, NIT, FV1, DG2 14.4.0, FV2 14.10.0; off by default).** After De Vos et al.
   (2026): a blockage ratio (blocked share of the area) per culvert (`br=` on its line) or for all
   (`culvert_blockage BR` in the .par), switched on the first time the inlet headwater reaches a
   trigger (`tr=` / `culvert_blockage_trigger TR`, headwater over rise; 0 = blocked from the
@@ -334,12 +476,36 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
     has no theta), so its pool there is 8-14 cm above HDS-5: use the valley numbers for NIT.
     Every output of decks without culverts is byte-identical to the base on NIT (float64 and
     float32), FV1, FV2 and DG2.
+- **DG2 (Boann 14.4.0).** The same culvert file, keys, tables, limits and blockage as FV1.
+  `k_begin_dg2` plans each culvert's rate once a step, at the predictor, from the element
+  averages of U^n (`mf_culverts_dg2`), and holds it through both SSP-RK2 stages as it holds the
+  point sources, so the Heun blend moves exactly the planned volume. The slope coefficients: a
+  receiving cell gets the water in its element average only (a source constant over the cell
+  projects to nothing on the slope modes; no momentum, as FV1); a giving cell gives in proportion
+  to the depth at each point, so `k_cont_dg2` scales its two depth slopes and six discharge
+  coefficients by the share f its average keeps (planar shape kept, edge depths stay >= 0,
+  velocity unchanged, the drawn water takes its momentum). Checked: closed box levels both sides
+  (float32 rounding) and stays still at rest; flat channel within 1 mm of the HDS-5 headwater at
+  1 m and 3.3 m cells; blockage (area and energy) within 1 cm; road-fill valley 4 m: peak culvert
+  Q / pool 11.31 / 11.057 m (the independent 2-D model's 11.23 / 11.060). Decks without culverts
+  are byte-identical to 14.0.0 on FV1, FV2 and DG2.
+- **FV2 (Boann 14.10.0).** The same culvert file, keys, tables, limits, blockage and pumps as FV1,
+  on FV1's rule functions copied byte for byte (`mf_ctab` to `mf_culvert_apply`; a test guards
+  the copy). `k_culv_rate_fv2` (one thread per culvert) and `k_culv_apply_fv2` (one thread, deck
+  order) plan the rates once a step from the cell averages of U^n, after the predictor's
+  `k_begin_fv2`, and both SSP-RK2 stages keep them as they keep the point sources, so the Heun
+  blend moves exactly the planned volume. An outlet cell gets water only; a giving cell keeps the
+  share of its stage momentum its depth keeps (velocity unchanged). The MUSCL slopes need nothing:
+  they are rebuilt from the cell averages every stage. Checked: closed box levels both sides
+  (float32 rounding) and stays still at rest; flat channel within 1 cm of the HDS-5 headwater and
+  within 1 mm of FV1's pool at 1 m and 3.3 m cells; blockage (area and energy) within 1 cm. Decks
+  without culverts are byte-identical to 14.7.0 on FV1, FV2 and DG2.
 - **Checked** (`DamSafety_Runner/tests/test_boann_culvert.py`): table vs direct solve; reader
   errors; a closed box split by a wall levels both sides with exact mass and stays still at rest
   (float64 and float32); an empty culvert file is bit for bit no file; the flat channel holds the
   HDS-5 headwater within 3 cm at 1 m cells (float32 within 5 mm of float64).
 
-## Rainfall losses (`losses`; ACC, NIT and FV1, Boann 11.2.0; run-on, frozen ground, snowmelt, recovery 13.3.0)
+## Rainfall losses (`losses`; ACC, NIT and FV1, Boann 11.2.0; run-on, frozen ground, snowmelt, recovery 13.3.0; DG2 14.8.0; FV2 14.10.0)
 
 Rain on the grid is 100 % runoff unless the deck names a loss method. Off by default: a deck
 without `losses` writes the same files as before. Written from the published methods only
@@ -366,7 +532,8 @@ soaks in never comes back; 13.3.0 adds these, each off unless asked:
 - `runon` (with `losses greenampt`): at the end of every `lossint` the water standing on a cell
   soaks in up to what Green-Ampt lets it over the interval (ponded from the interval's start),
   less what the interval's rain already put in. The engine takes it off the grid (FV1 keeps the
-  velocity, NIT lowers the coarse level through its volume table) and books it, so the mass check
+  velocity, DG2 also scales its depth slopes and discharge modes by the share the element average
+  keeps, NIT lowers the coarse level through its volume table) and books it, so the mass check
   stays exact (run stat `runon_m3`, inside `loss_m3`). Only cells dry at the start: a river or a
   reservoir does not drain into its bed. The split is first order in `lossint`: on a closed box of
   loam it matches a fine integration of the same supply-limited equation within 1 %.
@@ -424,6 +591,69 @@ reads the soil group per cell (1-4 = A-D; 5-7 = A/D, B/D, C/D take D, or their d
 with `--drained`). `greenampt` maps USDA texture classes 1-11 (sand ... clay) through Rawls,
 Brakensiek and Miller (1983) Table 1 means, deficit = effective porosity x (1 - saturation).
 
+## Rain on the grid on DG2 (`rainfall`; FV1 Runner 3.98.0, DG2 Boann 14.8.0)
+
+DG2 adds the `.par` `rainfall` series as FV1 does (the `.rain` file, one rate over every valid
+cell, read at each step's start; ACC-matched). `k_begin_dg2` samples the rate once a step, at
+the predictor, and holds it through both SSP-RK2 stages, as it holds the point sources' rates;
+`k_cont_dg2` adds rate x dt to every valid cell's element average at each stage, so the Heun blend
+`U^{n+1} = 1/2 U^n + 1/2 (U* + dt L(U*))` puts it in once. Rain is a source constant over the cell:
+its projection on the slope basis functions is zero, so the depth slopes and discharge modes are
+left as they are (the rule of a point source and of a culvert's receiving cell, 14.4.0). The batch's
+rain depth is in state word 17 (`S_RAIND`, FV1's word, so the run's `rain_m3`, the `.mass` rain
+column and the volume check are FV1's); the step's rate is in word 20 (`S_RAIN`; word 16 is DG2's
+RK2 stage). The dry-tile skip stays off while it rains. Rainfall losses run on DG2 as on FV1 (the
+cell's share in `n2`'s second grid, Params `rain` 2); a loss interval's last step ends on its end
+time (FV1 keeps the first step past it), so run-on and return flow get the time they were planned
+for. Checks (`test_boann_rain.py`, CPU build): 36 mm/h for 1 h on a closed flat box holds 36 mm x
+the area to float32 rounding and is FV1's volume bit for bit; on the 200 m kinematic plane at 2 % and
+1 % DG2 drains 0.952 / 0.928 of the rain against FV1's 0.955 / 0.930 and the exact kinematic plane's
+0.964 / 0.942, its peak depths within 2 mm of FV1's; a zero rain writes the same files as none; a
+rain run with losses resumes from a restart bit for bit; the losses and return-flow tests pass on
+DG2. A deck without rain runs as before on FV1, FV2 and DG2 (byte-identical to 14.7.0). FV2 and
+sub-grid FV still stop with a message on a rain deck.
+
+## Ice cover, depth-varying n and DG2 eddy viscosity (Boann 14.6.0)
+
+All three are off unless the deck asks for them; a deck without the words writes byte-identical files.
+
+**Static ice cover** (`icefile`, ice.py; every solver). A GeoJSON of polygons where the river is
+frozen over. Each feature may carry `thickness` (m) and `n_ice`; the deck words `ice_thickness`,
+`ice_n` and `ice_sg` (specific gravity, default 0.916) fill in what a feature leaves out, and the
+last feature wins where two overlap. On every covered cell the bed is lifted by `sg * thickness`
+(the submerged part of a floating cover) and Manning n becomes the Belokon-Sabaneev composite
+`n_c = ((n_bed^1.5 + n_ice^1.5) / 2)^(2/3)`, times `2^(2/3)` because the cover halves the hydraulic
+radius (h/2 in place of h). Both are applied to the deck's z and n grids before the solver starts.
+The cover is fixed for the run: no break-up, jams or thermal growth. Run stats gain `ice`
+(cells, area, mean thickness).
+
+**Depth-varying Manning n** (roughness.py; ACC, FV1, DG2). One curve everywhere,
+`ndepth Y1 N1 Y2 N2`, or a curve per land-cover class: `nclassfile` (a class grid on the DEM's grid)
+with `ndepthfile`, a text table of `CLASS Y1 N1 Y2 N2` lines (`#` comments and a header row
+allowed). n is N1 at or below depth Y1, N2 at or above Y2 and linear between; cells whose class is
+not in the table keep the deck's n. A kernel recomputes each cell's n from its depth at the start of
+every step (k_ndep, k_ndep_fv, k_ndep_dg2), so there is no lag. Under an ice cover the curve's n is
+composed with the cover as above. FV2, NIT, sub-grid FV and the quadtree solvers stop with a message.
+
+**DG2 eddy viscosity** (`visc wu [C3D [C2D]]`, default `wu 6 0`; DG2 only). The Wu
+depth-scaled closure as written by Collecutt, Syme and Rogencamp (2020, Eq. 9):
+`nu_t = sqrt((C2D lm^2 |S|)^2 + (C3D lm U*)^2)` with `U* = sqrt(g) n |U| / h^(1/6)` and mixing
+length `lm = h`, held to dx/2 next to a dry or NoData cell. After each corrector the element-average
+momentum takes an explicit diffusion step with face viscosity the mean of h nu_t, capped at
+`dx^2 / (8 dt)` so the step stays stable; faces with a dry side carry nothing. It adds the
+lateral mixing an inviscid scheme lacks (DG2 under-mixed the Soares-Frazao gauges G1 / G2).
+`visc off` or no word leaves DG2 as before; other solvers stop with a message on `visc`.
+
+TOML: `[sources] ice`, `[domain] roughness_classes` / `roughness_depth_table`; `ndepth`, `visc` and
+`ice_*` go in `[solver]` as strings or numbers.
+
+Checks (DamSafety_Runner/tests/test_boann_ice_n_visc.py): an ice strip sits at the composite normal
+depth and equals a plain-n run at n_eff exactly; depth-n strips sit at the normal depth of their own
+n(y) (ACC within 1 %); a flat curve equals no curve; a depth-n restart resumes bit for bit; the DG2
+viscosity operator equals a numpy reference to 1e-5 and smooths a two-roughness channel step. On
+the 10 m test strip FV1, DG2 and NIT sit 2-6 % below Manning normal depth with any plain n, which is
+the solvers' own behaviour on that strip, not these features.
+
 ## Before a run: `boann prep` (Boann 10.10.0)
 
 Optional steps that get a case's ground and culverts ready. None of them runs inside a flood:
@@ -466,7 +696,7 @@ deck's `.culvert` file and the engine stay in metres.
 The Runner calls the same code (its crest burn, culvert guesses, LiDAR inverts and culvert
 file writer), so a standalone case and a Runner run burn and guess the same way.
 
-## Bridges (`bridgefile`; ACC 10.8.0, NIT and FV1 10.11.0)
+## Bridges (`bridgefile`; ACC 10.8.0, NIT and FV1 10.11.0, DG2 14.4.0, FV2 14.10.0)
 
 A bridge stays a terrain opening (bare-earth LiDAR already leaves the deck out). The faces that
 cross the bridge's upstream deck edge, between the abutments, take extra rules (`bridge.py`,
@@ -526,7 +756,27 @@ cross the bridge's upstream deck edge, between the abutments, take extra rules (
   each of the face's two cells (k_cont_fv), so the pair loses Cd beta' V^2 / 2g of energy (the
   surface drops that over 1 - Fr^2, as a momentum loss does in full shallow water). Params
   `n_bface` / `bbase` were the never-read `src_cfl` / `advect` words.
-- **Not yet.** FV2, DG2 and sub-grid FV (they stop with a message on a bridge deck), blockage.
+- **DG2 (14.4.0).** FV1's rules, copied byte for byte into kernels_dg2.metal (a test guards the
+  copy). `k_faces_dg2` caps an interior bridge face's HLLC flux on the two cells' element-average
+  levels with the reconstruction's face depths and the edge velocities; the hydrostatic push each
+  side keeps at a capped face goes into that side's bed terms for both the element-average and
+  the slope equation, so both see the same face momentum. The pier drag is FV1's exact implicit
+  loss, applied to every discharge mode of the stage state. B1: low-flow pier loss within 0.6 mm
+  at 2 and 4 m cells; pressure flow and overtopping within 0.5 cm of the rules; the independent
+  1D model's free-outlet pressure flow within 0.4 cm (its submerged-outlet case 16 cm low: the
+  downstream cell sits in the jet, as on FV1); a still pool over the deck stays still.
+- **FV2 (14.10.0).** FV1's rules, copied byte for byte into kernels_fv2.metal (a test guards the
+  copy). `k_faces_fv2` caps an interior bridge face's HLLC flux on the two cells' average levels
+  with the MUSCL face depths and velocities, at each SSP-RK2 stage. FV2 keeps one momentum flux
+  per face, so the - side's kept push rides that flux and the + side's surplus is a per-face word
+  after the cells in `hs` (`mf_fsplit`; allocated only on a bridge or breakline deck), which
+  `k_cont_fv2` adds on the cell's west / north face. The pier drag is FV1's exact implicit loss on
+  each stage's state. B1: low-flow pier loss within 3 mm at 2 and 4 m cells; pressure flow and
+  overtopping within 3 cm of the rules; a still pool over the deck stays still; decks without a
+  bridge file are byte-identical.
+- **Sub-grid FV (14.11.0)** on its coarse faces: see "Structures, culverts, bridges and
+  breaklines on sub-grid FV".
+- **Not yet.** blockage.
 
 ## Quadtree FV1 (`--solver fvq`, alias `quadtree`; Boann 12.1.0, mesh builder 12.2.0)
 
@@ -541,6 +791,8 @@ qtbuild.py). Each tile takes the finest level any rule asks for:
 | `qt_finest M` | `finest` | must equal the DEM's cell (checked) | the DEM's cell |
 | `qt_coarsest M` | `coarsest` | coarsest cell, m (or `qt_maxlevel K`, 0..3) | 8x finest |
 | `qt_tol M` | `tol` | relief: the coarsest level whose leaf mean beds stand within M m of every fine bed | 0.10 |
+| `qt_relief plane` | `relief = "plane"` | relief measured from each leaf's least-squares plane, not its mean (an even slope coarsens; Boann 13.7.0) | mean |
+| `qt_dryskip 0` | `dry_skip = false` | switch off the dry-tile skip (Boann 13.7.0) | on |
 | `qt_channels` | `refine_channels` | main channels (D4 flow accumulation on the filled DEM over `qt_channel_km2`, plus `qt_channel_buffer` m each side) finest | off; 1.0 km2, 20 m |
 | `qt_line_buffer M` | `line_buffer` | breakline faces and M m each side finest | 20 |
 | `qt_point_radius M` | `point_radius` | inflow points (dam, breach hydrograph) and M m around finest | 300 |
@@ -565,9 +817,10 @@ Results are written on the fine grid: a fine cell's own values; a wet coarse cel
 level over the fine beds under it that keeps its volume (its own level where that clears every
 fine bed; on a shallow cell over rough ground a lower level, its water poured into the low fine
 cells, so the map holds what the mass balance holds). A mesh of fine cells only gives the uniform
-FV1's answer bit for bit (test_boann_fvq.py, gate G0). Culverts run (Boann 12.4.0, below). Not on
-the quadtree yet (refused with a message): bridges, rainfall losses, water-level edges, an
-in-terrain breach, restart files. It runs on Metal, OpenCL or the CPU build, like FV1.
+FV1's answer bit for bit (test_boann_fvq.py, gate G0). Culverts run (Boann 12.4.0, below). An in-terrain
+breach runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0) and bridges (Boann 13.9.0,
+below). Not on the quadtree yet (refused with a message): run-on infiltration, water-level edges,
+restart files. It runs on Metal, OpenCL or the CPU build, like FV1.
 
 ## Quadtree ACC (`--solver accq`, alias `acc-quadtree`; Boann 12.3.0)
 
@@ -585,11 +838,69 @@ G0, including water-level edges, point levels, theta < 1 and 1-D friction); wate
 point levels run on the quadtree ACC. Use it for subcritical floodplain and storm flow; on steep
 fast dam-break fronts the local-inertial scheme itself rings (no advection term), and the
 quadtree's level jumps damp that ringing, so peaks come out lower than the uniform ACC's there:
-use `fvq` or FV1 for those. Culverts and bridges run (Boann 12.4.0, below). Not on the quadtree
-ACC yet (refused with a message): rainfall losses, an in-terrain breach; no restart files or tracker products.
+use `fvq` or FV1 for those. Culverts and bridges run (Boann 12.4.0, below). An in-terrain breach
+runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0). Not on the quadtree ACC yet
+(refused with a message): run-on infiltration; no restart files or tracker products.
 CPU (float64, the reference), Metal and OpenCL (float32).
 
-## Culverts and bridges on the quadtree (`culvertfile`: `fvq` and `accq`; `bridgefile`: `accq`; Boann 12.4.0)
+## In-terrain breach on the quadtree (`breachfile`: `fvq` and `accq`; Boann 13.6.0)
+
+The same breach file and notch as the uniform engines: FV1's (fvdeck.TerrainBreach) on `fvq`,
+ACC's (bc9.Breach, on the same bed-update times) on `accq`, word for word. Every breach cell is
+kept a fine cell (its tile goes to level 0, then the 2:1 rule; also on a block map given back with
+`qt_levels`), so the notch lowers that cell's own bed between batches as on the uniform grid, and
+the `.bed`, `.mxe` and run-record breach entry are written as there. The `.pool` file counts a
+leaf as pool when half or more of its fine cells are under the pool mask (a fine leaf: its own
+cell): its water is the pool volume, and on `accq` the outflow is the net discharge across the
+faces round those leaves. A mesh of fine cells only runs a breach deck to the uniform engine's
+bits (pool file to 1e-9 on `accq`, which sums the same faces in another order); with 20 m leaves
+everywhere but the breach (a 10 m pool and basin, test_boann_qt_breach.py) the flooded area is
+the uniform engine's within CSI 0.96 and the peak pool outflow within 7 %. Keep the reservoir's
+shoreline fine (the default mesh does: tiles part wet at the start stay fine), or a leaf that
+straddles it holds wall and water in one level.
+
+## Quadtree speed: the dry-tile skip and plane relief (Boann 13.7.0)
+
+**Dry-tile skip (on by default, `fvq` and `accq`).** A step wets at most one more cell across a
+face (two dry cells carry no flow), so water in a tile reaches a tile two tiles away only after
+2 x 16 / s steps, s the largest cell's side in fine cells. Every 2 x 16 / s steps the host marks
+the tiles that held water in the last chunk (the kernels flag them) plus the tiles that always run
+(inflow points, culvert cells, breach cells, water-level edges), widens that by two tiles, and the
+kernels skip every other cell and every face between two skipped cells. A skipped tile holds no
+water and gets none, so the skip changes no bit against the same run with the kernels' skip off
+(test_boann_fvq.py, test_boann_accq.py). A batch ends at each redraw, so against `qt_dryskip 0`
+the batch clocks add up in other pieces: FV1 within 2 mm and 0.001 h on the test valley, ACC the
+same under a 2 m dam-break wall. Under a 4 m wall the ACC's first minutes are chaotic on the
+quadtree and on the uniform grid alike: any rounding change (another batch length, with or without
+the skip) moves a few peak depths by 0.1-0.5 m. Off with rain on the grid, `qt_dryskip 0`, or
+DAMSAFETY_MF_TILES=0. Soukup at 16 m on the cloud CPU (3 h, the mesh 1.00x fewer cells): `fvq`
+5.8 -> 2.1 min, `accq` 8.8 -> 2.7 min, peak depths and arrival unchanged. The uniform ACC (7.5 s
+here) still runs far faster: the quadtree kernels still look at every cell and face each step to
+skip it, where the uniform ACC dispatches only its active tiles. A list of the active tiles' cells
+and faces is the next step.
+
+**Plane relief (`qt_relief plane`, opt-in).** The default rule keeps a tile fine when any fine bed
+stands more than `qt_tol` off the leaf's mean bed, so on a ravine's sloping sides almost nothing
+coarsens (Soukup 16 m: 1.001x fewer cells at 0.10 m, 1.03x at 0.25 m). Measured from each leaf's
+least-squares plane instead, an even slope coarsens and a ditch cut across it keeps its tile fine.
+It drops the coarse leaf's tilt, so keep the flow paths fine with it: Soukup 16 m against the
+uniform FV1, CSI at 0.5 ft: plane 0.25 m alone 0.69 (2.2x fewer cells, the ravine's floor lost);
+plane 0.25 m with `qt_channels` 0.90 (1.7x fewer); mean 0.25 m with `qt_channels` 0.997 (1.02x).
+
+## Rainfall losses on the quadtree (`fvq` and `accq`; Boann 13.8.0)
+
+The same losses words as the uniform ACC and FV1 (`losses scs|greenampt`, frozen ground, snowmelt,
+soil recovery, return flow; losses.py). The losses run on the fine grid, cell by cell, exactly as
+there; each leaf takes the mean of its fine cells' shares of the rain (so the net rain is the
+uniform engine's to rounding), and return flow lands on a leaf as its fine cells' volume over its
+area. Recovery reads the fine depths (a coarse leaf's water poured into its own fine ground).
+Run-on (`runon`) is refused: a coarse leaf holds one level over fine cells that each soak in their
+own way. A mesh of fine cells only runs a losses deck to the uniform engine's bits; on the test
+valley with coarse cells (1.8x fewer) the net rain, loss and returned volume are the uniform
+engine's within 0.1 % and peak depths within 2 cm (test_boann_qt_losses.py). Rain on the grid
+switches the dry-tile skip off.
+
+## Culverts and bridges on the quadtree (`culvertfile`: `fvq` and `accq`; `bridgefile`: `accq` 12.4.0, `fvq` 13.9.0)
 
 The same culvert file and links as the uniform ACC and FV1 (culvert.py; HDS-5 tables, patch
 coupling, relaxation, equalisation and draw limits, blockage). Every culvert inlet and outlet patch
@@ -606,9 +917,16 @@ update is the uniform ACC's bridge update word for word (slope over dx, pier dra
 sluice / orifice / deck weir cap of 11.0.0), the face found by its quadtree face index. On the B1
 channel the pools up- and downstream of the bridge match the uniform ACC within 1 cm in pressure
 flow and overtopping with 2 m leaves away from the bridge (theta 0.7; at theta 1 the uniform ACC
-itself rings on that 14 m2/s inflow). FV1 bridges stay on the uniform FV1 for now.
+itself rings on that 14 m2/s inflow).
 
-## Breaklines (`breaklinefile`; ACC and FV1, Boann 11.1.0)
+Bridges run on the quadtree FV1 (`fvq`, Boann 13.9.0) the same way: both cells of every bridge face
+kept fine, the uniform FV1's bridge functions (the face list, the energy-level cap on the HLLC
+flux, the implicit pier drag) copied word for word and keyed on the quadtree face index. A mesh of
+fine cells only runs the B1 channel (free outfall) to the uniform FV1's bits; on a sloped B1
+channel at 1 m with coarse cells away from the bridge, the steady depths along the channel match
+the uniform FV1's within a few cm in pressure flow (test_boann_qt_structures.py).
+
+## Breaklines (`breaklinefile`; ACC and FV1 Boann 11.1.0, DG2 14.5.0, FV2 14.10.0)
 
 A model cell holds the mean ground under it, so a road, rail, levee or dam crest narrower than a
 cell is averaged away and a flood sheets across a fill the real ground holds it behind (the
@@ -620,6 +938,7 @@ ground, so storage does not change. This is phase Q1 of the quadtree design; it 
 breaklinefile fills.geojson     # LineString / MultiLineString features, or text lines name x1 y1 x2 y2 ...
 breaklinedem lidar1m.asc        # optional: where crests come from when the lines carry no z
 breakline_width 6               # m: the transect across the line searched for the top (default 6)
+breakline_heights metres        # optional: keep heights that are metres but read as feet (Units)
 ```
 
 - **Snapping.** The line becomes a staircase of cell edges from corner to corner (the walk the
@@ -640,7 +959,123 @@ breakline_width 6               # m: the transect across the line searched for t
   scaled by one ratio. A lake under the crest meets a wall; a lake over it stays at rest (no mass
   flux, no cap). Steady 1 m2/s over a 1 m crest: upstream energy level 1.667 m against the weir's
   1.701 m (1.602 m without the cap; ACC 1.742 m).
-- **Other engines.** FV2, DG2, sub-grid FV and NIT stop with a message on a breakline deck.
+- **DG2 (Boann 14.5.0).** The same crest rules, byte for byte. A crest face is reconstructed on
+  the crest (`mf_crest`, `mf_crest_cap`, copies of FV1's, guarded by a test) from the two
+  element-average depths, not the modal edge depths — a crest is a step, not a resolved slope, so
+  the surface reconstruction and the cells' slopes do not act across it. The HLLC flux takes the
+  crest face depths and the element-average velocities, then the broad-crest cap; the crest's
+  Audusse bed terms replace the surface-reconstruction terms for both the element-average equation
+  and the slope equation. Gate G5 (a 1 m road fill on a 10 m grid): the crest holds the 1 m-grid
+  pool within 3 cm and the flood's arrival within 13 %.
+- **FV2 (Boann 14.10.0).** The same crest rules, byte for byte (`mf_zfind`, `mf_crest`,
+  `mf_crest_cap`, guarded by a test). `k_faces_fv2` reconstructs a crest face on the crest from the
+  two cells' average depths and velocities, not the MUSCL edge values, then takes the broad-crest
+  cap, at each SSP-RK2 stage; `k_cont_fv2` uses the same crest face depth in the cell's Audusse
+  terms (-g/2 h*^2 at that face), so a lake below the crest meets a wall and one above it stays at
+  rest. Steady 1 m2/s over a 1 m crest: upstream energy level 1.669 m (FV1 1.667 m). Gate G5: the
+  pool within 2.9 cm of the 1 m grid's, arrival 14 % early.
+- **Sub-grid FV (14.11.0)**: the crest raises its coarse face's sub-edge sills (see "Structures,
+  culverts, bridges and breaklines on sub-grid FV").
+- **Other engines.** NIT stops with a message on a breakline deck.
+- **Units** (Boann 14.1.0, the DEM unit contract). The deck's `z_units` / `xy_units` cover the
+  breaklines. Crest heights (vertex z, `crest_z`, the `breaklinedem`) are metres on the DEM's
+  datum, and the coordinates are in the DEM's CRS.
+  - **Stops:**
+    - a crest face reads as feet: as metres it stands more than 100 m above the ground under it,
+      and the same heights in feet would put it between 50 m below and 300 m above that ground.
+      Each line's own faces are tested, whatever their source, so a high fill and a
+      `breaklinedem` only partly in feet stop too;
+    - a vertex height reads as feet the same way. Each vertex that shapes the crest on the grid
+      is tested: on a valid cell against the ground there; off the grid or on NoData (at the end
+      of a segment that meets the grid, however far off) against the median ground under the
+      line, against a neighbouring vertex whose height fits the ground (2.5 to 4.5 times its
+      height and more than 100 m above it reads as feet), and by the walls it raises: more than
+      100 m above a neighbouring vertex, whether or not that one fits the ground (an upland
+      vertex off a sloping grid may not), with the crest of its segment climbing more than 50 m
+      above the ground on the grid toward it, where with the vertex in feet it would not. So one
+      vertex in feet among vertices in metres stops however far off it lies, and in a valley
+      below the line unless the valley is very deep (Not caught, below);
+    - the `breaklinedem` reads as feet over its overlap with the grid, or is more than 350 m from
+      the model DEM over nine tenths of it (another unit, such as centimetres), when 100 of its
+      cells or more meet the grid;
+    - a crest face from the `breaklinedem` stands more than 350 m above the ground under it (no
+      embankment is that tall): a part of it in another unit under the line, however small
+      (decimetres, centimetres or millimetres where they do not read as feet: Not caught,
+      below), or a no-data value its header does not declare;
+    - no line of the file meets the grid and some line lies far off it: more than 50 km away,
+      or twice the grid's size if that is more, but never more than 100 km. That happens with
+      another CRS (State Plane feet beside a UTM grid, the next UTM zone, longitude and
+      latitude, the DEM's own CRS in feet), or a file for another part of the state; the
+      message says when the lines fit the grid as feet or look like longitude and latitude;
+    - the `breaklinedem`'s extent misses the grid;
+    - a coordinate, a vertex height or a `crest_z` is not a finite number, or a feature's
+      geometry is missing or is not a LineString or MultiLineString of `[x, y]`, `[x, y, z]` or
+      `[x, y, z, m]` numbers (m is ignored), or the file is not UTF-8 text (a byte-order mark
+      is read);
+    - `breakline_heights` is anything but metres (Boann does not convert).
+  - **Runs:** lines that miss the grid but lie within that reach of it (a roads file may cover
+    several models; it warns when none meets the grid); a line on the grid that gives no face
+    (its ends snap to the same cell corner, or it runs along the border); a `breaklinedem`
+    clipped to strips along the lines; a level crest standing high above the ground, such as a
+    dam crest on a DEM with the dam taken out (unless it reads as feet, below).
+  - **Heights that are metres but read as feet:** a wall meant never to overtop takes
+    `crest_z 9999` (or vertex z 9999), which never reads as feet and does not warn, whatever the
+    ground (`crest_z 1000` on 265 m ground reads as feet; a crest above (ground + 300) / 0.3048
+    runs too, and warns when it stands over 350 m above the ground); otherwise add
+    `breakline_heights metres` to the deck (`[solver] breakline_heights = "metres"` in a TOML
+    case), which skips the feet tests and the 350 m face tests. A metre crest reads as feet when
+    it stands more than 100 m above the ground and more than 2.28 times the ground less 164 m
+    above it: any crest over 100 m tall on ground below about 116 m, over about 180 m on 150 m
+    ground, over about 290 m on 200 m ground. A tall dam there needs the deck word. Every feet
+    stop also says to divide the heights by 10, 100 or 1000 instead if they are in decimetres,
+    centimetres or millimetres, which can read as feet as well: a line wholly in one of them on
+    low ground (Not caught, below), and a vertex in one among vertices in metres on any ground.
+    The stop does not guess which unit it is.
+  - **Warns:**
+    - lines far off the grid beside lines on it (named), or no line on the grid and all of them
+      near it (past 50 km the warning asks to check the coordinate system);
+    - the `breaklinedem` is more than 15 m from the model DEM over nine tenths of their overlap
+      (another vertical datum, or ellipsoidal heights). One clipped to a fill's whole footprint,
+      toes included, does not warn, as its toes meet the ground; one that leaves out the lower part
+      of a fill the model DEM leaves out (a strip along the crest of a fill over about 15 m tall)
+      warns once nine tenths of its cells stand more than 15 m above the model DEM;
+    - a crest from `crest_z` or vertex z stands more than 350 m above the ground under it, unless
+      it is 9999: it never overtops, and decimetres or centimetres read as metres look the same;
+    - the `breaklinedem`'s datum warning, and its stop, say when the model DEM reads as feet
+      against it (more than 100 m above it, so on ground above about 44 m, with its heights times
+      0.3048 within 50 m below to 40 m above the `breaklinedem`'s in the median): this is where
+      a DEM in feet declared metres can show;
+    - a line's crest lies more than 15 m below the ground under it in the median, whatever its
+      source (its own heights or the `breaklinedem`) and whether or not it gives faces. The
+      warning names the source, and vertex z that are all 0 (placeholders from a 3-D export,
+      which come before `crest_z`).
+  - The warnings are in the run's stats (`breaklines.warnings`) on every engine that runs the
+    deck: ACC and FV1 (uniform and on the quadtree), FV2, DG2 and sub-grid FV when the lines
+    give no crest face (it stops on one). They are in `run.json`'s `warnings` too, and
+    `boann mesh` prints them.
+  - **Not caught:** a line in decimetres on ground below about 11 m (less under a high fill): a
+    crest in decimetres stands 9 times the ground plus 10 times its own height above it, short of
+    the 100 m the feet test needs, and runs ten times too high (centimetres below about 1 m,
+    millimetres below about 0.1 m). Higher, it does not run unremarked: up to about 146 m of
+    ground a line in decimetres reads as feet and stops (centimetres up to about 10 m,
+    millimetres up to about 1 m), the message naming the smaller units; above that its vertex z
+    and `crest_z` warn (more than 350 m above the ground) and run, and a `breaklinedem` stops.
+    Heights that lie below the ground (another datum, within the 50 m the feet test allows) move
+    these ranges up: 50 m below it, decimetres read as feet on ground from about 67 to 221 m,
+    centimetres about 52 to 62 m, millimetres about 50 to 51 m. A line that mixes one of these
+    units with metres can stop as feet on any ground. Also not caught: on ground below
+    about 44 m, a crest in feet near grade, which stands less than 100 m above it; a file in UTM
+    zone 13N that happens to land on a zone 14N grid (the zones' coordinates repeat); a file in
+    North Dakota's other State Plane zone (shifted 148 km in y) whose lines all lie more than
+    about 48 km (148 less the 100 km reach) from the grid edge it is shifted toward, the north
+    edge for a South-zone file on a North-zone grid: that needs a grid over about 50 km tall, and
+    it only warns (any line nearer that edge stops the file). On a grid over 148 km tall, lines
+    within (its height - 148) km of the other edge land on it, and the file runs with at most a
+    warning; a patch of `breaklinedem` on another datum under part of a long line (the line's
+    median hides it); a vertex in feet off the grid in a valley deeper below the line than 50 m or
+    a quarter of the line's height, whichever is more, when it stands less than 100 m above its
+    neighbour or the crest on the grid stays within 50 m of the ground.
+  - **Tests:** tests/test_boann_breakline_units.py.
 - **Tests** (tests/test_boann_breakline.py): watertight diagonal; still water held, lake at rest
   above a crest, levelling over it (ACC, float32 ACC, FV1); a crest below ground is bit for bit no
   file; crest from a fine DEM with a gap; gate G5: a 1 m road fill (4 m top, 1:3 sides) in a
@@ -648,6 +1083,103 @@ breakline_width 6               # m: the transect across the line searched for t
   x = 700 m on time; FV1 3-4 cm, 21 % early, which the cap does not change), where the 10 m grid without the line drains it
   half a metre too low.
 - TOML: `[sources] breaklines` and `breakline_dem`; `breakline_width` goes in `[solver]`.
+
+## Weirs, roads, gates and pumps (`structurefile`; ACC, NIT and FV1, Boann 14.3.0; DG2, Boann 14.9.0; FV2, Boann 14.10.0)
+
+One GeoJSON file, one feature per structure, the `type` property saying what it is. Weir, road and
+gate lines are snapped to cell edges like breaklines and their law sets the flow on those faces;
+a pump is a culvert link that runs on a level switch. Written clean-room from Henderson (1966,
+ch. 6), Chow (1959), Villemonte (1947) and FHWA HDS-5.
+
+```
+structurefile works.geojson
+```
+
+| type | properties | law per metre of width |
+|---|---|---|
+| `weir` | `crest_z` (or line z, or `breaklinedem`), `c` (1.705), `n` (1.5) | q = C H^1.5 (1 - (Hd/H)^n)^0.385, linear to 0 past Hd/H 0.95 |
+| `road` | as weir, `c` 1.656 (HDS-5 Cr in SI), `culvert` (name in the culvert file) | the weir law; reported with its culvert as one crossing |
+| `gate` | `sill` (or the face bed), `opening` (m, or [[hours, m], ...]), `cc` / `cs` (0.61), `width` | the sill weir while H <= a; above it the smaller of the weir and the gate: free Cc a sqrt(2gH)/sqrt(1+Cc a/H), submerged Cs a sqrt(2g(H-Hd)), blended over 5 % of a |
+| `pump` | line from intake to outlet; `on`, `off`, `curve` [[lift m, Q m3/s], ...] or `q`, `radius` | Q from the curve at the static lift while running |
+
+- **Head.** H is on the upstream energy level (level + approach velocity head, at most half the
+  depth), as for bridges; Hd is the downstream level, each over the crest or sill.
+- **ACC, NIT.** The solver's face discharge stands unless it exceeds the law, then it is the law
+  (a cap). NIT sums the law over each coarse face's sub-edges, each on the higher of the
+  structure's crest and its own sill.
+- **FV1.** The face mass flux is the law (HLLC on a step passes too little to reach a cap), from
+  the levels one cell further out, at most critical flow of the giving cell; the momentum flux is
+  the law's jet, each side keeping its own pressure.
+- **DG2** (Boann 14.9.0). FV1's face law (a byte-for-byte copy of `mf_structure`, guarded by a
+  test) on the modal state: the face is reconstructed on its crest or sill from the two
+  element-average depths and velocities, as a DG2 breakline crest (a structure is a step, not a
+  resolved slope), the law replaces the HLLC flux, and each side's kept hydrostatic push enters
+  both the element-average and the slope equation's bed terms, as the DG2 crest and bridge cap do.
+  Pumps ride the DG2 culvert link (FV1's `mf_pump`): planned once a step at the predictor from the
+  element averages and held through both SSP-RK2 stages, water into the outlet cell's element
+  average only, the intake cell's slopes and discharge modes scaled by the share its average
+  keeps. The `.structure` face flow is the last stage's face flux.
+- **FV2 (Boann 14.10.0).** FV1's laws, byte for byte (a test guards the copy), at each SSP-RK2
+  stage: the structure face is reconstructed on its crest or sill from the two cells' averages,
+  the law sets the mass flux and each side's momentum, the - side's push rides the face flux and
+  the + side's surplus the face's `hs` word (as bridges), and `k_cont_fv2` takes the crest face
+  depth back out of each side's Audusse terms. Pumps ride FV2's culvert link. Weir free and
+  drowned within 0.8 % of the law, submerged gate within 0.3 %, a closed gate holds, the pump
+  stops at its off level, still water over a crest stays still. The `.structure` Q is the last
+  stage's face flux.
+- **Share.** A line drawn at an angle runs along more cell edges than its own length; each face's
+  law is scaled by (line length) / (staircase length), and a gate by `width` / staircase length.
+- **Output.** `<resroot>.structure`: each structure's signed Q at every mass row, and for a road
+  that names a culvert, a `<name>_crossing_Q` column (culvert + overtopping); run stats
+  `structures`. Pumps are in `<resroot>.culvert` with `pump: true`.
+- **Checks** on 2 m channels: weir free and drowned (q 0.5-2 m2/s) ACC and NIT within 1 % of the
+  law, FV1 within 1.5 %; submerged gates within 0.5 %; closed gate passes nothing; pump stops at
+  its off level, mass exact. A road + culvert crossing reports the culvert and overtopping flow
+  summing to the inflow. NIT on a bare 2 m drop surges with or without a gate (a NIT property).
+  DG2: free and drowned weirs within 1.2 % of the law at its own levels, the free weir's upstream
+  level within 1.4 mm of FV1's (drowned, 4 cm lower: DG2's jet runs further, its tailwater next to
+  the weir stands 15 cm lower and drowns the weir less); submerged gate within 0.3 %; closed and
+  shut series gates pass nothing; a pump into a closed channel moves its water with a 6e-5 m3 mass
+  error; still pools stay still; a road + culvert crossing sums to the inflow within 0.6 %.
+- **Sub-grid FV (14.11.0)** on its coarse faces, as NIT: see "Structures, culverts, bridges and
+  breaklines on sub-grid FV".
+- **Other engines.** `fvq` and `accq` stop with a message on a structure deck. Decks
+  without a structure file run bit for bit as before.
+- **Tests:** tests/test_boann_structure.py. TOML: `[sources] structures`.
+
+## Structures, culverts, bridges and breaklines on sub-grid FV (`--solver subfv`, Boann 14.11.0)
+
+The same `structurefile`, `culvertfile`, `bridgefile` and `breaklinefile` as FV1, placed on the
+COARSE grid as NIT places them: faces and culvert / pump patches are coarse faces and cells (on
+the coarse bed, each cell's lowest sub-cell); crests, road crests, bridge openings and culvert fill
+heights are read on the deck's own (fine) DEM. A culvert or pump whose two ends share a coarse cell
+is left out with a note in the run's stats.
+
+- **Weirs, roads, gates.** The face's HLLC flux is replaced by FV1's law (`mf_structure`, a
+  byte-for-byte copy) on the two coarse cells' levels, summed over the face's r sub-edges, each on
+  its own sub-sill: the crest (or a gate's sill) is the higher of the structure's and the
+  sub-edge's. Each side keeps its own normal momentum flux (its hydrostatic push on the face), so a
+  pool against a weir stays still. The cells read one further out give the upstream energy level,
+  as on FV1.
+- **Bridges.** FV1's cap and pier drag (`mf_bridge`, `mf_bridge_drag`) on the coarse face, summed
+  over its sub-edges; the drag acts on the coarse cells beside the face, its share of the section
+  below the low chord taken from the face's sub-edge profile.
+- **Culverts and pumps.** FV1's parallel planning (`k_culv_rate`, `k_culv_apply`, 14.7.0) on the
+  coarse cells' volumes: levels from the patch cells' water surface, the draw from each giving
+  cell in proportion to its volume, the receiving cells in equal shares; the positivity limit
+  counts the draw. Mass exact to float32 rounding.
+- **Breaklines.** A crest face has each of its sub-edge sills raised to the crest (the higher of
+  the two): FV1's hydrostatic reconstruction on the crest, sub-edge by sub-edge, so a lake at rest
+  stays at rest and water below the crest meets a wall; FV1's broad-crest cap is summed over the
+  raised sub-edges. A weir / road / gate on the same face wins, as on FV1.
+- **Checks** (`tests/test_boann_subfv_structures.py`): at r 1 each runs as FV1 does on the same
+  deck (weir pool within 2 mm, bridge levels within 1 mm, breakline within the `.wd`'s last
+  digit); at r 2 and 4 a weir and a gate pass their law within 3 % and B1's bridge afflux is FV1's
+  within 10 %; a pump and a culvert keep the volume of a closed box to float32 rounding; still
+  water over a weir, a bridge and a breakline stays still. A deck without these files keeps its
+  kernel plan and buffers and runs bit for bit as before.
+- **Still refused on sub-grid FV:** rainfall, an in-terrain breach (the sub-grid tables are built
+  from the starting bed) and water-level boundaries (HFIX / HVAR).
 
 ## NIT, the sub-grid local-inertial scheme (`--solver nit`, Boann 8.6.0)
 
@@ -716,6 +1248,41 @@ DEM cells.
   the 1 m DEM (r = 16): 1.74x faster at L = 32, CSI 0.9993 against the sums, largest depth
   difference 3 cm; at r = 4 it is slower (each face reads 2L + 2 more words), so use it at r >= 8.
   Above the top node the last segment extrapolates (exact for `sum d` once every sub-edge is wet).
+- **Per-sub-edge roughness** (off; Boann 14.2.0, after the face tables of van Ormondt et al. 2025,
+  GMD 18:843): `nitsubn 1` gives every face sub-edge its own Manning n (the mean of the two fine
+  pixels across it) and weights its conveyance term by n_face / n_k, so the face conveys as the
+  compound section sum d^(5/3) / n_k says instead of at the two cells' mean n. It lives in the
+  conveyance ladders (it turns them on, 32 levels); the kernels are unchanged and equal the
+  float64 reference to 1e-10 m with it on; a uniform n is the ladder run bit for bit. Checked on a
+  12 m channel (n 0.03) in a 320 m wooded floodplain (n 0.12), 80 m3/s, against the exact compound
+  normal depth: straight channel, 8 m cells +0.20 m -> +0.01 m, 16 m cells +0.26 m -> 0.00 m.
+  **But on a meandering channel against FV1 at 2 m it is worse** (8 m cells -0.16 -> -0.21 m,
+  16 m cells stage error 0.06 -> 0.29 m mean size, front 14 min late): a coarse face conveys the
+  channel straight across at the valley slope, ignoring the longer channel path, so NIT already
+  over-conveys a meander and the cell-mean n happens to offset it. Use it on straight channels
+  and leveed reaches with very different channel and bank n; leave it off on meanders.
+- **Not added:** a wet-fraction face table (SFINCS's) is the same update as the compound face here
+  (the fraction cancels; Segais 2026-12-05, to 7e-15), and equal-volume cell tables approximate
+  the exact sorted-bed inverse NIT already uses.
+- **Fine-terrain downscaling** (off; Boann 14.2.0, `downscale.py`, after Bryant et al. 2024 HESS
+  28:575 and Schumann et al. 2014): `nitdownscale` (bare = `bilinear`; or `costgrow`, `nearest`)
+  also writes `<resroot>.ds.max` / `.ds.mxe`. The peak surface of the wet coarse cells is
+  interpolated bilinearly between their centres (dry centres take no weight, so it reaches half a
+  cell into a dry neighbour), laid over the fine DEM (pixels at or above it dry) and kept only
+  where it connects to pixels the run wet itself. `costgrow` also carries the level `nitdsgrow`
+  (default 1) coarse cells into the low fringe of dry neighbours; unlike Bryant's published
+  method it stops there, because on a dam break an unlimited growth runs a flat level down the
+  whole dry valley ahead of the front (2.3x the Soukup reference area, 31x Absaraka). The `.max`
+  and every other file are unchanged, and the downscaled map does not hold the run's volume.
+  `boann downscale COARSE.asc FINE_DEM.asc OUT.asc [--coarse-dem DEM.asc] [--method ...]` does the
+  same for any coarse result (a depth grid with its coarse DEM, or a water-surface grid) on any
+  fine DEM. Checked against FV1 at the fine cell (CSI at 0.1 ft): NIT Soukup ravine 16 m 0.577 ->
+  0.598, 32 m 0.378 -> 0.385; Absaraka 30 / 60 / 90 m 0.728 / 0.683 / 0.689 -> 0.732 / 0.691 /
+  0.701 (`costgrow` 0.593 at Soukup 16 m, but lower than `.max` on Absaraka, which over-wets).
+  Plain ACC on block-mean DEMs, blocky coarse depth -> `boann downscale`: Absaraka 30 m 0.531 ->
+  0.537, 90 m 0.441 -> 0.465; Soukup 16 m 0.476 -> 0.501, 32 m 0.390 -> 0.428; depth RMSE 20-30 %
+  lower. A small gain: the coarse run's cell size matters far more (NIT at 30 m 0.73 against ACC
+  at 30 m 0.54 on Absaraka), and NIT's `.max` is already drawn on the fine terrain.
 - **Time step** `alpha dx / max(sqrt(g h) + |u|)`, alpha = min(cfl, 0.7), also held by each wet
   face's storage; the step's inflow counts as available water, so a breach cell's depth does not
   depend on cfl. Not for in-terrain breaches (`breachfile` is refused).
@@ -725,7 +1292,8 @@ DEM cells.
 
 | File | What it is |
 |---|---|
-| `nit_tables.py` | Volume tables, face sills and crests from the fine DEM; the opt-in conveyance ladders (13.1.0). |
+| `nit_tables.py` | Volume tables, face sills and crests from the fine DEM; the opt-in conveyance ladders (13.1.0) and their per-sub-edge roughness weights (14.2.0). |
+| `downscale.py` | Fine-terrain downscaling of a coarse peak surface (14.2.0): `nitdownscale` and `boann downscale`. |
 | `nit_ref.py` | The float64 reference step (the kernels equal it to 1e-10 m). |
 | `kernels_nit.metal`, `cpu_kernels_nit.cpp`, `cpu_kernels_nit_f32.cpp` | The kernels. |
 | `nit_backend.py` | Params, buffer layout, dispatch plan; Metal float32, CPU float64. |
@@ -809,6 +1377,10 @@ forward Euler in time:
   over-damped whenever friction was strong (thin films on slopes, long steps). Unconditionally
   stable as before. A velocity desingularisation floor far finer than the 1 mm output "dry" keeps
   a dam-break film's momentum at the front.
+- **Rainfall on FV2 (Boann 14.10.0)**: FV1's single-rate series, sampled at the step start, adds
+  rate x dt of depth to every valid cell at each SSP-RK2 stage (so the blend books rate x dt),
+  times each cell's share under `losses`. A flat closed box matches ACC within 1e-6 m. DG2 and
+  sub-grid FV stop with a message on a rainfall deck.
 - **FV2 friction inside each RK2 stage (Boann 8.11.0)**: `U* = F(U^n + dt L(U^n))`,
   `U^{n+1} = ½ U^n + ½ F(U* + dt L(U*))`. With friction only on the blended step, the frictionless
   predictor drove a thin sheet on a slope 10–20× past its steady speed and the corrector's fluxes
@@ -827,8 +1399,14 @@ forward Euler in time:
   +266 %); without the limiter the 5 and 10 m cases hold too, while 1 m cells and 50 mm sheets hit
   unlimited DG2's float32 slope noise, as before.
 - `dt = min(initial_tstep, cfl · dx / max_cell(|u|+c, |v|+c))`, `cfl` capped at 0.45 (the 2-D
-  explicit stability limit), computed on the GPU every step. FREE edges are transmissive; closed
-  edges are reflective walls.
+  explicit stability limit), computed on the GPU every step. FREE edges let water out only, and
+  (14.0.0) the ground and the water go on past them: the edge face is solved like an interior face
+  against a ghost one cell out whose bed keeps the bed's fall to the edge and whose surface falls
+  by that or by the surface's own fall into the edge cell, whichever is more; the edge cell keeps
+  its inward bed slope; the Manning outflow floor's slope is capped by the bed fall (on the
+  surface fall alone it fed itself and backed a river up from the edge, 2.6-4.7 m over a 1.42 m
+  normal depth). A river leaves at its normal depth on every edge and cell size
+  (`test_boann_free_edge.py`). Closed edges are reflective walls.
 
 Same float32 care as the ACC scheme (bed relative to the lowest cell; host volumes in float64),
 same wet-window batching, same fixed-point atomic reductions.
