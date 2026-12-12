@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Boann 14.11.1 (boann repo f924096), was 13.3.0. Adds, in the engines: DG2 rainfall and structures, FV2 culverts, bridges, breaklines, structures and rain, and sub-grid FV structures, culverts, bridges and breaklines (no existing result moves). `tools/strip_dg2.py` also drops DG2's re-exports from `boann/__init__.py`, so a `--no-dg2` build still imports. The README no longer says the vendored DG2 is the checked clean-room copy: it was checked at 13.1.0 and has had work since.
+
 ## 0.6.2
 
 - Compiler probe (vendored Boann `find_compiler`): smoke-compile each candidate and fall
