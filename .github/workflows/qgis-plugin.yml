@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       public:
-        description: "Public build: leave the DG2 solver out (tag builds always do)"
+        description: "Public build: leave the DG2 solver out until the Boann 12.0.0 clean-room rewrite is signed off (tag builds always do)"
         type: boolean
         default: false
   push:
@@ -57,8 +57,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qgis python3-qgis g++ >/dev/null
       - name: Build the plugin zip
-        # public builds (v* tags, or "public" ticked on a hand run) leave DG2 out until its
-        # clean-room rewrite lands; pull-request builds keep it so it stays tested
+        # Up to Boann 11 the DG2 solver used a reconstruction that had to be rewritten
+        # clean-room; Boann 12.0.0 did that rewrite. Public builds (v* tags, or "public"
+        # ticked on a hand run) still leave DG2 out until that is signed off; pull-request
+        # builds keep it so it stays tested
         env:
           PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true }}
         run: python3 tools/build_qgis_plugin.py --out dist --prebuilt kernels/* $([ "$PUBLIC" = "true" ] && echo --no-dg2)

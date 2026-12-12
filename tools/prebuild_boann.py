@@ -22,7 +22,9 @@ def specs():
     out = [be.FV_SPEC, be.FV2_SPEC, be.DG2_SPEC, subfv_backend.SUBFV_SPEC, nit_backend.NIT_SPEC,
            nit_backend.NIT_SPEC_F32, acc9_backend.ACC9_SPEC, acc9_backend.ACC9_GPU_SPEC,
            nit_terrain.flow_spec()]
-    # a public build has DG2's source taken out (tools/strip_dg2.py): skip what is not there
+    # Up to Boann 11 the DG2 solver used a reconstruction that had to be rewritten clean-room;
+    # Boann 12.0.0 did that rewrite. A public build still leaves DG2 out until that is signed
+    # off (tools/strip_dg2.py): skip what is not there
     return [s for s in out if _sources_present(s)]
 
 

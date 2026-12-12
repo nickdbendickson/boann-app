@@ -401,7 +401,9 @@ class StudyTests(unittest.TestCase):
 
 
 class NoDg2Tests(unittest.TestCase):
-    """A public build (tools/strip_dg2.py) has no DG2: the app stops offering it and the
+    """A public build (tools/strip_dg2.py) has no DG2. Up to Boann 11 the DG2 solver used a
+    reconstruction that had to be rewritten clean-room; Boann 12.0.0 did that rewrite. Public
+    builds still leave DG2 out until that is signed off. The app stops offering it and the
     kernel prebuild skips it."""
 
     def setUp(self):

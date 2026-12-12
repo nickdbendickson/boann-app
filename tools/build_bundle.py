@@ -55,7 +55,8 @@ def main(argv=None):
     ap.add_argument("--python-archive", help="a python-build-standalone install_only tar.gz "
                     "already downloaded (default: download it)")
     ap.add_argument("--no-dg2", action="store_true",
-                    help="leave the DG2 solver out (public builds; see tools/strip_dg2.py)")
+                    help="leave the DG2 solver out until the Boann 12.0.0 clean-room rewrite is "
+                         "signed off (public builds; see tools/strip_dg2.py)")
     a = ap.parse_args(argv)
     tag = platform_tag()
     if tag not in TRIPLES:
