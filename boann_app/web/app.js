@@ -33,7 +33,9 @@ async function start() {
     $("device").textContent = S.info.error ? "Boann engine not found: " + S.info.error :
       (S.info.device || "") + (S.info.pin_note ? " · " + S.info.pin_note : "");
     $("workspace").textContent = "Studies folder: " + S.info.workspace;
-    // a public build has no dg2 (left out until its clean-room rewrite): hide what is not here
+    // Up to Boann 11 the DG2 solver used a reconstruction that had to be rewritten clean-room;
+    // Boann 12.0.0 did that rewrite. A public build still leaves DG2 out until that is signed
+    // off: hide what is not here
     if (S.info.solvers) for (const o of $("solver").options)
       if (o.value && !S.info.solvers.includes(o.value)) o.remove();
   } catch (e) { $("device").textContent = e.message; }
