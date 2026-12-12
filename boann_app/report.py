@@ -206,8 +206,10 @@ def build(study, run_status=None):
             os.path.basename(c["dem"]), "EPSG:{}".format(dem.epsg) if dem.epsg else "no CRS",
             dem.dx, dem.units or "?", ", heights x {:.4g} to metres".format(study.zk)
             if study.zk != 1.0 else "")),
-        ("Model", "{} setting: {} solver, {:g} m cells, Manning's n {:g}, {:g} h".format(
-            PRESETS[c["preset"]]["label"], study.solver, study.cell, c["roughness"], c["hours"])),
+        ("Model", "{} setting: {} solver, {:g} m cells, Manning's n {:g}, {:g} h{}".format(
+            PRESETS[c["preset"]]["label"], study.solver, study.cell, c["roughness"], c["hours"],
+            "" if study.solver != "subfv" else ", sub-grid r {} on a {:g} m DEM".format(
+                study.subgrid_r, study.dem_cell))),
         ("Area", "{:,.2f} x {:,.2f} km; water leaves at edges {}".format(
             (area[2] - area[0]) * um / 1000, (area[3] - area[1]) * um / 1000, c["edges"] or "none")),
         ("Inflows", inflow_txt),
@@ -244,11 +246,16 @@ def build(study, run_status=None):
     if c.get("landcover"):
         items.append(("Roughness", "Manning's n from NLCD 2021 land cover by class; {:g} where "
                       "no class".format(c["roughness"])))
+    parts = []
     if c.get("culverts") or c.get("bridges"):
-        items.append(("Structures", "{} culvert(s): {}; {} bridge(s): {}".format(
+        parts.append("{} culvert(s): {}; {} bridge(s): {}".format(
             len(c.get("culverts", [])), ", ".join(q["name"] for q in c.get("culverts", []))
             or "-", len(c.get("bridges", [])), ", ".join(b["name"] for b in c.get("bridges", []))
-            or "-")))
+            or "-"))
+    if c.get("structures"):
+        parts.append(", ".join("{} {}".format(s["kind"], s["name"]) for s in c["structures"]))
+    if parts:
+        items.append(("Structures", "; ".join(parts)))
     ws = c.get("watershed")
     if ws:
         items.append(("Watershed", "{:.3g} km2 above the outlet picked{}".format(

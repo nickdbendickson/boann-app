@@ -123,7 +123,7 @@ function markSteps() {
   const c = S.cur && S.cur.cfg; if (!c) return;
   const done = { terrain: !!(S.cur.dem && !S.cur.dem.error), area: !!(S.cur.dem && !S.cur.dem.error),
                  water: c.inflows.length > 0 || !!c.rain || !!(c.losses && c.losses.melt), gauges: c.gauges.length > 0,
-                 structures: c.culverts.length + c.bridges.length + (c.breaklines || []).length > 0,
+                 structures: c.culverts.length + c.bridges.length + (c.breaklines || []).length + (c.structures || []).length > 0,
                  run: !!(S.studies.find((s) => s.id === S.cur.id)?.results), results: false };
   document.querySelectorAll("#steps button").forEach((b) => b.classList.toggle("done", !!done[b.dataset.step]));
 }
@@ -186,7 +186,8 @@ function refreshNotes() {
   renderMesh();
   document.querySelectorAll(".preset").forEach((p) => p.classList.toggle("on", p.dataset.k === c.preset));
   $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> ` + (c.mesh === "quadtree" ? "finest cells (quadtree)" : "cells") +
-    (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") : "";
+    (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") +
+    (S.cur.subgrid_r ? ` Sub-grid FV writes a fine DEM of <b>${fmt(S.cur.dem_cell, 2)} m</b> with factor <b>${S.cur.subgrid_r}</b>. Rain and losses do not run on subfv.` : "") : "";
 }
 const FT = 0.3048;
 function conv(v, units) {   // a metre-based value in the display units: [value, units]
@@ -294,6 +295,14 @@ $("lcTable").onchange = (ev) => {
 const INLETS = ["", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_0", "pipe_concrete_square_headwall", "pipe_concrete_groove_headwall",
   "pipe_concrete_groove_projecting", "pipe_cmp_headwall", "pipe_cmp_mitered", "pipe_cmp_projecting"];
 function numIn(field, v, label, step) { return `<label>${label}<input type="number" step="${step || "any"}" data-f="${field}" value="${v ?? ""}"></label>`; }
+const STRUCT_COL = { weir: "#1565c0", road: "#6a1b9a", gate: "#c62828", pump: "#2e7d32" };
+function newStructure(kind, pts, n) {
+  const name = kind + (n + 1);
+  if (kind === "pump") return { name, kind, pts, on: null, off: null, q: 1, curve: null, radius: null };
+  if (kind === "gate") return { name, kind, pts, sill: null, opening: 1, opening_series: null, width: null, cc: null, cs: null, c: null, n: null };
+  if (kind === "road") return { name, kind, pts, crest_z: null, c: null, n: null, culvert: null };
+  return { name, kind: "weir", pts, crest_z: null, c: null, n: null };
+}
 function renderStructures() {
   const c = S.cur.cfg;
   $("culvertList").innerHTML = c.culverts.map((q, i) => `<div class="card" data-kind="culverts" data-i="${i}">
@@ -324,10 +333,22 @@ function renderStructures() {
     <div class="head"><input value="${esc(b.name)}" data-f="name"><span><button class="small" data-act="move">Redraw</button> <button class="small" data-act="del">Remove</button></span></div>
     <div class="small muted">Breakline, ${b.pts.length} points, ${fmt(lineLen(b.pts) * unitM(), 0)} m long</div>
     <div class="grid2">${numIn("crest_z", b.crest_z, "Crest (m, empty = from the DEM)")}</div></div>`).join("");
+  $("structureList").innerHTML = (c.structures || []).map((s, i) => `<div class="card" data-kind="structures" data-i="${i}">
+    <div class="head"><input value="${esc(s.name)}" data-f="name"><span><button class="small" data-act="move">Redraw</button> <button class="small" data-act="del">Remove</button></span></div>
+    <div class="small muted">${esc(s.kind)}, ${s.pts.length} points, ${fmt(lineLen(s.pts) * unitM(), 0)} m</div>
+    <div class="grid2">
+      ${s.kind === "weir" || s.kind === "road" ? numIn("crest_z", s.crest_z, "Crest (m, empty = from the DEM)") + numIn("c", s.c, "Coefficient (empty = default)") : ""}
+      ${s.kind === "road" ? `<label>Culvert it crosses<input data-f="culvert" value="${esc(s.culvert || "")}" placeholder="culvert name, optional"></label>` : ""}
+      ${s.kind === "gate" ? numIn("sill", s.sill, "Sill (m, empty = the bed)") + numIn("opening", s.opening, "Opening (m)") + numIn("width", s.width, "Width (m, empty = the line)") : ""}
+      ${s.kind === "pump" ? numIn("on", s.on, "Switches on at (m)") + numIn("off", s.off, "Switches off at (m)") + numIn("q", s.q, "Flow (m3/s)") + numIn("radius", s.radius, "Radius (m)") : ""}
+    </div>
+    ${s.kind === "gate" ? `<details><summary class="small">Or an opening series (hour, m per line)</summary><textarea data-f="opening_series" rows="3">${esc(s.opening_series ? seriesText(s.opening_series) : "")}</textarea></details>` : ""}
+    ${s.kind === "pump" ? `<details><summary class="small">Or a lift curve (lift m, m3/s per line)</summary><textarea data-f="curve" rows="3">${esc(s.curve ? seriesText(s.curve) : "")}</textarea></details>` : ""}
+    </div>`).join("");
 }
 function lineLen(p) { let s = 0; for (let i = 1; i < p.length; i++) s += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return s; }
 function structChanged(kind, list) { S.cur.cfg[kind] = list; change({ [kind]: list }, true); renderStructures(); markSteps(); draw(); }
-for (const id of ["culvertList", "bridgeList", "breaklineList"]) {
+for (const id of ["culvertList", "bridgeList", "breaklineList", "structureList"]) {
   $(id).onclick = (ev) => {
     const card = ev.target.closest(".card"); const act = ev.target.dataset.act; if (!card || !act) return;
     const kind = card.dataset.kind, i = +card.dataset.i;
@@ -337,41 +358,70 @@ for (const id of ["culvertList", "bridgeList", "breaklineList"]) {
   $(id).onchange = (ev) => {
     const card = ev.target.closest(".card"); const f = ev.target.dataset.f; if (!card || !f) return;
     const kind = card.dataset.kind, i = +card.dataset.i; const l = S.cur.cfg[kind].slice();
-    let v = ev.target.value; if (ev.target.type === "number") v = v === "" ? null : +v;
+    let v = ev.target.value;
+    if (f === "opening_series" || f === "curve") {
+      try { v = v.trim() ? parseSeries(v) : null; }
+      catch (e) { fail(e); return; }
+    } else if (ev.target.type === "number") v = v === "" ? null : +v;
+    else if (f === "culvert") v = v.trim() || null;
     if (f === "blocked_pct") l[i] = { ...l[i], blocked: v ? v / 100 : 0 };
     else l[i] = { ...l[i], [f]: v };
     if (f === "shape" && v === "pipe") l[i].span = l[i].rise;
     structChanged(kind, l);
   };
 }
-function startLine(kind, i) {
-  S.line = { kind, i, pts: [] };
+function startLine(kind, i, structKind) {
+  const resolved = kind === "structures" ? (structKind || S.cur.cfg.structures[i].kind) : null;
+  const poly = kind === "breaklines" || (resolved && resolved !== "pump");
+  S.line = { kind, i, pts: [], poly, structKind: resolved };
   setTool("line", kind === "culverts" ? "Click the culvert's upstream end, then its downstream end" :
     kind === "bridges" ? "Click one end of the bridge's upstream deck edge, then the other" :
+    resolved === "pump" ? "Click the pump's intake, then its outlet" :
+    resolved ? "Click along the line; double-click or press Enter to finish" :
     "Click along the top of the fill; double-click or press Enter to finish");
 }
-function finishBreakline() {
-  const L = S.line; if (!L || L.kind !== "breaklines") return;
-  if (L.pts.length < 2) { toast("A breakline needs two points or more"); return; }
-  const l = (S.cur.cfg.breaklines || []).slice();
-  if (L.i < 0) l.push({ name: "breakline" + (l.length + 1), pts: L.pts, crest_z: null });
+function finishPoly() {
+  const L = S.line; if (!L || !L.poly) return;
+  if (L.pts.length < 2) { toast("The line needs two points or more"); return; }
+  if (L.kind === "breaklines") {
+    const l = (S.cur.cfg.breaklines || []).slice();
+    if (L.i < 0) l.push({ name: "breakline" + (l.length + 1), pts: L.pts, crest_z: null });
+    else l[L.i] = { ...l[L.i], pts: L.pts };
+    S.line = null; setTool(null); structChanged("breaklines", l);
+    return;
+  }
+  const l = (S.cur.cfg.structures || []).slice();
+  if (L.i < 0) l.push(newStructure(L.structKind, L.pts, l.length));
   else l[L.i] = { ...l[L.i], pts: L.pts };
-  S.line = null; setTool(null); structChanged("breaklines", l);
+  S.line = null; setTool(null); structChanged("structures", l);
 }
 $("addBreakline").onclick = () => startLine("breaklines", -1);
-document.addEventListener("keydown", (e) => { if (e.key === "Enter" && S.line && S.line.kind === "breaklines") finishBreakline(); });
+$("addWeir").onclick = () => startLine("structures", -1, "weir");
+$("addRoad").onclick = () => startLine("structures", -1, "road");
+$("addGate").onclick = () => startLine("structures", -1, "gate");
+$("addPump").onclick = () => startLine("structures", -1, "pump");
+document.addEventListener("keydown", (e) => { if (e.key === "Enter" && S.line && S.line.poly) finishPoly(); });
 $("addCulvert").onclick = () => startLine("culverts", -1);
 $("addBridge").onclick = () => startLine("bridges", -1);
 function lineClick(w) {
   const L = S.line;
-  if (L.kind === "breaklines") {   // a double-click's second click lands on the same spot
+  if (L.poly) {   // a double-click's second click lands on the same spot
     const last = L.pts[L.pts.length - 1];
     if (!last || Math.hypot(w[0] - last[0], w[1] - last[1]) * S.view.s > 3) L.pts.push(w);
     draw(); return;
   }
   L.pts.push(w); draw();
   if (L.pts.length < 2) return;
-  const [a, b] = L.pts; const l = S.cur.cfg[L.kind].slice();
+  const [a, b] = L.pts;
+  if (L.kind === "structures") {
+    const l = (S.cur.cfg.structures || []).slice();
+    const pts = [[a[0], a[1]], [b[0], b[1]]];
+    if (L.i < 0) l.push(newStructure("pump", pts, l.length));
+    else l[L.i] = { ...l[L.i], pts };
+    S.line = null; setTool(null); structChanged("structures", l);
+    return;
+  }
+  const l = S.cur.cfg[L.kind].slice();
   const geo = { x1: a[0], y1: a[1], x2: b[0], y2: b[1] };
   if (L.i < 0) l.push(L.kind === "culverts" ? { name: "culvert" + (l.length + 1), shape: "pipe", span: 1.2, rise: 1.2, barrels: 1, inv_up: null, inv_dn: null, n: null, inlet: "", blocked: 0, block_method: "area", ...geo }
                                             : { name: "bridge" + (l.length + 1), deck_top: null, low_chord: null, piers: 0, pier_width: null, ...geo });
@@ -469,7 +519,7 @@ function fillLosses() {
   $("lossOn").disabled = level === 0;
   $("lossOn").checked = !!q; $("lossBox").hidden = !q;
   $("lossNote").textContent = level === 0 ? "This copy of Boann has no losses (Boann 11.2.0 or newer)." :
-    (q ? "" : "Off: all rain runs off.");
+    (q ? "" : "Off: all rain runs off. Losses run on acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv except ponded water soaking in. Not on subfv.");
   if (!q) return;
   $("lossMethod").value = q.method; $("lossCn").value = q.cn ?? 75; $("lossCnLc").checked = !!q.cn_landcover;
   $("lossHsg").value = q.hsg || "C"; $("lossTexture").value = q.texture || "loam";
@@ -687,8 +737,9 @@ function draw() {
   c.culverts.forEach((q) => structLine(q, "#00897b", q.name, true));
   c.bridges.forEach((b) => structLine(b, "#6d4c41", b.name, false));
   (c.breaklines || []).forEach((b) => polyLine(b.pts, "#ef6c00", b.name));
-  if (S.line && S.line.kind === "breaklines" && S.line.pts.length) polyLine(S.line.pts, "#ef6c00", "");
-  else if (S.line && S.line.pts.length === 1) marker(S.line.pts[0][0], S.line.pts[0][1], "#00897b", "", "dot");
+  (c.structures || []).forEach((s) => polyLine(s.pts, STRUCT_COL[s.kind] || "#455a64", s.name));
+  if (S.line && S.line.poly && S.line.pts.length) polyLine(S.line.pts, S.line.kind === "breaklines" ? "#ef6c00" : (STRUCT_COL[S.line.structKind] || "#455a64"), "");
+  else if (S.line && S.line.pts.length === 1) marker(S.line.pts[0][0], S.line.pts[0][1], S.line.structKind ? (STRUCT_COL[S.line.structKind] || "#00897b") : "#00897b", "", "dot");
   if (c.watershed && S.step === "area") marker(c.watershed.outlet[0], c.watershed.outlet[1], "#6200ea", "outlet", "dot");
   if (S.probe) marker(S.probe[0], S.probe[1], "#000", "", "cross");
   // scale bar
@@ -771,7 +822,7 @@ cv.addEventListener("mouseup", async (e) => {
         return `<div>${esc(o.title)}: ${v2 == null ? "dry" : (typeof v2 === "number" ? fmt(v2, 2) : esc(v2)) + " " + esc(u2)}</div>`; }).join("");
   }
 });
-cv.addEventListener("dblclick", (e) => { if (S.line && S.line.kind === "breaklines") { e.preventDefault(); finishBreakline(); } });
+cv.addEventListener("dblclick", (e) => { if (S.line && S.line.poly) { e.preventDefault(); finishPoly(); } });
 cv.addEventListener("wheel", (e) => { if (!S.view) return; e.preventDefault(); zoomAt(evPos(e), e.deltaY < 0 ? 1.25 : 0.8); }, { passive: false });
 function zoomAt(p, f) { const w = s2w(...p); S.view.s *= f; const w2 = s2w(...p); S.view.x += w[0] - w2[0]; S.view.y += w[1] - w2[1]; draw(); }
 $("zoomIn").onclick = () => { if (S.view) { const r = cv.getBoundingClientRect(); zoomAt([r.width / 2, r.height / 2], 1.5); } };

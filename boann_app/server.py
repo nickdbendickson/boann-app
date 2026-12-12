@@ -86,9 +86,12 @@ class App(object):
     def study_json(self, sid):
         s = self.study(sid)
         run = self.runs.get(sid)
-        return {"id": sid, "cfg": s.cfg, "dem": self.dem_info(s), "solver": s.solver,
-                "cell": s.cell if s.cfg.get("dem") and not (self.dem_info(s) or {}).get("error")
-                else None,
+        dem = self.dem_info(s)
+        ok = bool(s.cfg.get("dem")) and not (dem or {}).get("error")
+        return {"id": sid, "cfg": s.cfg, "dem": dem, "solver": s.solver,
+                "cell": s.cell if ok else None,
+                "dem_cell": s.dem_cell if ok else None,
+                "subgrid_r": s.subgrid_r if ok else None,
                 "presets": PRESETS, "nlcd": {str(k): v for k, v in fetch.NLCD.items()},
                 "running": bool(run and run.state in ("running", "starting",
                                                                           "cancelling"))}
@@ -418,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             raise StudyError(str(e))
         old = dict(s.cfg)
         s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
-                  "culverts": [], "bridges": [],
+                  "culverts": [], "bridges": [], "structures": [],
                   "dem_source": "USGS 3DEP ({:g} m), {:.5f}, {:.5f}, {:g} km square, "
                                 "downloaded {}".format(cell, lat, lon, size_km,
                                                        time.strftime("%Y-%m-%d"))})
@@ -481,7 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, a_json(self.app, sid))
         old = dict(s.cfg)
         s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
-                  "culverts": [], "bridges": [], "dem_source": None})
+                  "culverts": [], "bridges": [], "structures": [], "dem_source": None})
         try:
             s.source_dem()                          # read (and cache) it now: refuse a bad file
         except (raster.RasterError, StudyError, OSError) as e:
