@@ -511,6 +511,32 @@ class StudyTests(unittest.TestCase):
                                   "pts": [[600010.0, 5200020.0], [600010.0, 5200060.0]]}]})
         self.assertFalse(any("never reaches the solver" in t
                              for t in checks.blocking(checks.run_checks(s)[0])))
+        # a short diagonal deck separates two cell centres, which is how Boann places a bridge,
+        # while both ends round to one corner (the breakline staircase would miss it)
+        deck = [[600042.0, 5200027.0], [600044.0, 5200031.0]]
+        self.assertTrue(s.crosses_bridge_face(deck))
+        self.assertFalse(s.crosses_placement_face(deck))
+        s.update({"structures": [], "bridges": [{
+            "name": "diag", "x1": deck[0][0], "y1": deck[0][1],
+            "x2": deck[1][0], "y2": deck[1][1], "deck_top": 412.0, "low_chord": 410.0}]})
+        self.assertFalse(any("Bridge diag" in t for t in checks.blocking(checks.run_checks(s)[0])))
+        # a line whose only faces are between no-data cells still stops the solver
+        g = raster.read_asc(self.dem)
+        g.z[:, 20:24] = np.nan
+        hole = os.path.join(self.tmp, "holes.asc")
+        raster.write_asc(hole, g)
+        shutil.copy(os.path.splitext(self.dem)[0] + ".prj", os.path.splitext(hole)[0] + ".prj")
+        xh = g.xll + 21.5 * g.dx
+        s = self.study(dem=hole, solver="subfv", structures=[{
+            "name": "gap", "kind": "weir", "crest_z": 500.0,
+            "pts": [[xh, g.yll + 40 * g.dx], [xh, g.yll + 80 * g.dx]]}])
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("gap" in t and "ground" in t for t in stop), stop)
+        xv = g.xll + 50.5 * g.dx
+        s.update({"structures": [{"name": "ok", "kind": "weir", "crest_z": 500.0,
+                                  "pts": [[xv, g.yll + 40 * g.dx], [xv, g.yll + 80 * g.dx]]}]})
+        self.assertFalse(any("never reaches the solver" in t
+                             for t in checks.blocking(checks.run_checks(s)[0])))
         # NIT's default factor is 4 on the 4 m valley, so a 2 m culvert shares a solver cell
         x0, y0 = self.src
         s = self.study(solver="nit", culverts=[{

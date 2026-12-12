@@ -379,16 +379,37 @@ class Study(object):
             return NIT_SUBGRID_R
         return None
 
-    def placement_grid(self):
-        """(xll, ytop, dx, nx, ny) in metres of the grid those features are placed on.
-        Matches the coarse grid of sub-grid FV and NIT (pad up to a whole factor, north edge
-        kept). For every other solver it is the written DEM."""
+    def _placed(self):
+        """The solver grid features are placed on, and which coarse cells hold any ground.
+        A coarse cell is valid when any of its fine cells is, as sub-grid FV and NIT do.
+        Cached for this study's settings: the check asks once per feature."""
+        key = (self.solver, self.cfg.get("dem"), self.cfg.get("cell"), self.cfg.get("preset"),
+               self.cfg.get("z_units"),
+               tuple(self.cfg["area"]) if self.cfg.get("area") else None)
+        if getattr(self, "_placed_key", None) == key:
+            return self._placed_val
         g = self.model_dem()
         r = self.placement_r or 1
         nxp = ((g.nx + r - 1) // r) * r
         nyp = ((g.ny + r - 1) // r) * r
+        fine = np.zeros((nyp, nxp), dtype=bool)
+        fine[:g.ny, :g.nx] = np.isfinite(g.z)
+        nyc, nxc = nyp // r, nxp // r
+        valid = fine.reshape(nyc, r, nxc, r).any(axis=(1, 3))
         ytop = g.yll + g.ny * g.dx
-        return g.xll, ytop, g.dx * r, nxp // r, nyp // r
+        self._placed_key = key
+        self._placed_val = ((g.xll, ytop, g.dx * r, nxc, nyc), valid)
+        return self._placed_val
+
+    def placement_grid(self):
+        """(xll, ytop, dx, nx, ny) in metres of the grid those features are placed on.
+        Matches the coarse grid of sub-grid FV and NIT (pad up to a whole factor, north edge
+        kept). For every other solver it is the written DEM."""
+        return self._placed()[0]
+
+    def placement_valid(self):
+        """Coarse-cell mask: True where the solver cell has any ground."""
+        return self._placed()[1]
 
     def placement_cell(self, x, y, frame=None):
         """(row, col) of a study point on that grid. (x, y) are in the DEM's coordinates.
@@ -397,12 +418,27 @@ class Study(object):
         xm, ym = float(x) * self.k, float(y) * self.k
         return (int(math.floor((ytop - ym) / dx)), int(math.floor((xm - xll) / dx)))
 
-    def crosses_placement_face(self, pts, frame=None):
-        """Whether a polyline snaps to a face between two solver cells, the same border rule
-        as Boann's breakline snap. A line that stays inside one cell does not."""
+    def crosses_placement_face(self, pts, frame=None, valid=None):
+        """Whether a weir, road, gate or breakline snaps to a face between two solver cells
+        that both have ground. The walk is Boann's breakline snap; a face on no-data is not
+        counted, because the solver drops it and then aborts (or, for a breakline, leaves the
+        line out) when none remain."""
         xll, ytop, dx, nx, ny = frame or self.placement_grid()
+        if valid is None:
+            valid = self.placement_valid()
         xy = [(float(x) * self.k, float(y) * self.k) for x, y in pts]
-        return _crosses_cell_face(xy, nx, ny, dx, xll, ytop)
+        return _crosses_cell_face(xy, nx, ny, dx, xll, ytop, valid)
+
+    def crosses_bridge_face(self, pts, frame=None, valid=None):
+        """Whether a bridge deck crosses a face between two solver cells that both have ground.
+        Boann's bridge test is not the breakline staircase: a face counts when its two cell
+        centres lie on opposite sides of the deck line and the face midpoint falls on the
+        segment. A diagonal can do that while both ends round to one corner."""
+        xll, ytop, dx, nx, ny = frame or self.placement_grid()
+        if valid is None:
+            valid = self.placement_valid()
+        xy = [(float(x) * self.k, float(y) * self.k) for x, y in (pts[0], pts[-1])]
+        return _bridge_face(xy, nx, ny, dx, xll, ytop, valid)
 
     @property
     def k(self):
@@ -966,9 +1002,21 @@ def _line_length(pts):
     return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
 
 
-def _crosses_cell_face(xy, nx, ny, dx, xll, ytop):
-    """True when the polyline's staircase includes a face between two cells. The walk and the
-    border rule are Boann's breakline.snap: edges on the grid border are domain edges, not faces."""
+def _cells_hold(valid, a, b):
+    """Both cells of a face have ground. valid is None when the caller has not loaded it."""
+    if valid is None:
+        return True
+    (r0, c0), (r1, c1) = a, b
+    ny, nx = valid.shape
+    if not (0 <= r0 < ny and 0 <= c0 < nx and 0 <= r1 < ny and 0 <= c1 < nx):
+        return False
+    return bool(valid[r0, c0] and valid[r1, c1])
+
+
+def _crosses_cell_face(xy, nx, ny, dx, xll, ytop, valid=None):
+    """True when the polyline's staircase includes a face between two cells that both have
+    ground. The walk and the border rule are Boann's breakline.snap: edges on the grid border
+    are domain edges, not faces."""
     if len(xy) < 2 or nx < 1 or ny < 1 or dx <= 0:
         return False
     corners = [(int(round((x - xll) / dx)), int(round((ytop - y) / dx))) for x, y in xy]
@@ -994,12 +1042,61 @@ def _crosses_cell_face(xy, nx, ny, dx, xll, ytop):
     for (i0, j0), (i1, j1) in zip(path[:-1], path[1:]):
         if i0 == i1:
             r, c = min(j0, j1), i0
-            if 0 <= r < ny and 0 < c < nx:
-                return True
+            pair = ((r, c - 1), (r, c)) if 0 <= r < ny and 0 < c < nx else None
         else:
             r, c = j0, min(i0, i1)
-            if 0 < r < ny and 0 <= c < nx:
-                return True
+            pair = ((r - 1, c), (r, c)) if 0 < r < ny and 0 <= c < nx else None
+        if pair is not None and _cells_hold(valid, *pair):
+            return True
+    return False
+
+
+def _bridge_face(xy, nx, ny, dx, xll, ytop, valid):
+    """True when a two-point deck crosses a face whose cells both have ground. This is Boann's
+    bridge_faces plus the valid-cell filter: centres on opposite sides of the line, and the
+    face midpoint projects onto the segment."""
+    (x1, y1), (x2, y2) = xy
+    length = math.hypot(x2 - x1, y2 - y1)
+    if length <= 0 or nx < 2 or ny < 2 or dx <= 0:
+        return False
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+
+    def cell_of(x, y):
+        return (int(math.floor((ytop - y) / dx)), int(math.floor((x - xll) / dx)))
+
+    def x_centre(i):
+        return xll + (i + 0.5) * dx
+
+    def y_centre(j):
+        return ytop - (j + 0.5) * dx
+
+    j0, i0 = cell_of(min(x1, x2) - dx, max(y1, y2) + dx)
+    j1, i1 = cell_of(max(x1, x2) + dx, min(y1, y2) - dx)
+    j0, i0 = max(j0, 0), max(i0, 0)
+    j1, i1 = min(j1, ny - 1), min(i1, nx - 1)
+    if j1 < j0 or i1 < i0:
+        return False
+
+    def side(j, i):
+        return (x_centre(i) - x1) * uy - (y_centre(j) - y1) * ux
+
+    def along(xm, ym):
+        return (xm - x1) * ux + (ym - y1) * uy
+
+    for j in range(j0, j1 + 1):
+        for i in range(i0, i1 + 1):
+            if i + 1 < nx:
+                sa, sb = side(j, i), side(j, i + 1)
+                if (sa > 0.0) != (sb > 0.0):
+                    t = along(xll + (i + 1) * dx, y_centre(j))
+                    if 0.0 <= t <= length and _cells_hold(valid, (j, i), (j, i + 1)):
+                        return True
+            if j + 1 < ny:
+                sa, sb = side(j, i), side(j + 1, i)
+                if (sa > 0.0) != (sb > 0.0):
+                    t = along(x_centre(i), ytop - (j + 1) * dx)
+                    if 0.0 <= t <= length and _cells_hold(valid, (j, i), (j + 1, i)):
+                        return True
     return False
 
 

@@ -459,9 +459,11 @@ def _coarse_placement(study, xmin, ymin, xmax, ymax):
     """Stops for features sub-grid FV and NIT would drop or abort on.
 
     Both engines place culverts, pumps, bridges and lines on the coarse solver grid. A culvert
-    or pump whose ends share one coarse cell is left out of the run. A weir, gate, road,
-    breakline or bridge that crosses no face between two coarse cells never reaches the solver
-    (a structure or bridge aborts the run; a breakline is left out)."""
+    or pump whose ends share one coarse cell is left out of the run. A weir, road, gate or
+    breakline is snapped to cell corners and kept only on faces whose two cells have ground.
+    A bridge is kept when the deck separates two cell centres and the face midpoint lies on
+    the segment, again only where both cells have ground. Anything else aborts the run, or,
+    for a breakline, leaves the line out."""
     c = study.cfg
 
     def inside(x, y):
@@ -480,13 +482,13 @@ def _coarse_placement(study, xmin, ymin, xmax, ymax):
     for b in c.get("breaklines") or []:
         if any(inside(x, y) for x, y in b["pts"]):
             faces.append(("breakline", b["name"], b["pts"]))
-    for b in c.get("bridges") or []:
-        if inside(b["x1"], b["y1"]) and inside(b["x2"], b["y2"]):
-            faces.append(("bridge", b["name"], [[b["x1"], b["y1"]], [b["x2"], b["y2"]]]))
-    if not culverts and not pumps and not faces:
+    bridges = [b for b in c.get("bridges") or []
+               if inside(b["x1"], b["y1"]) and inside(b["x2"], b["y2"])]
+    if not culverts and not pumps and not faces and not bridges:
         return []
     try:
         frame = study.placement_grid()
+        valid = study.placement_valid()
     except (StudyError, raster.RasterError, OSError) as e:
         return [("stop", str(e))]
     _xll, _ytop, dx, _nx, _ny = frame
@@ -504,14 +506,22 @@ def _coarse_placement(study, xmin, ymin, xmax, ymax):
             out.append(("stop", "Pump {}: its intake and outlet fall in one {:g} m {} cell, so "
                         "the run leaves it out. Place the ends in different solver cells, or "
                         "use a smaller cell size.".format(s["name"], dx, label)))
-    titles = {"breakline": "Breakline", "bridge": "Bridge"}
+    titles = {"breakline": "Breakline"}
     for kind, name, pts in faces:
-        if study.crosses_placement_face(pts, frame):
+        if study.crosses_placement_face(pts, frame, valid):
             continue
         title = titles.get(kind, kind.capitalize())
         out.append(("stop", "{} {}: the line does not cross a face between two {:g} m {} "
-                    "cells, so it never reaches the solver. Draw it further across the flow, "
-                    "or use a smaller cell size.".format(title, name, dx, label)))
+                    "cells that both have ground, so it never reaches the solver. Draw it "
+                    "further across the flow, or use a smaller cell size.".format(
+                        title, name, dx, label)))
+    for b in bridges:
+        pts = [[b["x1"], b["y1"]], [b["x2"], b["y2"]]]
+        if study.crosses_bridge_face(pts, frame, valid):
+            continue
+        out.append(("stop", "Bridge {}: its deck does not cross a face between two {:g} m {} "
+                    "cells that both have ground, so the run stops. Draw it across the "
+                    "opening, or use a smaller cell size.".format(b["name"], dx, label)))
     return out
 
 
