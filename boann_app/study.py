@@ -114,6 +114,9 @@ QUADTREE_STRUCTURE_SOLVERS = ()
 # engine_subfv.MAX_R: the kernel's per-cell scratch is r*r and stops above 8.
 # (tomldeck allows 1..16 because NIT does; this app never writes that for subfv.)
 SUBFV_MAX_R = 8
+# engine_nit.DEFAULT_R. The app does not write a subgrid factor for NIT, so Boann coarsens
+# the model DEM by this. Culverts, pumps and lines are placed on those coarse cells.
+NIT_SUBGRID_R = 4
 MESH_TOLS = (0.10, 0.25, 0.50)               # the choices the app offers (m)
 
 
@@ -365,6 +368,41 @@ class Study(object):
         if not r:
             return self.cell
         return self.cell / float(r)
+
+    @property
+    def placement_r(self):
+        """How many written-DEM cells Boann groups into one solver cell when it places
+        culverts, pumps and lines. None for solvers that place them on the written DEM."""
+        if self.solver == "subfv":
+            return self.subgrid_r or 1
+        if self.solver == "nit":
+            return NIT_SUBGRID_R
+        return None
+
+    def placement_grid(self):
+        """(xll, ytop, dx, nx, ny) in metres of the grid those features are placed on.
+        Matches the coarse grid of sub-grid FV and NIT (pad up to a whole factor, north edge
+        kept). For every other solver it is the written DEM."""
+        g = self.model_dem()
+        r = self.placement_r or 1
+        nxp = ((g.nx + r - 1) // r) * r
+        nyp = ((g.ny + r - 1) // r) * r
+        ytop = g.yll + g.ny * g.dx
+        return g.xll, ytop, g.dx * r, nxp // r, nyp // r
+
+    def placement_cell(self, x, y, frame=None):
+        """(row, col) of a study point on that grid. (x, y) are in the DEM's coordinates.
+        frame is a placement_grid() result, so a check does not rebuild the DEM per point."""
+        xll, ytop, dx, _nx, _ny = frame or self.placement_grid()
+        xm, ym = float(x) * self.k, float(y) * self.k
+        return (int(math.floor((ytop - ym) / dx)), int(math.floor((xm - xll) / dx)))
+
+    def crosses_placement_face(self, pts, frame=None):
+        """Whether a polyline snaps to a face between two solver cells, the same border rule
+        as Boann's breakline snap. A line that stays inside one cell does not."""
+        xll, ytop, dx, nx, ny = frame or self.placement_grid()
+        xy = [(float(x) * self.k, float(y) * self.k) for x, y in pts]
+        return _crosses_cell_face(xy, nx, ny, dx, xll, ytop)
 
     @property
     def k(self):
@@ -926,6 +964,43 @@ def _opt_num(q, key, what, lo=None, hi=None):
 
 def _line_length(pts):
     return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+def _crosses_cell_face(xy, nx, ny, dx, xll, ytop):
+    """True when the polyline's staircase includes a face between two cells. The walk and the
+    border rule are Boann's breakline.snap: edges on the grid border are domain edges, not faces."""
+    if len(xy) < 2 or nx < 1 or ny < 1 or dx <= 0:
+        return False
+    corners = [(int(round((x - xll) / dx)), int(round((ytop - y) / dx))) for x, y in xy]
+    path = [corners[0]]
+    for (i0, j0), (i1, j1) in zip(corners[:-1], corners[1:]):
+        i, j = i0, j0
+        di, dj = i1 - i0, j1 - j0
+        steps = 0
+        while (i, j) != (i1, j1):
+            steps += 1
+            if steps > nx + ny + abs(di) + abs(dj) + 4:
+                return False
+            cand = []
+            if i != i1:
+                cand.append((i + (1 if di > 0 else -1), j))
+            if j != j1:
+                cand.append((i, j + (1 if dj > 0 else -1)))
+            i, j = min(cand, key=lambda q: abs((q[0] - i0) * dj - (q[1] - j0) * di))
+            if len(path) > 1 and path[-2] == (i, j):
+                path.pop()
+            else:
+                path.append((i, j))
+    for (i0, j0), (i1, j1) in zip(path[:-1], path[1:]):
+        if i0 == i1:
+            r, c = min(j0, j1), i0
+            if 0 <= r < ny and 0 < c < nx:
+                return True
+        else:
+            r, c = j0, min(i0, i1)
+            if 0 < r < ny and 0 <= c < nx:
+                return True
+    return False
 
 
 def _structures(items):

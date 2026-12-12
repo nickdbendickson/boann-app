@@ -278,6 +278,8 @@ def run_checks(study):
                 out.append(("stop", "Bridge {}: an end is outside the study area.".format(
                     b["name"])))
                 break
+    if study.solver in ("subfv", "nit"):
+        out.extend(_coarse_placement(study, xmin, ymin, xmax, ymax))
     if c.get("culverts") and study.solver not in CULVERT_SOLVERS:
         out.append(("stop", "Culverts run on {}; this study uses {}. Pick another solver or "
                     "accuracy setting.".format(solver_phrase(CULVERT_SOLVERS), study.solver)))
@@ -450,6 +452,66 @@ def loss_checks(c, q, solver, src):
                     "gone."))
     if q["frozen"] and q["frozen_until"] is None:
         out.append(("ok", "Frozen ground ({}) for the whole run.".format(q["frozen"])))
+    return out
+
+
+def _coarse_placement(study, xmin, ymin, xmax, ymax):
+    """Stops for features sub-grid FV and NIT would drop or abort on.
+
+    Both engines place culverts, pumps, bridges and lines on the coarse solver grid. A culvert
+    or pump whose ends share one coarse cell is left out of the run. A weir, gate, road,
+    breakline or bridge that crosses no face between two coarse cells never reaches the solver
+    (a structure or bridge aborts the run; a breakline is left out)."""
+    c = study.cfg
+
+    def inside(x, y):
+        return xmin < x < xmax and ymin < y < ymax
+
+    culverts = [q for q in c.get("culverts") or []
+                if inside(q["x1"], q["y1"]) and inside(q["x2"], q["y2"])]
+    pumps, faces = [], []
+    for s in c.get("structures") or []:
+        pts = s["pts"]
+        if s["kind"] == "pump":
+            if inside(pts[0][0], pts[0][1]) and inside(pts[-1][0], pts[-1][1]):
+                pumps.append(s)
+        elif any(inside(x, y) for x, y in pts):
+            faces.append((s["kind"], s["name"], pts))
+    for b in c.get("breaklines") or []:
+        if any(inside(x, y) for x, y in b["pts"]):
+            faces.append(("breakline", b["name"], b["pts"]))
+    for b in c.get("bridges") or []:
+        if inside(b["x1"], b["y1"]) and inside(b["x2"], b["y2"]):
+            faces.append(("bridge", b["name"], [[b["x1"], b["y1"]], [b["x2"], b["y2"]]]))
+    if not culverts and not pumps and not faces:
+        return []
+    try:
+        frame = study.placement_grid()
+    except (StudyError, raster.RasterError, OSError) as e:
+        return [("stop", str(e))]
+    _xll, _ytop, dx, _nx, _ny = frame
+    label = "sub-grid FV" if study.solver == "subfv" else "NIT"
+    out = []
+    for q in culverts:
+        if study.placement_cell(q["x1"], q["y1"], frame) == study.placement_cell(
+                q["x2"], q["y2"], frame):
+            out.append(("stop", "Culvert {}: both ends fall in one {:g} m {} cell, so the run "
+                        "leaves it out. Draw it so the ends are in different solver cells, or "
+                        "use a smaller cell size.".format(q["name"], dx, label)))
+    for s in pumps:
+        a, b = s["pts"][0], s["pts"][-1]
+        if study.placement_cell(a[0], a[1], frame) == study.placement_cell(b[0], b[1], frame):
+            out.append(("stop", "Pump {}: its intake and outlet fall in one {:g} m {} cell, so "
+                        "the run leaves it out. Place the ends in different solver cells, or "
+                        "use a smaller cell size.".format(s["name"], dx, label)))
+    titles = {"breakline": "Breakline", "bridge": "Bridge"}
+    for kind, name, pts in faces:
+        if study.crosses_placement_face(pts, frame):
+            continue
+        title = titles.get(kind, kind.capitalize())
+        out.append(("stop", "{} {}: the line does not cross a face between two {:g} m {} "
+                    "cells, so it never reaches the solver. Draw it further across the flow, "
+                    "or use a smaller cell size.".format(title, name, dx, label)))
     return out
 
 

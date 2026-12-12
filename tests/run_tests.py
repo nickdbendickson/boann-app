@@ -467,6 +467,58 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(any(lv == "warn" and "factor" in t for lv, t in f), f)
         self.assertFalse(checks.blocking(f), f)
 
+    def test_subgrid_drops_a_crossing_inside_one_solver_cell(self):
+        """Sub-grid FV and NIT place culverts, pumps and lines on the coarse grid. A crossing
+        that only sits inside the study but shares one solver cell is stopped before the run."""
+        os.makedirs(os.path.join(self.tmp, "fine"))
+        dem, src = valley(os.path.join(self.tmp, "fine"), dx=2.0, ny=40, nx=40)
+        x0, y0 = src
+        # coarse cells are 10 m. These two ends are in column 0, row 4 of that grid
+        # (xll 600000, north edge 5200080); the third end is the next column.
+        short = (600002.0, 5200035.0)
+        short2 = (600004.0, 5200036.0)
+        far = (600015.0, 5200035.0)
+        culvert = {"name": "c1", "x1": short[0], "y1": short[1], "x2": short2[0], "y2": short2[1],
+                   "shape": "pipe", "rise": 1.0}
+        s = Study(os.path.join(self.tmp, "coarse"))
+        s.update({"dem": dem, "hours": 1.0, "solver": "subfv", "cell": 10.0,
+                  "inflows": [{"name": "q", "x": x0, "y": y0,
+                               "series": breach_series(20, 0.2, 1.0)}],
+                  "culverts": [culvert]})
+        self.assertEqual(s.placement_r, 5)
+        self.assertEqual(s.placement_cell(*short), s.placement_cell(*short2))
+        self.assertNotEqual(s.placement_cell(*short), s.placement_cell(*far))
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("leaves it out" in t and "c1" in t for t in stop), stop)
+        s.update({"culverts": [], "structures": [{
+            "name": "p", "kind": "pump", "on": 401.0, "q": 1.0,
+            "pts": [list(short), list(short2)]}]})
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("Pump p" in t and "leaves it out" in t for t in stop), stop)
+        s.update({"structures": [], "culverts": [{**culvert, "x2": far[0], "y2": far[1]}]})
+        self.assertFalse(any("leaves it out" in t for t in checks.blocking(checks.run_checks(s)[0])))
+        # the same short culvert is fine on fv: that solver does not coarsen
+        s.update({"solver": "fv", "cell": 2.0, "culverts": [culvert]})
+        self.assertFalse(any("leaves it out" in t for t in checks.blocking(checks.run_checks(s)[0])))
+        # a weir that snaps to one corner never reaches a coarse face; a long one does
+        s.update({"solver": "subfv", "cell": 10.0, "culverts": [],
+                  "structures": [{"name": "w", "kind": "weir", "crest_z": 412.0,
+                                  "pts": [[600001.0, 5200035.0], [600002.0, 5200036.0]]}]})
+        self.assertFalse(s.crosses_placement_face(s.cfg["structures"][0]["pts"]))
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("never reaches the solver" in t and "Weir" in t for t in stop), stop)
+        s.update({"structures": [{"name": "w", "kind": "weir", "crest_z": 412.0,
+                                  "pts": [[600010.0, 5200020.0], [600010.0, 5200060.0]]}]})
+        self.assertFalse(any("never reaches the solver" in t
+                             for t in checks.blocking(checks.run_checks(s)[0])))
+        # NIT's default factor is 4 on the 4 m valley, so a 2 m culvert shares a solver cell
+        x0, y0 = self.src
+        s = self.study(solver="nit", culverts=[{
+            "name": "short", "x1": x0 + 100, "y1": y0,
+            "x2": x0 + 102, "y2": y0, "shape": "pipe", "rise": 1.0}])
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("leaves it out" in t and "NIT" in t for t in stop), stop)
+
     def test_structures_written(self):
         x0, y0 = self.src
         s = self.study(
