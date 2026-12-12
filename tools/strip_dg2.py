@@ -1,8 +1,8 @@
 """Take the DG2 solver out of a copy of vendored Boann, for public builds.
 
-The DG2 solver in Boann (engine_dg2.py, kernels_dg2.metal, cpu_kernels_dg2.cpp) still carries
-code derived from a GPL program. Until its clean-room rewrite lands, public bundles and plugin
-zips leave it out:
+Up to Boann 11 its DG2 solver (engine_dg2.py, kernels_dg2.metal, cpu_kernels_dg2.cpp) used a
+reconstruction that had to be rewritten clean-room; Boann 12.0.0 did that rewrite, so the DG2
+in this copy is the clean-room one. Public builds still leave DG2 out until that is signed off:
 
     python tools/build_bundle.py --no-dg2
     python tools/build_qgis_plugin.py --no-dg2
@@ -15,7 +15,9 @@ import sys
 
 DG2_FILES = ("engine_dg2.py", "kernels_dg2.metal", "cpu_kernels_dg2.cpp")
 NOTE = ("This copy of Boann was built without the DG2 solver (public build). The other solvers\n"
-        "(acc, fv, fv2, nit) are complete. DG2 returns when its clean-room rewrite is done.\n")
+        "(acc, fv, fv2, nit) are complete. Up to Boann 11 the DG2 solver used a reconstruction\n"
+        "that had to be rewritten clean-room; Boann 12.0.0 did that rewrite. Public builds still\n"
+        "leave DG2 out until that is signed off.\n")
 
 
 def strip(boann_root):

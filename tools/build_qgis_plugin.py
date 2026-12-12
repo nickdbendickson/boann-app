@@ -26,7 +26,8 @@ def main(argv=None):
     ap.add_argument("--prebuilt", nargs="*", default=[],
                     help="folders each holding <platform>/ kernel folders to ship")
     ap.add_argument("--no-dg2", action="store_true",
-                    help="leave the DG2 solver out (public builds; see tools/strip_dg2.py)")
+                    help="leave the DG2 solver out until the Boann 12.0.0 clean-room rewrite is "
+                         "signed off (public builds; see tools/strip_dg2.py)")
     a = ap.parse_args(argv)
     out = os.path.abspath(a.out)
     stage = os.path.join(out, "qgis-stage")

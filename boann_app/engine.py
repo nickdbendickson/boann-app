@@ -53,8 +53,9 @@ def _hydro_dir():
 
 
 def solvers():
-    """The solvers this copy of Boann has. Public builds leave DG2 out (tools/strip_dg2.py)
-    until its clean-room rewrite is done."""
+    """The solvers this copy of Boann has. Up to Boann 11 the DG2 solver used a reconstruction
+    that had to be rewritten clean-room; Boann 12.0.0 did that rewrite. Public builds still
+    leave DG2 out (tools/strip_dg2.py) until that is signed off."""
     try:
         hydro = _hydro_dir()
     except Exception:
