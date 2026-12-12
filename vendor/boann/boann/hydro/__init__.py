@@ -1,11 +1,12 @@
 """Boann flood engine: local-inertial (ACC), shock-capturing finite-volume (FV1/FV2/DG2) and sub-grid
 solvers as Metal / OpenCL compute kernels, with a CPU build of the same kernels. See README.md.
 
-    from .metalflood import run_par
+    from boann.hydro import run_par, run_par_fv, run_par_nit, available
     stats = run_par("run.par", backend="auto")      # stats dict: steps, volumes, wall time
 
 Boann has its own version (version.BOANN_VERSION, recorded in the Runner's run manifest) and a
-standalone command line that needs no QGIS: `python boann.py run DECK.par --solver fv2` (cli.py).
+standalone command line that needs no QGIS: `python boann.py run DECK.par --solver fv2` (cli.py),
+or the installed `boann` console script / `python -m boann.hydro`.
 Nothing in this folder imports from outside it; what a host plugin lends comes in through host.py.
 
 This is the one copy (DamSafety_Core/boann/hydro since Core 1.7.0; it was the Runner's
@@ -17,7 +18,23 @@ from .engine_acc9 import NAME, VERSION, EngineError, Cancelled, run_par  # noqa:
 from .engine_fv import NAME as FV_NAME, VERSION as FV_VERSION, run_par as run_par_fv  # noqa: F401
 from .engine_fv2 import NAME as FV2_NAME, VERSION as FV2_VERSION, run_par as run_par_fv2  # noqa: F401,E501
 from .engine_dg2 import NAME as DG2_NAME, VERSION as DG2_VERSION, run_par as run_par_dg2  # noqa: F401,E501
+from .engine_nit import NAME as NIT_NAME, VERSION as NIT_VERSION, run_par as run_par_nit  # noqa: F401,E501
+from .engine_subfv import NAME as SUBFV_NAME, VERSION as SUBFV_VERSION, run_par as run_par_subfv  # noqa: F401,E501
+from .engine_accq import NAME as ACCQ_NAME, VERSION as ACCQ_VERSION, run_par as run_par_accq  # noqa: F401,E501
+from .engine_fvq import NAME as FVQ_NAME, VERSION as FVQ_VERSION, run_par as run_par_fvq  # noqa: F401,E501
 from .backends import BackendError, metal_available, find_compiler, prebuilt_available  # noqa: F401
+
+__all__ = [
+    "BOANN_VERSION", "NAME", "VERSION", "EngineError", "Cancelled", "run_par",
+    "FV_NAME", "FV_VERSION", "run_par_fv",
+    "FV2_NAME", "FV2_VERSION", "run_par_fv2",
+    "DG2_NAME", "DG2_VERSION", "run_par_dg2",
+    "NIT_NAME", "NIT_VERSION", "run_par_nit",
+    "SUBFV_NAME", "SUBFV_VERSION", "run_par_subfv",
+    "ACCQ_NAME", "ACCQ_VERSION", "run_par_accq",
+    "FVQ_NAME", "FVQ_VERSION", "run_par_fvq",
+    "BackendError", "metal_available", "find_compiler", "prebuilt_available", "available",
+]
 
 
 def available():

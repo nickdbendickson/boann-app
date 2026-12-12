@@ -6,7 +6,7 @@ fully-resolved run yet still produces a fine-resolution inundation map.
 Integration model (so it consumes an ordinary Runner deck unchanged):
   - the deck DEM is treated as the FINE (LiDAR) grid;
   - a 'subgrid <r>' keyword in the .par sets the coarsening factor; the solver runs on a grid of
-    dx * r cells built from the fine DEM as sub-grid tables (kernels_subfv.metal / subfv_hllc_ref.py);
+    dx * r cells built from the fine DEM as sub-grid tables (kernels_subfv.metal);
   - every output raster is downscaled back to the deck's native (fine) resolution with
     subgrid.fine_depth, so Hazard / Screening read them exactly as from any other engine.
 
@@ -16,19 +16,25 @@ the GPU; volumes summed in float64 on the host.
 
 Run it alone:  python -m metalflood.engine_subfv run.par [-backend metal|cpu] [-v]"""
 import math
+import os
 import time
 
 import numpy as np
 
 from . import deckio as bl
 from . import backends as be
+from . import bc9
+from . import breakline as brk
+from . import bridge as brg
+from . import culvert as cv
+from . import structure as stc
 from . import subfv_backend as sb
 from . import subgrid as sg
 from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.2.0"
+VERSION = "0.4.0"   # 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
 G = bl.G
 NODATA = bl.NODATA
 DRY_M = bl.DRY_M
@@ -56,6 +62,7 @@ class Deck(mfe.Deck):
         if r < 1 or r > MAX_R:
             raise EngineError("subgrid r must be between 1 and {} (got {})".format(MAX_R, r))
         self.subgrid_r = r
+        self.wd = os.path.dirname(os.path.abspath(par_path))
 
 
 class Engine:
@@ -89,13 +96,58 @@ class Engine:
         # a coarse cell is active if any of its fine sub-cells is valid
         okc = vpad.reshape(nyc, r, nxc, r).any(axis=(1, 3))
         self.okc = okc
-        n_values = sum(len(s[1]) for s in d.series)
-        layout = sb.subfv_buffer_layout(nyc, nxc, len(d.src_cells), len(d.series), n_values, r)
+        zfx, nf2x, zfy, nf2y = sg.all_faces(t)
+        # culverts, pumps, bridges, breaklines and weirs / roads / gates on the coarse grid
+        self.notes = []
+        self._place(d, t, okc)
+        if self.crest:
+            # a breakline face is reconstructed on its crest: each sub-edge's sill is raised to it
+            # (FV1's Audusse crest reconstruction per sub-edge; the cells' bed source sees it too)
+            for (ax, f), zc in self.crest.items():
+                if (ax, f) in self.sface:
+                    continue                  # a weir / road / gate there wins (structure.py)
+                if ax == 0:
+                    rr, cc = divmod(f, nxc + 1)
+                    zfx[rr, cc, :] = np.maximum(zfx[rr, cc, :], zc)
+                else:
+                    rr, cc = divmod(f, nxc)
+                    zfy[rr, cc, :] = np.maximum(zfy[rr, cc, :], zc)
+        # gate openings (structure.py): one series each after the inflow series (heights)
+        self.series = list(d.series)
+        gate_series = {}
+        if self.structures is not None:
+            for s in self.structures.rows:
+                if s.kind == "gate":
+                    op = s.opening
+                    ts, vs = ((list(op.ts), list(op.vs)) if hasattr(op, "ts")
+                              else ([0.0], [float(op)]))
+                    gate_series[id(op)] = len(self.series)
+                    self.series.append(("gate " + s.name, ts, vs))
+        n_values = sum(len(s[1]) for s in self.series)
+        n_src = len(d.src_cells)
+        cpack = None
+        if self.culverts:
+            cpack = cv.kernel_pack(self.culverts, self.cgrid, self.culvert_settings, n_src + 1)
+        bblock, bbits = np.zeros(0), []
+        if self.bridges:
+            bblock, bbits = brg.kernel_pack(self.bridges, self.bridge_settings)
+        zblock, zbits, n_slaw = np.zeros(0), [], 0
+        if self.structures is not None and self.structures.faces:
+            zblock, zbits = stc.crest_pack(self.crest, self.structures, nxc,
+                                           lambda op: gate_series[id(op)])
+            n_slaw = len(self.structures.rows)
+        elif self.crest:
+            zblock, zbits = brk.kernel_pack(self.crest, nxc)
+        cblock = cpack[3] if cpack is not None else np.zeros(0)
+        side = bool(bbits or zbits)
+        layout = sb.subfv_buffer_layout(nyc, nxc, n_src, len(self.series), n_values, r,
+                                        n_culv_src=len(cpack[0]) if cpack is not None else 0,
+                                        n_cblock=cblock.size + bblock.size + zblock.size,
+                                        side=side)
         a = self.a = backend.allocate(layout)
         a["s"][:] = t.s.reshape(-1).astype(np.float32)
         a["nc2"][:] = (t.ncell ** 2).reshape(-1).astype(np.float32)
         a["ok"][:] = okc.reshape(-1).astype(np.uint8)
-        zfx, nf2x, zfy, nf2y = sg.all_faces(t)
         a["zfx"][:] = zfx.reshape(-1).astype(np.float32)
         a["nf2x"][:] = nf2x.reshape(-1).astype(np.float32)
         a["zfy"][:] = zfy.reshape(-1).astype(np.float32)
@@ -108,12 +160,33 @@ class Engine:
         v0 = (dxf * dxf) * h0p.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
         a["V"][:] = np.where(okc, v0, 0.0).reshape(-1).astype(np.float32)
         off = 0
-        for k, (_, ts, qs) in enumerate(d.series):
+        for k, (_, ts, qs) in enumerate(self.series):
             a["ser_off"][k] = off
             a["ser_t"][off:off + len(ts)] = ts
             a["ser_q"][off:off + len(ts)] = qs
             off += len(ts)
-        a["ser_off"][len(d.series)] = off
+        a["ser_off"][len(self.series)] = off
+        self.c_state = []
+        if cpack is not None:
+            cells, _kinds, _ci, block = cpack
+            cb = n_src + 1
+            a["s_cell"][cb - 1] = n_values                 # the culvert block's offset in ser_q
+            a["s_cell"][cb:cb + len(cells)] = cells
+            a["ser_q"][n_values:n_values + block.size] = block
+            ncell = nyc * nxc
+            for k in range(len(self.culverts)):
+                w = ncell + int(round(block[k * cv.BLOCK + 13])) - cb    # its first state word
+                a["src"][w + 4] = a["src"][w + 5] = -3.0e38
+                self.c_state.append(w)
+        b0 = n_values + cblock.size
+        if bblock.size:
+            a["ser_q"][b0:b0 + bblock.size] = bblock
+        z0 = b0 + bblock.size
+        if zblock.size:
+            a["ser_q"][z0:z0 + zblock.size] = zblock
+        okb = a["ok"]
+        for c, bit in bbits + zbits:                   # on the cell west / north of the face
+            okb[c] |= np.uint8(bit)
         # map each fine source cell to its coarse cell (several in one cell just accumulate)
         for i, (rr, cc, k) in enumerate(d.src_cells):
             a["s_cell"][i] = (rr // r) * nxc + (cc // r)
@@ -123,16 +196,89 @@ class Engine:
         p = self.p = sb.SubFVParams()
         p.nx, p.ny = nxc, nyc
         p.free_mask = sum(mfe._FREE_BITS[e] for e in d.free)
-        p.n_src, p.n_series = len(d.src_cells), len(d.series)
+        p.n_src, p.n_series = len(d.src_cells), len(self.series)
         p.r, p.m = r, r * r
         p.dx, p.dt0, p.alpha, p.g = dxc, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.wsub = dxf
+        p.n_culv = len(self.culverts)
+        if bbits:
+            p.n_bface, p.bbase = len(bbits), b0
+        if zblock.size:
+            p.n_zface = (zblock.size - n_slaw * stc.SBLK) // brk.BLOCK
+            p.zbase = z0
+        p.side = int(side)
         # first step's dt: still-water wave speed of the deepest cell
         h0c = self.depth2()
         h0max = float(h0c.max()) if h0c.size else 0.0
         w0 = math.sqrt(G * h0max) if h0max > DRY_M else math.sqrt(G * DRY_M)
         a["st"][S_WMAX] = np.float32(w0).view(np.uint32)
+
+    def _place(self, d, t, okc):
+        """Culverts, pumps, bridges, breaklines and face structures on the coarse grid (as NIT
+        places them): faces and patches are the coarse grid's, on its bed t.zbed (each cell's
+        lowest sub-cell); crests, road crests and culvert fill heights are read on the deck's own
+        (fine) DEM. A culvert or pump whose two ends share a coarse cell is left out with a note."""
+        nyc, nxc = t.ny, t.nx
+        ytop = d.yll + d.ny * d.dx
+        cg = self.cgrid = bc9.Grid(nxc, nyc, self.dxc, d.xll, ytop - nyc * self.dxc, okc)
+        fine = (d.grid, d.z)
+        zb = t.zbed
+        par, wd = d.par, d.wd
+
+        def path(key):
+            return os.path.join(wd, str(par[key]))
+
+        def has(key):
+            return key in par and par[key] is not True
+
+        self.culverts, self.culvert_settings = [], None
+        self.bridges, self.bridge_settings = [], None
+        self.structures, self.crest, self.sface = None, {}, set()
+        try:
+            if has("culvertfile"):
+                self.culvert_settings, links, notes = cv.load_coarse(
+                    path("culvertfile"), d.grid, d.z, cg, zb, par)
+                self.culverts += links
+                self.notes += notes
+            if getattr(d, "structures", None) is not None:
+                self.structures = stc.load(path("structurefile"), cg, zb, par, wd,
+                                           fine_grid=fine)
+                self.sface = set(self.structures.faces)
+                pumps, notes = stc.pump_links_coarse(self.structures, cg, zb)
+                self.notes += notes
+                if pumps and self.culvert_settings is None:
+                    self.culvert_settings = cv.Settings.from_par(par)
+                self.culverts += pumps
+                stc.crossings(self.structures, [lk.c.name for lk in self.culverts])
+            if getattr(d, "bridges", None):
+                self.bridge_settings, self.bridges = brg.load(path("bridgefile"), cg, zb, par,
+                                                              fine=fine)
+            if getattr(d, "crest", None):
+                # the deck's own load has checked the lines and their heights on the fine grid
+                # (fvdeck.Deck); here they are only snapped to the coarse faces
+                src = None
+                dem = par.get("breaklinedem")
+                if dem not in (None, True):
+                    src = brk.FineDEM(os.path.join(wd, str(dem)), bl._read_asc)
+                width = float(par.get("breakline_width", brk.WIDTH_DEFAULT))
+                self.crest = brk.place(brk.read_lines(path("breaklinefile")), cg, zb, src, width)
+        except (cv.CulvertError, stc.StructureError, brg.BridgeError, brk.BreaklineError) as e:
+            raise EngineError(str(e))
+        except OSError as e:
+            raise EngineError("cannot read a structure input: {}".format(e))
+
+    def culvert_state(self):
+        """[(Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max)] per culvert / pump, as the last
+        step left them."""
+        src = self.a["src"]
+        return [tuple(float(x) for x in src[w:w + cv.N_STATE]) for w in self.c_state]
+
+    def face_q(self):
+        """The coarse faces' discharges per metre, (ny, nx + 1) and (ny + 1, nx)."""
+        a, nyc, nxc = self.a, self.nyc, self.nxc
+        return (np.asarray(a["fxA"], np.float64).reshape(nyc, nxc + 1) / self.dxc,
+                np.asarray(a["fyA"], np.float64).reshape(nyc + 1, nxc) / self.dxc)
 
     def eta2(self):
         V = self.a["V"].reshape(self.nyc, self.nxc)
@@ -173,10 +319,9 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
     deck = Deck(par_path)
     mfe.refuse_rain(deck, "sub-grid FV")
     mfe.refuse_breach(deck, "sub-grid FV")
-    mfe.refuse_culverts(deck, "sub-grid FV")
-    mfe.refuse_bridges(deck, "sub-grid FV")
-    mfe.refuse_breaklines(deck, "sub-grid FV")
     mfe.refuse_levels(deck, "sub-grid FV")
+    mfe.rough.refuse(deck, "Boann sub-grid FV")
+    mfe.rough.refuse_visc(deck.par, "Boann sub-grid FV")
     try:
         bk = be.make_backend(backend, spec=sb.SUBFV_SPEC, log=say)
     except be.BackendError as e:
@@ -234,6 +379,20 @@ def _run(d, bk, progress, cancel, say):
     write_mass.last_err = 0.0
     write_mass.last_t = 0.0
 
+    for note in eng.notes:
+        say(note)
+    culvert_rows = []
+    struct_rows = []
+    struct_on = eng.structures is not None and bool(eng.structures.rows)
+
+    def write_rows(tt):
+        if eng.culverts:
+            culvert_rows.append([tt] + [v for c in eng.culvert_state() for v in c[:3]])
+        if struct_on:
+            qx, qy = eng.face_q()
+            struct_rows.append([tt, stc.face_flows(eng.structures, qx, qy, eng.dxc),
+                                [c[0] for c in eng.culvert_state()] if eng.culverts else []])
+
     try:
         while t < sim - 1e-6:
             if cancel and cancel():
@@ -261,6 +420,7 @@ def _run(d, bk, progress, cancel, say):
                 t = max(t, t_event)
             if t >= next_mass - 1e-6:
                 write_mass(t)
+                write_rows(t)
                 next_mass += massint
             now = time.time()
             if progress and now - last_prog > 2.0:
@@ -268,6 +428,7 @@ def _run(d, bk, progress, cancel, say):
                 last_prog = now
         if write_mass.last_t < t - 1e-6:
             write_mass(t)
+            write_rows(t)
         if next_snap is not None and t >= next_snap - 1e-9:
             bl._write_asc("{}-{:04d}.wd".format(root, snap_k), fine_depth_now(), xll, yll, dx)
     finally:
@@ -301,6 +462,26 @@ def _run(d, bk, progress, cancel, say):
              "fine_cells": nyf * nxf, "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "injected_m3": vin, "outflow_m3": vout,
              "final_volume_m3": vol, "mass_error_m3": vol - (vol0 + vin - vout), "clipped_m3": clip}
+    if eng.notes:
+        stats["notes"] = list(eng.notes)
+    if eng.culverts:
+        cv.write_series(root, eng.culverts, culvert_rows)
+        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
+    if eng.bridges:
+        stats["bridges"] = brg.summary(eng.bridges, eng.bridge_settings, say)
+    if struct_on:
+        stc.write_series(root, eng.structures, struct_rows, [lk.c.name for lk in eng.culverts])
+        peaks = [max([abs(rw[1][k]) for rw in struct_rows] or [0.0])
+                 for k in range(len(eng.structures.rows))]
+        stats["structures"] = stc.summary(eng.structures, peaks, say)
+    # breaklines: the crest faces on the coarse grid (their rise over the coarse cells' lowest
+    # sub-cells); breakline.load's warnings from the deck go into the run record, as on the other
+    # engines
+    bw = list(getattr(d, "breakline_warnings", None) or [])
+    if eng.crest or bw:
+        stats["breaklines"] = brk.summary(eng.crest, eng.t.zbed, eng.nxc, eng.dxc)
+        if bw:
+            stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     # where the time went (backends.Profile); timing only, no result depends on it
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     say("Boann, sub-grid FV ({}, {}): r={}, {} coarse cells ({}x fewer), {} steps, {:.2f} h in "

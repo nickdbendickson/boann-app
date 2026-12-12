@@ -20,13 +20,15 @@ from . import backends as be
 from . import breakline as brk
 from . import bridge as brg
 from . import culvert as cv
+from . import structure as stc
 from . import restart
+from . import roughness as rough
 from . import tracker
 from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.11.0"    # 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.15.0"    # 0.15.0 (Boann 14.7.0): the FV1 culverts run as two kernels, k_culv_rate (one thread per culvert, parallel) and k_culv_apply (one thread, deck order), instead of one serial loop inside k_begin_fv; bit for bit the old loop (CPU float64 / float32, every result grid byte-identical; Metal / OpenCL by the kit), no result moves. 0.14.0 (Boann 14.6.0): FV1 / DG2 ice cover and depth-varying n (k_ndep_fv / k_ndep_dg2), off by default. 0.13.0 (Boann 14.3.0): FV1 face structures (weirs, roads, gates; pumps; structure.py). 0.12.0 (Boann 14.0.0): the FREE edge holds a river at normal depth (ghost one cell out on the falling ground, floor capped by the bed fall; results move at FREE edges). 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV1's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.98.0): FV1 adds
                       # rain on the grid (new input; FV2/DG2 refuse it still). 0.2.0 (Runner 3.93.0):
                       # a face against NoData is a reflecting wall
@@ -66,6 +68,17 @@ class Engine:
         # water-level series (relative to zref) after the inflow and rain series (engine.py)
         wl_base = len(self.series)
         self.series += mfe.wl_series(d, self.zref)
+        # gate openings (structure.py): one series each after those (heights, not on the datum)
+        self.structures = getattr(d, "structures", None)
+        gate_series = {}
+        if self.structures is not None:
+            for s in self.structures.rows:
+                if s.kind == "gate":
+                    op = s.opening
+                    ts, vs = ((list(op.ts), list(op.vs)) if hasattr(op, "ts")
+                              else ([0.0], [float(op)]))
+                    gate_series[id(op)] = len(self.series)
+                    self.series.append(("gate " + s.name, ts, vs))
         n_values = sum(len(s[1]) for s in self.series)
         spec = getattr(backend, "spec", None)
         # each 2nd-order scheme needs its own layout: FV2 adds the previous-step state; DG2 stores
@@ -76,35 +89,43 @@ class Engine:
         lay = (be.dg2_buffer_layout if self.is_dg2 else
                be.fv2_buffer_layout if is_fv2 else be.fv_buffer_layout)
         n_wl = len(mfe.wl_faces(d))
-        # culverts (FV1 only): entries after the sources, the water-level faces and one header word
+        # culverts (FV1, FV2, DG2): entries after the sources, the water-level faces, one header word
         self.culverts = list(getattr(d, "culverts", []) or [])
         self.c_state = []
         cpack = None
         if self.culverts:
-            if self.scheme != "fv":
-                mfe.refuse_culverts(d, "FV2 / DG2")
             cpack = cv.kernel_pack(self.culverts, d.grid, d.culvert_settings,
                                    len(d.src_cells) + n_wl + 1, zshift=self.zref)
-        # bridges (FV1 only): their block after the culverts' in ser_q, levels on the zref datum
+        # bridges (FV1, FV2, DG2): their block after the culverts' in ser_q, levels on the zref datum
         self.bridges = list(getattr(d, "bridges", []) or [])
         bblock, bbits = np.zeros(0), []
         if self.bridges:
-            if self.scheme != "fv":
-                mfe.refuse_bridges(d, "FV2 / DG2")
             bblock, bbits = brg.kernel_pack(self.bridges, d.bridge_settings, zshift=self.zref)
-        # breaklines (FV1 only): their crest block after the bridges' in ser_q, on the zref datum
+        # breaklines (FV1, FV2, DG2): their crest block after the bridges' in ser_q, on the zref datum
         self.crest = dict(getattr(d, "crest", {}) or {})
         zblock, zbits = np.zeros(0), []
-        if self.crest:
-            if self.scheme != "fv":
-                mfe.refuse_breaklines(d, "FV2 / DG2")
+        n_slaw = 0
+        if self.structures is not None and self.structures.faces:
+            # weir / road / gate faces join the crest block, their law rows after it
+            zblock, zbits = stc.crest_pack(self.crest, self.structures, nx,
+                                           lambda op: gate_series[id(op)], zshift=self.zref)
+            n_slaw = len(self.structures.rows)
+        elif self.crest:
             zblock, zbits = brk.kernel_pack(self.crest, nx, zshift=self.zref)
         bblock = np.concatenate([bblock, zblock]) if zblock.size else bblock
         n_cb = cpack[3].size if cpack is not None else 0
-        # rainfall losses (losses.py): FV1 only, as rain is; n2 carries each cell's share
-        self.loss = (self.scheme == "fv" and d.rain is not None
+        # rainfall losses (losses.py): FV1, FV2 and DG2, as rain; n2 carries each cell's share
+        self.loss = (self.scheme in ("fv", "fv2", "dg2") and d.rain is not None
                      and getattr(d, "losses", None) is not None)
         kw = {"loss": True} if self.loss else {}
+        if is_fv2 and bblock.size:
+            kw["split"] = True     # FV2: the bridge / structure faces' + side surplus (hs)
+        # depth-varying n (roughness.py, Boann 14.6.0): five curve grids after n2's (k_ndep_*)
+        self.dn = getattr(d, "depth_n", None)
+        if self.dn is not None:
+            if self.scheme == "fv2":
+                rough.refuse(d, "Boann FV2")
+            kw["ndep"] = True
         if cpack is not None:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
                          n_culv_src=len(cpack[0]), n_cblock=n_cb + bblock.size, **kw)
@@ -117,7 +138,11 @@ class Engine:
         a["z"][:] = np.where(d.valid, d.z - self.zref, 0.0).ravel()
         a["n2"][:ny * nx] = (d.n ** 2).ravel()
         if self.loss:
-            a["n2"][ny * nx:] = 1.0
+            a["n2"][ny * nx:2 * ny * nx] = 1.0
+        ndep = 0
+        if self.dn is not None:
+            ndep = ny * nx * (2 if self.loss else 1)
+            a["n2"][ndep:ndep + 5 * ny * nx] = rough.kernel_grids(self.dn, ny * nx)
         if self.is_dg2:
             # DG2: the cell-average depth is modal coefficient 0; the slopes start at 0 (flat within
             # each cell), which is exact and well balanced for a lake at rest over a piecewise-
@@ -176,24 +201,28 @@ class Engine:
         p.n_src, p.n_series = len(d.src_cells), len(d.series)
         p.n_wl = len(mfe.wl_faces(d))
         p.n_culv = len(self.culverts)
+        p.ndep = ndep
         n_bf = len(bbits)
         if n_bf:
             p.n_bface, p.bbase = n_bf, b0
         if zblock.size:
-            p.n_zface, p.zbase = zblock.size // brk.BLOCK, b0 + n_bf * brg.BLOCK
+            p.n_zface = (zblock.size - n_slaw * stc.SBLK) // brk.BLOCK
+            p.zbase = b0 + n_bf * brg.BLOCK
         p.dx, p.dt0, p.alpha, p.g = d.dx, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
-        p.rain = int(d.rain is not None)          # FV1 rainfall (ACC-matched); FV2/DG2 refuse it
+        p.rain = int(d.rain is not None)          # FV1 / FV2 / DG2 rainfall (ACC-matched)
         self.rain_area = float(d.valid.sum()) * d.dx * d.dx
         self.gross_area = self.rain_area
         if self.loss:
-            p.rain = 2                            # rain x each cell's share (kernels_fv.metal)
+            p.rain = 2                            # rain x each cell's share (kernels_fv / _dg2)
         if self.is_dg2:
             # the DG2 slope limiter: on by default (float32 rest stability), the deck's
             # 'nolimitslopes' or an explicit limiter=False turns it off.
             lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
             p.fric2d = 1 if lim else 0
             self.limiter = bool(lim)
+            if getattr(d, "visc", None) is not None:
+                p.visc3d, p.visc2d = d.visc          # Boann 14.6.0 Wu eddy viscosity
         self.win = self._window_from(hgrid > 0)
 
     def culvert_state(self):
@@ -218,8 +247,22 @@ class Engine:
 
     def take_water(self, depth):
         """Take depth (m per cell, at most its water) off the grid, the discharges in proportion
-        (the velocity stays); returns what it took (the float32 grid's own difference)."""
+        (the velocity stays); returns what it took (the float32 grid's own difference). DG2: off
+        the element average, the depth slopes and every discharge mode keeping the share the
+        average keeps (the culvert inlet rule, Boann 14.4.0)."""
         a = self.a
+        if self.is_dg2:
+            old = np.array(a["Uh"][0::3], np.float64)
+            new = np.maximum(old - np.asarray(depth, np.float64).ravel(), 0.0).astype(np.float32)
+            keep = np.where(old > 0.0, new.astype(np.float64) / np.where(old > 0.0, old, 1.0), 0.0)
+            for name in ("Uh", "Uhu", "Uhv"):
+                for m in range(3):
+                    if name == "Uh" and m == 0:
+                        continue
+                    v = np.array(a[name][m::3], np.float64)
+                    a[name][m::3] = (v * keep).astype(np.float32)
+            a["Uh"][0::3] = new
+            return (old - new.astype(np.float64)).reshape(self.d.ny, self.d.nx)
         h = a["h"]
         old = np.array(h, np.float64)
         new = np.maximum(old - np.asarray(depth, np.float64).ravel(), 0.0).astype(h.dtype)
@@ -233,14 +276,18 @@ class Engine:
 
     def add_water(self, depth):
         """Put depth (m per cell) on the grid (return flow), the discharges as they are; returns
-        what it added (the float32 grid's own difference)."""
+        what it added (the float32 grid's own difference). DG2: into the element average only,
+        the slopes as they are (the culvert outlet rule)."""
         a = self.a
-        h = a["h"]
+        h = a["Uh"][0::3] if self.is_dg2 else a["h"]
         old = np.array(h, np.float64)
         add = np.where(self.d.valid.ravel(), np.maximum(np.asarray(depth, np.float64).ravel(),
                                                         0.0), 0.0)
-        new = (old + add).astype(h.dtype)
-        a["h"][:] = new
+        new = (old + add).astype(np.float32)
+        if self.is_dg2:
+            a["Uh"][0::3] = new
+        else:
+            a["h"][:] = new
         return (new.astype(np.float64) - old).reshape(self.d.ny, self.d.nx)
 
     def h2(self):
@@ -324,11 +371,8 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
 
     deck = Deck(par_path)
     deck.boann_par_path = os.path.abspath(par_path)     # for tracker.py's case keys
-    if int(order) >= 2:                    # FV1 adds rainfall (ACC-matched); FV2/DG2 do not yet
-        mfe.refuse_rain(deck, "FV2 / DG2")
-        mfe.refuse_culverts(deck, "FV2 / DG2")
-        mfe.refuse_bridges(deck, "FV2 / DG2")
-        mfe.refuse_breaklines(deck, "FV2 / DG2")
+    if int(order) < 3:
+        rough.refuse_visc(deck.par, "FV1" if int(order) < 2 else "FV2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
             be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
@@ -397,8 +441,9 @@ def _run(d, bk, progress, cancel, say, limiter=False):
     vin = vout = clip = vrain = 0.0
     qin = qout = 0.0
     lo = getattr(d, "losses", None)
-    if lo is not None and eng.scheme != "fv":
-        raise EngineError("losses run on FV1 (and ACC, NIT), not on {}".format(eng.scheme.upper()))
+    if lo is not None and eng.scheme not in ("fv", "fv2", "dg2"):
+        raise EngineError("losses run on FV1, FV2 and DG2 (and ACC, NIT), not on {}".format(
+            eng.scheme.upper()))
     loss_tot = {"rain_gross": 0.0, "loss": 0.0, "t_next": 0.0, "melt": 0.0, "runon": 0.0,
                 "ret": 0.0}
     if lo is not None:
@@ -421,6 +466,9 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         if back is not None:
             loss_tot["ret"] += lo.book_return(eng.add_water(back)) * dx * dx
         lo.end_interval(h_out() if lo.wants_depth() else None)
+    for line in rough.note_lines(d):
+        say(line)
+    dn = getattr(d, "depth_n", None)
     batches = 0
     t_start = time.time()
     last_prog = t_start
@@ -450,10 +498,17 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         track(0.0)
 
     culvert_rows = []
+    struct_rows = []
+    struct_on = eng.structures is not None and bool(eng.structures.rows)
 
     def write_mass(tt):
         if eng.culverts:
             culvert_rows.append([tt] + [v for c in eng.culvert_state() for v in c[:3]])
+        if struct_on:
+            struct_rows.append([tt, stc.face_flows(
+                eng.structures, np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
+                np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx), dx),
+                [c[0] for c in eng.culvert_state()] if eng.culverts else []])
         vol = volume()
         verr = vol - (vol0 + vin - vout - loss_tot["runon"] + loss_tot["ret"])   # vin includes rain (folded in below)
         area = float((eng.h2() > DRY_M).sum()) * dx * dx
@@ -538,6 +593,11 @@ def _run(d, bk, progress, cancel, say, limiter=False):
                     loss_tot["t_next"] = t_next
                 t_event = min(t_event, loss_tot["t_next"])
             cut = False      # the clip_end flag; NOT the clipped-volume total `clip`
+            if lo is not None and eng.is_dg2 and t_event == loss_tot["t_next"]:
+                # DG2 losses: the interval's last step ends on its end time, so run-on and return
+                # flow get the time they were planned for. FV1 keeps the first step past it (its
+                # losses results do not move); below its 1/3 CFL step DG2 overshot most intervals.
+                cut = True
             want = int(math.ceil((t_event - t) / max(mean_dt, 1e-3))) + 1
             n = max(1, min(BATCH_STEPS, want))
             out = eng.batch(t, t_event, n, cut)
@@ -645,15 +705,28 @@ def _run(d, bk, progress, cancel, say, limiter=False):
                 bl._write_asc(root + ".swe", np.where(valid, lo.swe, NODATA), xll, yll, dx,
                               fmt="%.4f")
         stats["losses"] = lo.summary()
+    if getattr(d, "ice", None) is not None:
+        stats["ice"] = d.ice.summary(dx, valid)
+    if dn is not None:
+        stats["depth_n"] = dn.summary(dx)
     if eng.culverts:
         cv.write_series(root, eng.culverts, culvert_rows)
         stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, eng.d.bridge_settings, say)
-    if getattr(eng, "crest", None):
-        stats["breaklines"] = brk.summary(eng.crest, eng.d.z, eng.d.nx, eng.d.dx)
+    if struct_on:
+        stc.write_series(root, eng.structures, struct_rows, [lk.c.name for lk in eng.culverts])
+        peaks = [max([abs(r[1][k]) for r in struct_rows] or [0.0])
+                 for k in range(len(eng.structures.rows))]
+        stats["structures"] = stc.summary(eng.structures, peaks, say)
+    bw = list(getattr(eng.d, "breakline_warnings", None) or [])
+    if getattr(eng, "crest", None) or bw:
+        stats["breaklines"] = brk.summary(getattr(eng, "crest", None) or {}, eng.d.z, eng.d.nx,
+                                          eng.d.dx)
         say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
             "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
+        if bw:
+            stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     if trk is not None:
         stats.update(trk.finish(root))
     say("Boann, shock-capturing ({}, {}): {} steps, {:.2f} h simulated in {:.1f} min; volume error {:.3g} m3 "

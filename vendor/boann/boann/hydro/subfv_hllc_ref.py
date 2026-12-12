@@ -112,13 +112,36 @@ def _hllc(AL, WL, I1L, uL, vL, AR, WR, I1R, uR, vR):
     return FA, FN, FT, smax
 
 
-def _free_und(etac, etain, A, W, nc2, dx):
-    """Manning normal-depth outflow velocity driven by the water-surface slope to the inner cell
-    (0 where the surface does not slope outward, or the face is dry). The FREE-edge drainage floor:
-    at a coarse cell a narrow sub-grid outlet carries flow far faster than the cell's bulk velocity,
-    so the transmissive flux under-drains and the valley ponds; this restores it. Mirrors
-    mf_subfv_und in kernels_subfv.metal."""
-    slope = np.maximum((etain - etac) / dx, 0.0)
+def _edge(zf, wsub, etac, A, W, I1, un, ut, dzo, und, sgn):
+    """One line of FREE domain-edge faces (Boann 14.0.0), mirrors mf_subfv_edge: the ghost beyond
+    the edge holds the edge cell's surface lowered by dzo (<= 0: the larger of the lowest-sub-cell
+    fall and the surface fall into the edge cell) on the same edge sub-bed, with the
+    edge cell's velocity raised to the floor und outward and cut to outflow only; the interior HLLC
+    flux between the two; a face that would draw water in is a wall. Returns FA, FN, FT, smax."""
+    if sgn > 0:
+        un = np.where(und > 0.0, np.maximum(un, und), un)
+        un = np.maximum(un, 0.0)
+    else:
+        un = np.where(und > 0.0, np.minimum(un, -und), un)
+        un = np.minimum(un, 0.0)
+    Ag, Wg, I1g = _recon(etac + dzo, zf, wsub)
+    if sgn > 0:
+        FA, FN, FT, sm = _hllc(A, W, I1, un, ut, Ag, Wg, I1g, un, ut)
+    else:
+        FA, FN, FT, sm = _hllc(Ag, Wg, I1g, un, ut, A, W, I1, un, ut)
+    good = (A > 0.0) & (FA * sgn >= 0.0)
+    return (np.where(good, FA, 0.0), np.where(good, FN, G * I1), np.where(good, FT, 0.0),
+            np.where(good, sm, 0.0))
+
+
+def _free_und(etac, etain, A, W, nc2, dx, zc, zin):
+    """Manning normal-depth outflow velocity driven by the smaller of the water-surface fall and the
+    lowest-sub-cell fall (zc, zin) from the inner cell (0 where either does not fall outward, or
+    the face is dry). The FREE-edge drainage floor: at a coarse cell a narrow sub-grid outlet carries
+    flow far faster than the cell's bulk velocity, so the transmissive flux under-drains and the
+    valley ponds; this restores it. The bed fall caps it (Boann 14.0.0: on the surface fall alone it
+    fed itself and backed a river up from the edge). Mirrors mf_subfv_und in kernels_subfv.metal."""
+    slope = np.maximum(np.minimum(etain - etac, zin - zc) / dx, 0.0)
     Rh = A / np.maximum(W, 1e-9)
     und = np.sqrt(slope) * Rh ** (2.0 / 3.0) / np.sqrt(np.maximum(nc2, 1e-12))
     return np.where((A > 0.0) & (slope > SLOPE_EPS), und, 0.0)
@@ -225,9 +248,10 @@ class SubFVHLLCRef:
             I1yD[1:ny, :] = ilD
             smax = max(smax, float(np.max(np.where(okf, sm, 0.0))) if sm.size else 0.0)
 
-        # domain-boundary faces: FREE = transmissive OUTFLOW ONLY (an inward velocity is cut to 0, so no
-        # water enters from outside the model) with a Manning normal-depth floor (so a
-        # coarse cell's diluted bulk velocity still drains the valley), else a reflective wall. Either
+        # domain-boundary faces: FREE = OUTFLOW ONLY (an inward velocity is cut to 0, so no water
+        # enters from outside the model) against a ghost one cell out whose surface keeps the bed
+        # fall to the edge, with a Manning normal-depth floor (so a coarse cell's diluted bulk
+        # velocity still drains the valley); _edge, Boann 14.0.0. Else a reflective wall. Either
         # way the cell reconstructs against its own edge sub-bed; the first moment is stored so the bed
         # source cancels the wall/edge pressure at rest. nc2 = self.ncell2 (per-cell roughness n^2).
         fm = self.free_mask
@@ -236,14 +260,21 @@ class SubFVHLLCRef:
         Aw, Ww, ilw = _recon(eta[:, 0], zfw, wsub)
         I1xR[:, 0] = ilw                                 # cell 0 is the + side of the west face
         if fm & FREE_W:
-            uw = u[:, 0]
             if nx > 1:
-                und = _free_und(eta[:, 0], eta[:, 1], Aw, Ww, nc2[:, 0], dx)
-                uw = np.where(und > 0.0, np.minimum(uw, -und), uw)   # at least und outward (-x)
-            uw = np.minimum(uw, 0.0)                     # outflow only: nothing enters from outside
-            FAx[:, 0] = np.where(self.ok[:, 0], Aw * uw, 0.0)
-            FNx[:, 0] = np.where(self.ok[:, 0], Aw * uw * uw + G * ilw, 0.0)
-            FTx[:, 0] = np.where(self.ok[:, 0], Aw * uw * v[:, 0], 0.0)
+                hin = self.ok[:, 1]
+                zc = t.zbed[:, 0]
+                zin = np.where(hin, t.zbed[:, 1], zc)
+                und = np.where(hin, _free_und(eta[:, 0], eta[:, 1], Aw, Ww, nc2[:, 0], dx, zc, zin), 0.0)
+                deo = np.where(hin, np.minimum(eta[:, 0] - eta[:, 1], 0.0), 0.0)        # surface fall
+                dzo = np.minimum(np.minimum(zc - zin, 0.0), deo)
+            else:
+                und = dzo = np.zeros_like(Aw)
+            FA, FN, FT, sm = _edge(zfw, wsub, eta[:, 0], Aw, Ww, ilw, u[:, 0], v[:, 0], dzo,
+                                   und, -1)
+            FAx[:, 0] = np.where(self.ok[:, 0], FA, 0.0)
+            FNx[:, 0] = np.where(self.ok[:, 0], FN, 0.0)
+            FTx[:, 0] = np.where(self.ok[:, 0], FT, 0.0)
+            smax = max(smax, float(np.max(np.where(self.ok[:, 0], sm, 0.0))) if sm.size else 0.0)
         else:
             FNx[:, 0] = np.where(self.ok[:, 0], G * ilw, 0.0)   # reflective: pressure only
 
@@ -251,14 +282,21 @@ class SubFVHLLCRef:
         Ae, We, ile = _recon(eta[:, -1], zfe, wsub)
         I1xL[:, nx] = ile                                # cell nx-1 is the - side of the east face
         if fm & FREE_E:
-            ue = u[:, -1]
             if nx > 1:
-                und = _free_und(eta[:, -1], eta[:, -2], Ae, We, nc2[:, -1], dx)
-                ue = np.where(und > 0.0, np.maximum(ue, und), ue)   # at least und outward (+x)
-            ue = np.maximum(ue, 0.0)                     # outflow only
-            FAx[:, nx] = np.where(self.ok[:, -1], Ae * ue, 0.0)
-            FNx[:, nx] = np.where(self.ok[:, -1], Ae * ue * ue + G * ile, 0.0)
-            FTx[:, nx] = np.where(self.ok[:, -1], Ae * ue * v[:, -1], 0.0)
+                hin = self.ok[:, -2]
+                zc = t.zbed[:, -1]
+                zin = np.where(hin, t.zbed[:, -2], zc)
+                und = np.where(hin, _free_und(eta[:, -1], eta[:, -2], Ae, We, nc2[:, -1], dx, zc, zin), 0.0)
+                deo = np.where(hin, np.minimum(eta[:, -1] - eta[:, -2], 0.0), 0.0)        # surface fall
+                dzo = np.minimum(np.minimum(zc - zin, 0.0), deo)
+            else:
+                und = dzo = np.zeros_like(Ae)
+            FA, FN, FT, sm = _edge(zfe, wsub, eta[:, -1], Ae, We, ile, u[:, -1], v[:, -1], dzo,
+                                   und, 1)
+            FAx[:, nx] = np.where(self.ok[:, -1], FA, 0.0)
+            FNx[:, nx] = np.where(self.ok[:, -1], FN, 0.0)
+            FTx[:, nx] = np.where(self.ok[:, -1], FT, 0.0)
+            smax = max(smax, float(np.max(np.where(self.ok[:, -1], sm, 0.0))) if sm.size else 0.0)
         else:
             FNx[:, nx] = np.where(self.ok[:, -1], G * ile, 0.0)
 
@@ -266,14 +304,21 @@ class SubFVHLLCRef:
         An, Wn, iln = _recon(eta[0, :], zfn, wsub)
         I1yD[0, :] = iln                                 # row 0 is the + (south) side of the north face
         if fm & FREE_N:
-            vn = v[0, :]
             if ny > 1:
-                und = _free_und(eta[0, :], eta[1, :], An, Wn, nc2[0, :], dx)
-                vn = np.where(und > 0.0, np.minimum(vn, -und), vn)   # at least und outward (-y)
-            vn = np.minimum(vn, 0.0)                     # outflow only
-            FAy[0, :] = np.where(self.ok[0, :], An * vn, 0.0)
-            FNy[0, :] = np.where(self.ok[0, :], An * vn * vn + G * iln, 0.0)
-            FTy[0, :] = np.where(self.ok[0, :], An * vn * u[0, :], 0.0)
+                hin = self.ok[1, :]
+                zc = t.zbed[0, :]
+                zin = np.where(hin, t.zbed[1, :], zc)
+                und = np.where(hin, _free_und(eta[0, :], eta[1, :], An, Wn, nc2[0, :], dx, zc, zin), 0.0)
+                deo = np.where(hin, np.minimum(eta[0, :] - eta[1, :], 0.0), 0.0)        # surface fall
+                dzo = np.minimum(np.minimum(zc - zin, 0.0), deo)
+            else:
+                und = dzo = np.zeros_like(An)
+            FA, FN, FT, sm = _edge(zfn, wsub, eta[0, :], An, Wn, iln, v[0, :], u[0, :], dzo,
+                                   und, -1)
+            FAy[0, :] = np.where(self.ok[0, :], FA, 0.0)
+            FNy[0, :] = np.where(self.ok[0, :], FN, 0.0)
+            FTy[0, :] = np.where(self.ok[0, :], FT, 0.0)
+            smax = max(smax, float(np.max(np.where(self.ok[0, :], sm, 0.0))) if sm.size else 0.0)
         else:
             FNy[0, :] = np.where(self.ok[0, :], G * iln, 0.0)
 
@@ -281,14 +326,21 @@ class SubFVHLLCRef:
         As, Ws, ils = _recon(eta[-1, :], zfs, wsub)
         I1yU[ny, :] = ils                                # row ny-1 is the - side of the south face
         if fm & FREE_S:
-            vs = v[-1, :]
             if ny > 1:
-                und = _free_und(eta[-1, :], eta[-2, :], As, Ws, nc2[-1, :], dx)
-                vs = np.where(und > 0.0, np.maximum(vs, und), vs)   # at least und outward (+y)
-            vs = np.maximum(vs, 0.0)                     # outflow only
-            FAy[ny, :] = np.where(self.ok[-1, :], As * vs, 0.0)
-            FNy[ny, :] = np.where(self.ok[-1, :], As * vs * vs + G * ils, 0.0)
-            FTy[ny, :] = np.where(self.ok[-1, :], As * vs * u[-1, :], 0.0)
+                hin = self.ok[-2, :]
+                zc = t.zbed[-1, :]
+                zin = np.where(hin, t.zbed[-2, :], zc)
+                und = np.where(hin, _free_und(eta[-1, :], eta[-2, :], As, Ws, nc2[-1, :], dx, zc, zin), 0.0)
+                deo = np.where(hin, np.minimum(eta[-1, :] - eta[-2, :], 0.0), 0.0)        # surface fall
+                dzo = np.minimum(np.minimum(zc - zin, 0.0), deo)
+            else:
+                und = dzo = np.zeros_like(As)
+            FA, FN, FT, sm = _edge(zfs, wsub, eta[-1, :], As, Ws, ils, v[-1, :], u[-1, :], dzo,
+                                   und, 1)
+            FAy[ny, :] = np.where(self.ok[-1, :], FA, 0.0)
+            FNy[ny, :] = np.where(self.ok[-1, :], FN, 0.0)
+            FTy[ny, :] = np.where(self.ok[-1, :], FT, 0.0)
+            smax = max(smax, float(np.max(np.where(self.ok[-1, :], sm, 0.0))) if sm.size else 0.0)
         else:
             FNy[ny, :] = np.where(self.ok[-1, :], G * ils, 0.0)
 

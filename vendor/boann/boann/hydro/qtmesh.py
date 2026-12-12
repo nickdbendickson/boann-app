@@ -84,9 +84,13 @@ def forced_fine(valid, tile=TILE, cells=()):
     return f
 
 
-def levels_by_relief(z, valid, tol, max_level=MAX_LEVEL, tile=TILE):
+def levels_by_relief(z, valid, tol, max_level=MAX_LEVEL, tile=TILE, plane=False):
     """The coarsest level of each tile whose leaf-cell mean beds stand within tol (m) of every
-    fine bed under them (the bed the coarse cell keeps); NoData tiles 0."""
+    fine bed under them (the bed the coarse cell keeps); NoData tiles 0.
+    plane (Boann 13.7.0, `qt_relief plane`): within tol of the leaf's least-squares plane
+    through its fine beds instead of its mean, so an even slope coarsens and a ditch, road or
+    bank on it does not (a finite-volume cell keeps its mean bed, the plane's value at its
+    centre; the slope between cells of one size is still there, cell to cell)."""
     ny, nx = z.shape
     nty, ntx = tiles_of(ny, nx, tile)
     zp = _pad(np.where(valid, z, 0.0).astype(np.float64), ny, nx, tile, 0.0)
@@ -98,7 +102,16 @@ def levels_by_relief(z, valid, tol, max_level=MAX_LEVEL, tile=TILE):
         m = tile // s
         b = zp.reshape(nty, m, s, ntx, m, s)
         mean = b.mean(axis=(2, 5), keepdims=True)
-        dev = np.abs(b - mean).max(axis=(1, 2, 4, 5))
+        r = b - mean
+        if plane:
+            u = (np.arange(s) - 0.5 * (s - 1)).astype(np.float64)
+            uy = u.reshape(1, 1, s, 1, 1, 1)
+            ux = u.reshape(1, 1, 1, 1, 1, s)
+            su2 = float((u * u).sum()) * s
+            gy = (b * uy).sum(axis=(2, 5), keepdims=True) / su2
+            gx = (b * ux).sum(axis=(2, 5), keepdims=True) / su2
+            r = r - gy * uy - gx * ux
+        dev = np.abs(r).max(axis=(1, 2, 4, 5))
         lv = np.where(dev <= tol, k, lv)
     return lv
 

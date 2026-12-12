@@ -793,7 +793,7 @@ class CompilerProbeTests(unittest.TestCase):
         sys.path.insert(0, root)
         try:
             from boann.hydro import backends as be
-            be._compiler = be._COMPILER_UNSET
+            be._COMPILER_CACHE = None
             cxx = be.find_compiler()
             if cxx is None:
                 self.skipTest("no linking C++ compiler on PATH")
