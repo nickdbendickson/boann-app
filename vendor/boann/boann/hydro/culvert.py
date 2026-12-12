@@ -736,9 +736,15 @@ def kernel_pack(links, grid, settings, src0, zshift=0.0):
             trig = lk.trig
         else:
             off_fb, off_rb, trig = off_f, off_r, 3.0e38         # never blocks
-        heads.append([lk.c.inv_up - zshift, lk.c.inv_dn - zshift, lk.hwmax, lk.dhmax_f, lk.dhmax_r, nh, nt,
+        if getattr(lk, "pump", False):
+            # a pump (structure.py): eqcap -1 marks it; hwmax / dhmax forward carry its on / off
+            # intake levels (on the kernel's datum); its table is the curve's lifts, then flows
+            hw, dhf, eqc = lk.on - zshift, lk.off - zshift, -1.0
+        else:
+            hw, dhf, eqc = lk.hwmax, lk.dhmax_f, settings.eqcap
+        heads.append([lk.c.inv_up - zshift, lk.c.inv_dn - zshift, hw, dhf, lk.dhmax_r, nh, nt,
                       off_f, off_r, s_in0, len(lk.pin), s_out0, len(lk.pout), s_state,
-                      settings.relax, settings.drawcap, settings.eqcap,
+                      settings.relax, settings.drawcap, eqc,
                       s_sin0, len(lk.sin), s_sout0, len(lk.sout), off_fb, off_rb, trig])
     block = np.concatenate([np.asarray(heads, np.float64).ravel()] + tables) if links \
         else np.zeros(0)
@@ -788,6 +794,8 @@ def summary(links, states, say=None):
         out.append({"name": lk.c.name, "peak_q_m3s": stt[3], "peak_eta_in_m": stt[4],
                     "peak_eta_out_m": stt[5], "inlet_cells": len(lk.pin),
                     "outlet_cells": len(lk.pout)})
+        if getattr(lk, "pump", False):
+            out[-1]["pump"] = True
         if getattr(lk, "br", 0.0) > 0.0:
             out[-1].update({"blockage_ratio": lk.br, "blockage_trigger_hw_m": lk.trig,
                             "blockage_method": lk.bmethod,
@@ -798,7 +806,8 @@ def summary(links, states, say=None):
                     "entrance energy loss", lk.trig,
                                            "BLOCKED" if out[-1]["blocked"] else "not reached"))
         if say:
-            say("culvert {}: peak Q {:.3f} m3/s, peak level {:.3f} m at the inlet, {:.3f} m at "
-                "the outlet ({} + {} cells)".format(lk.c.name, stt[3], stt[4], stt[5],
+            say("{} {}: peak Q {:.3f} m3/s, peak level {:.3f} m at the inlet, {:.3f} m at "
+                "the outlet ({} + {} cells)".format("pump" if getattr(lk, "pump", False)
+                                                    else "culvert", lk.c.name, stt[3], stt[4], stt[5],
                                                     len(lk.pin), len(lk.pout)))
     return out

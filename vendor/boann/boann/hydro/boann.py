@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Boann's standalone launcher: run this file with any Python 3 that has numpy, no QGIS.
+"""Legacy flat-folder launcher (when this `hydro/` tree is copied alone and named `boann`).
 
-    python3 boann.py run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend auto|metal|cpu]
-    python3 boann.py check | solvers | version | --help
+Preferred entry points for this repository and for `pip install .`:
 
-It loads this folder as a package named `boann` (nothing outside the folder is imported) and hands
-over to cli.main. See cli.py and README.md."""
+    python3 boann.py run DECK.par [...]          # repo-root launcher
+    python3 -m boann.hydro run DECK.par [...]
+    boann run DECK.par [...]                     # console script after install
+
+This file still works when the hydro folder is the package root (vendored metalflood layout):
+it loads this folder as package `boann` and hands over to cli.main. Prefer the root launcher
+above in a normal Boann checkout.
+"""
 import importlib.util
 import os
 import sys

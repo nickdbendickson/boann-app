@@ -9,7 +9,8 @@ typedef void (*FvqKernel)(const float*, const float*, float*, float*, float*, fl
                           float*, float*, float*, const float*, const uint*, const uint*,
                           const uint*, const float*, const float*, uint*, uint*, float*, float*,
                           float*, float*, const uint*, const uint*, const uint*, const float*,
-                          const float*, const uint*, const uint*, const Params&, uint2);
+                          const float*, const uint*, const uint*, uint*,
+                          const Params&, uint2);
 
 template <FvqKernel K>
 static void mf_dispatch(void** b, const Params& p, uint w, uint hgt) {
@@ -23,7 +24,7 @@ static void mf_dispatch(void** b, const Params& p, uint w, uint hgt) {
               (const float*)b[14], (const float*)b[15], (uint*)b[16], (uint*)b[17],
               (float*)b[18], (float*)b[19], (float*)b[20], (float*)b[21], (const uint*)b[22],
               (const uint*)b[23], (const uint*)b[24], (const float*)b[25], (const float*)b[26],
-              (const uint*)b[27], (const uint*)b[28], p, g);
+              (const uint*)b[27], (const uint*)b[28], (uint*)b[29], p, g);
         }
     }
 }

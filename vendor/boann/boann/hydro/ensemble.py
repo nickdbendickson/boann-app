@@ -20,6 +20,18 @@ Then, over the members (equal weights), on the case's grid:
 * <out>/ensemble.json: the members, their settings, run statistics and the files written.
 Peak-depth percentiles are linear between the sorted members; arrival percentiles take the
 member at or below the rank, so never-wet members stay never. With few members both are rough.
+
+Boann 13.4.0, breach ensembles (a case with a reservoirfile, reservoir.py):
+* res_width, res_hours, res_bottom, res_side_slope, res_start_level, res_trigger, res_weir_c,
+  res_kd, res_tau_c, res_mode, res_progression replace the breach (or pool) entries of the
+  reservoir file for that member (a copy of the file goes into the member's folder);
+* --sample N --dist KEY=SPEC draws N members by Latin hypercube (reproducible with --seed), one
+  independent draw per key: SPEC is tri:min,mode,max | uniform:min,max |
+  lognormal:median,sigma (sigma of ln x) | choice:a,b,c | fixed:v. A drawn key can be any case
+  key, nscale, qscale or a res_ key. Sampled members follow the --vary / --members ones;
+* every ensemble also writes ensemble_hazard_ge_H<k>.tif (k = 3..6): the share of members whose
+  ARR 2019 hazard class (hazard.py, from each member's peak depth, speed and depth x speed)
+  reaches Hk, and ensemble_hazard_max.tif, the highest class of any member.
 """
 import csv
 import itertools
@@ -31,11 +43,20 @@ import re
 import numpy as np
 
 from . import outputs
+from .hazard import arr_classes
 from .deckio import read_par, read_bdy, _read_asc, _write_asc
 
-PSEUDO = ("nscale", "qscale")
+RES_KEYS = {"res_width": ("breach", "width"), "res_hours": ("breach", "hours"),
+            "res_bottom": ("breach", "bottom"), "res_side_slope": ("breach", "side_slope"),
+            "res_trigger": ("breach", "trigger_level"), "res_weir_c": ("breach", "weir_c"),
+            "res_kd": ("breach", "kd_cm3_per_Ns"), "res_tau_c": ("breach", "tau_c_Pa"),
+            "res_mode": ("breach", "mode"), "res_progression": ("breach", "progression"),
+            "res_start_level": (None, "start_level")}
+PSEUDO = ("nscale", "qscale") + tuple(RES_KEYS)
+RES_PATH_KEYS = ("storage", "area", "inflow", "spillway", "tailwater")
 FILE_KEYS = ("demfile", "startfile", "manningfile", "bcifile", "bdyfile", "gaugefile",
-             "rainfall", "breachfile", "pointfile", "flowlines", "crs", "restartfile")
+             "rainfall", "breachfile", "pointfile", "flowlines", "crs", "restartfile",
+             "reservoirfile", "culvertfile", "bridgefile", "breaklinefile", "breaklinedem")
 
 
 class EnsembleError(RuntimeError):
@@ -81,6 +102,93 @@ def members_from(vary, members_csv=None):
     return out
 
 
+def parse_dist(items):
+    """[(key, kind, params)] from --dist KEY=SPEC strings (module notes)."""
+    out = []
+    for it in items or ():
+        if "=" not in it or ":" not in it.split("=", 1)[1]:
+            raise EnsembleError("--dist {}: expected KEY=kind:values".format(it))
+        k, spec = it.split("=", 1)
+        kind, vals = spec.split(":", 1)
+        kind = kind.strip().lower()
+        vals = [v for v in re.split(r"[,;\s]+", vals.strip()) if v]
+        need = {"tri": 3, "uniform": 2, "lognormal": 2, "fixed": 1}
+        if kind == "choice":
+            if not vals:
+                raise EnsembleError("--dist {}: choice needs values".format(it))
+            out.append((k.strip().lower(), kind, vals))
+            continue
+        if kind not in need:
+            raise EnsembleError("--dist {}: kind must be tri, uniform, lognormal, choice or "
+                                "fixed".format(it))
+        try:
+            nums = [float(v) for v in vals]
+        except ValueError:
+            raise EnsembleError("--dist {}: values must be numbers".format(it))
+        if len(nums) != need[kind]:
+            raise EnsembleError("--dist {}: {} takes {} values".format(it, kind, need[kind]))
+        if kind == "tri" and not nums[0] <= nums[1] <= nums[2]:
+            raise EnsembleError("--dist {}: tri needs min <= mode <= max".format(it))
+        if kind == "uniform" and not nums[0] <= nums[1]:
+            raise EnsembleError("--dist {}: uniform needs min <= max".format(it))
+        if kind == "lognormal" and not (nums[0] > 0 and nums[1] >= 0):
+            raise EnsembleError("--dist {}: lognormal needs median > 0 and sigma >= 0".format(it))
+        out.append((k.strip().lower(), kind, nums))
+    return out
+
+
+def _norm_inv(u):
+    """Standard normal quantile by bisection on the CDF 0.5 (1 + erf(x / sqrt 2))."""
+    lo, hi = -10.0, 10.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if 0.5 * (1.0 + math.erf(mid / math.sqrt(2.0))) < u:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _inv(kind, p, u):
+    """Value of a distribution at probability u in (0, 1)."""
+    if kind == "fixed":
+        return p[0]
+    if kind == "uniform":
+        return p[0] + u * (p[1] - p[0])
+    if kind == "tri":
+        a, c, b = p
+        if b == a:
+            return a
+        fc = (c - a) / (b - a)
+        if u < fc:
+            return a + math.sqrt(u * (b - a) * (c - a))
+        return b - math.sqrt((1.0 - u) * (b - a) * (b - c))
+    if kind == "lognormal":
+        return p[0] * math.exp(p[1] * _norm_inv(u))
+    if kind == "choice":
+        return p[min(int(u * len(p)), len(p) - 1)]
+    raise EnsembleError("unknown distribution " + kind)
+
+
+def sample_members(dists, n, seed=1):
+    """n members by Latin hypercube: each key's strata (k + U)/n shuffled independently."""
+    if n < 1:
+        raise EnsembleError("--sample must be 1 or more")
+    rng = np.random.default_rng(seed)
+    cols = {}
+    for k, kind, p in dists:
+        u = (rng.permutation(n) + rng.random(n)) / n
+        cols[k] = [_inv(kind, p, float(x)) for x in u]
+    out = []
+    for i in range(n):
+        m = {"name": "s{:03d}".format(i + 1)}
+        for k, _kind, _p in dists:
+            v = cols[k][i]
+            m[k] = v if isinstance(v, str) else "{:.6g}".format(v)
+        out.append(m)
+    return out
+
+
 def _abs(base, v):
     return v if os.path.isabs(v) else os.path.join(base, v)
 
@@ -106,7 +214,7 @@ def write_member(case, member, folder):
             if k in over:
                 v = over[k]
                 seen.add(k)
-            elif k in FILE_KEYS and v and not (k == "crs" and re.match(r"^(EPSG:)?\d+$", v, re.I)):
+            elif k in FILE_KEYS and v and not (k == "crs" and outputs.is_crs_code(v)):
                 v = _abs(base, v)
             lines.append([p[0], v])
     for k, v in over.items():
@@ -148,6 +256,34 @@ def write_member(case, member, folder):
         for ln in lines:
             if ln[0].lower() == "bdyfile":
                 ln[1] = out
+    res = {k: v for k, v in member.items() if k in RES_KEYS}
+    if res:
+        rf = par.get("reservoirfile")
+        if not rf:
+            raise EnsembleError("{} need a case with a reservoirfile".format(", ".join(sorted(res))))
+        rf = _abs(base, rf)
+        with open(rf, encoding="utf-8") as f:
+            spec = json.load(f)
+        rbase = os.path.dirname(rf)
+        for k in RES_PATH_KEYS:                     # CSV paths stay right from the new folder
+            if isinstance(spec.get(k), str):
+                spec[k] = _abs(rbase, spec[k])
+        for k, v in res.items():
+            table, key = RES_KEYS[k]
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                v = str(v)
+            if table is None:
+                spec[key] = v
+            else:
+                spec.setdefault(table, {})[key] = v
+        out = os.path.join(folder, "member.reservoir.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(spec, f, indent=1)
+        for ln in lines:
+            if ln[0].lower() == "reservoirfile":
+                ln[1] = out
     lines += [["dirroot", "results"], ["resroot", "run"]]
     path = os.path.join(folder, "member.par")
     with open(path, "w", encoding="utf-8") as f:
@@ -157,7 +293,7 @@ def write_member(case, member, folder):
 
 
 def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None,
-        depths=None, quiet=False, log=print):
+        depths=None, quiet=False, log=print, dists=(), sample=0, seed=1):
     from . import cli
     say = (lambda m: None) if quiet else log
     case = os.path.abspath(case)
@@ -176,12 +312,29 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
         case, base = par, out_dir
     solver = solver or "acc"
     backend = backend or "auto"
-    members = members_from(parse_vary(vary), members_csv)
+    members = []
+    if vary or members_csv:
+        members = members_from(parse_vary(vary), members_csv)
+    if sample:
+        d = parse_dist(dists) if isinstance(dists[0] if dists else None, str) else list(dists)
+        if not d:
+            raise EnsembleError("--sample needs at least one --dist KEY=SPEC")
+        drawn = sample_members(d, int(sample), seed)
+        names = {m["name"] for m in members}
+        for m in drawn:
+            if m["name"] in names:
+                m["name"] = "sample_" + m["name"]
+        members += drawn
+    elif dists:
+        raise EnsembleError("--dist needs --sample N")
+    if not members:
+        raise EnsembleError("no members: give --vary key=v1,v2, --members file.csv or "
+                            "--sample N with --dist")
     depths = tuple(depths) if depths else (0.001, 0.3, 0.6)
     par = read_par(case)
     crs = outputs.case_crs(par, base)
     os.makedirs(out_dir, exist_ok=True)
-    peaks, arrs, info, grid = [], [], [], None
+    peaks, arrs, info, grid, hz = [], [], [], None, []
     for k, m in enumerate(members):
         folder = os.path.join(out_dir, m["name"])
         p = write_member(case, m, folder)
@@ -195,9 +348,16 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
             raise EnsembleError("member {} wrote a {} grid, the first a {}".format(
                 m["name"], mx.shape, grid[0]))
         peaks.append(np.nan_to_num(mx, nan=0.0))
+        vp = os.path.join(folder, "results", "run.maxVc")
+        if os.path.isfile(vp):
+            dvp = os.path.join(folder, "results", "run.maxDV")
+            dv = outputs.read_grid(dvp)[0] if os.path.isfile(dvp) else None
+            hz.append(arr_classes(mx, outputs.read_grid(vp)[0], dv))
         arrs.append(np.where(np.isfinite(ar) & (ar >= 0), ar, np.inf))
         info.append({"name": m["name"], "settings": {k2: v for k2, v in m.items() if k2 != "name"},
                      "case": p, "wall_s": st.get("wall_s"),
+                     "reservoir_peak_m3s": st.get("reservoir_peak_m3s"),
+                     "reservoir_peak_h": st.get("reservoir_peak_h"),
                      "mass_error_m3": st.get("mass_error_m3"),
                      "wet_area_m2": float(np.count_nonzero(peaks[-1] > outputs.DRY)) * dx * dx})
     shape, xll, yll, dx = grid
@@ -225,6 +385,13 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
         a = A_sorted[int(math.floor((len(members) - 1) * q / 100.0))]
         tif("arrival_p{}".format(q), np.where(np.isfinite(a), a, np.nan), "h",
             "P{} of arrival time over the members (never = no data)".format(q))
+    if len(hz) == len(members):
+        H = np.stack(hz)
+        for k in (3, 4, 5, 6):
+            tif("hazard_ge_H{}".format(k), np.mean(H >= k, axis=0), "1",
+                "share of members whose ARR 2019 hazard class reaches H{}".format(k))
+        tif("hazard_max", H.max(axis=0).astype(np.float64), "1",
+            "highest ARR 2019 hazard class of any member (0 dry, 1-6 = H1-H6)")
     summary = {"case": case, "solver": solver, "members": info, "depths_m": list(depths),
                "crs": crs.as_dict(), "outputs": [{"path": w, "sha256": outputs.sha256(w)}
                                                  for w in written]}

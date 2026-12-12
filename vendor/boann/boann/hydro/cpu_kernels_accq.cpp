@@ -18,7 +18,7 @@ typedef void (*AqKernel)(const real*, const real*, const uchar*, real*, real*, r
                          real*, real*, real*, real*, real*, real*, real*, const uint*,
                          const uint*, const uint*, const real*, real*, uint*, real*, real*,
                          const real*, const uint*, const uint*, const real*, const real*,
-                         const uint*, const uint*, const Params&, uint2);
+                         const uint*, const uint*, uint*, const Params&, uint2);
 
 template <AqKernel K>
 static void aq_dispatch(void** b, const Params& p, uint w, uint hgt) {
@@ -31,7 +31,7 @@ static void aq_dispatch(void** b, const Params& p, uint w, uint hgt) {
               (real*)b[11], (real*)b[12], (real*)b[13], (const uint*)b[14], (const uint*)b[15],
               (const uint*)b[16], (const real*)b[17], (real*)b[18], (uint*)b[19], (real*)b[20],
               (real*)b[21], (const real*)b[22], (const uint*)b[23], (const uint*)b[24],
-              (const real*)b[25], (const real*)b[26], (const uint*)b[27], (const uint*)b[28], p,
+              (const real*)b[25], (const real*)b[26], (const uint*)b[27], (const uint*)b[28], (uint*)b[29], p,
               g);
         }
     }

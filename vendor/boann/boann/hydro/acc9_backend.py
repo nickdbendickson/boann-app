@@ -24,7 +24,7 @@ KERNEL_SOURCE = os.path.join(HERE, "kernels_acc9.metal")
 CPU_SOURCE = os.path.join(HERE, "cpu_kernels_acc9.cpp")
 CPU32_SOURCE = os.path.join(HERE, "cpu_kernels_acc9_f32.cpp")
 
-KERNELS = ("k_head", "k_tiles", "k_faces", "k_scale", "k_update", "k_obs")
+KERNELS = ("k_head", "k_tiles", "k_ndep", "k_faces", "k_scale", "k_update", "k_obs")
 
 # words of st (kernels_acc9.metal S_*)
 S_T, S_DT, S_TMID, S_SMAX, S_DONE, S_LAST, S_RDEPTH = 0, 1, 2, 3, 4, 5, 6
@@ -48,7 +48,7 @@ def _params_cls(real):
         """struct Params of kernels_acc9.metal, field for field."""
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
-            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "loss")] + [(n, real) for n in (
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "loss", "ndep")] + [(n, real) for n in (
                 "dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max", "theta", "arr_depth",
                 "t_end", "t_soft", "t_base")]
     return Params
@@ -58,14 +58,15 @@ Params64 = _params_cls(ctypes.c_double)
 Params32 = _params_cls(ctypes.c_float)
 
 
-def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False):
+def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False, ndep=False):
     """[(name, dtype, count)] in the order of kernels_acc9.metal's buffer indices 0..26.
     n_cblock: reals of the culvert block that follows the series in ser_ab. loss: nm carries a
-    second grid, each cell's rainfall factor (losses.py; Params.loss)."""
+    second grid, each cell's rainfall factor (losses.py; Params.loss). ndep (Boann 14.6.0): five
+    more grids after those, the depth-varying n curves (roughness.kernel_grids; Params.ndep)."""
     cells = ny * nx
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = real, np.uint32
-    return [("z", f, cells), ("nm", f, cells * (2 if loss else 1)), ("ok", np.uint8, cells), ("h", f, cells),
+    return [("z", f, cells), ("nm", f, cells * (2 if loss else 1) + (5 * cells if ndep else 0)), ("ok", np.uint8, cells), ("h", f, cells),
             ("qx", f, xf), ("qy", f, yf), ("qxn", f, xf), ("qyn", f, yf), ("fac", f, cells),
             ("inq", f, cells), ("hmax", f, cells), ("tmax", f, cells), ("arr", f, cells),
             ("vmax", f, cells), ("dvmax", f, cells), ("emax", f, cells),
@@ -92,8 +93,8 @@ def _plan(p):
         return [("k_head", one)]
     tiles = (((p.c0 + p.wc) >> TSH) - (p.c0 >> TSH) + 1,
              ((p.r0 + p.wr) >> TSH) - (p.r0 >> TSH) + 1, 1)
-    return [("k_head", one), ("k_tiles", tiles), ("k_faces", faces), ("k_scale", cells),
-            ("k_update", cells), ("k_obs", cells)]
+    return [("k_head", one), ("k_tiles", tiles)] + ([("k_ndep", cells)] if p.ndep else []) + [
+        ("k_faces", faces), ("k_scale", cells), ("k_update", cells), ("k_obs", cells)]
 
 
 ACC9_SPEC = be.Spec("acc9", KERNEL_SOURCE, be.SHIM, CPU_SOURCE, KERNELS, Params64, _plan)
@@ -112,7 +113,8 @@ def _accq_params_cls(real):
         """struct Params of kernels_accq.metal, field for field."""
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
-            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "nc", "nf", "gw", "pad")] + [
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "nc", "nf", "gw", "skip", "nt",
+            "loss")] + [
                 (n, real) for n in ("dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max",
                                     "theta", "arr_depth", "t_end", "t_soft", "t_base")]
     return Params
@@ -127,18 +129,23 @@ def accq_rows(nc, nf, gw=ACCQ_GW):
     return max(-(-max(nc, 1) // gw), -(-max(nf, 1) // gw))
 
 
-def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0):
-    """[(name, dtype, count)] in the order of kernels_accq.metal's buffer indices 0..28.
-    n_cblock: reals of the culvert block that follows the series in ser_ab."""
+def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0, nt=1, loss=False):
+    """[(name, dtype, count)] in the order of kernels_accq.metal's buffer indices 0..29 (Params
+    at 30, Metal's last buffer slot). n_cblock: reals of the culvert block that follows the
+    series in ser_ab; nt: the mesh's tiles (tsk, the dry-tile skip: the tiles' run and
+    held-water flags, then each leaf's tile). loss: nm carries a second list, each leaf's
+    rainfall factor (losses.py; Params.loss)."""
     f, u = real, np.uint32
-    return [("z", f, nc), ("nm", f, nc), ("ok", np.uint8, nc), ("h", f, nc), ("qf", f, nf),
+    return [("z", f, nc), ("nm", f, nc * (2 if loss else 1)), ("ok", np.uint8, nc),
+            ("h", f, nc), ("qf", f, nf),
             ("qfn", f, nf), ("fac", f, nc), ("inq", f, nc), ("hmax", f, nc), ("tmax", f, nc),
             ("arr", f, nc), ("vmax", f, nc), ("dvmax", f, nc), ("emax", f, nc),
             ("s_cell", u, n_src), ("s_kind", u, n_src), ("s_ser", u, n_src),
             ("ser_ab", f, 2 * n_series + n_cblock), ("st", f, S_WORDS), ("ust", u, U_WORDS),
             ("rows", f, (accq_rows(nc, nf) + 1) * RW), ("sdh", f, n_src), ("sz", f, nc),
             ("fcn", u, 4 * nf), ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf),
-            ("coff", u, 4 * nc + 1), ("cface", u, nside)]
+            ("coff", u, 4 * nc + 1), ("cface", u, nside),
+            ("tsk", u, 2 * max(nt, 1) + nc)]
 
 
 def _accq_plan(p):

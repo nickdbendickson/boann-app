@@ -261,13 +261,24 @@ class DeltaLog:
         import numpy as np
         a = np.asarray(edit_class, dtype=np.int16)
         ny, nx = a.shape
-        ds = gdal.GetDriverByName("GTiff").Create(str(out_path), nx, ny, 1, gdal.GDT_Int16)
-        ds.SetGeoTransform(transform)
-        b = ds.GetRasterBand(1)
-        b.WriteArray(a)
-        b.SetNoDataValue(0)
-        b.FlushCache()
+        from . import gdalsafe as GS        # raises in both GDAL modes (Boann 14.1.0)
+        what = "writing {}".format(out_path)
+        ds = GS.create(gdal.GetDriverByName("GTiff"), str(out_path), nx, ny, 1, gdal.GDT_Int16)
+        b = None
+        try:
+            GS.call(what, ds.SetGeoTransform, transform)
+            b = GS.band(ds, out_path)
+            GS.call(what, b.WriteArray, a)
+            GS.call(what, b.SetNoDataValue, 0)
+        except BaseException:
+            b = None
+            GS.abandon(ds)
+            ds = None                   # (before GDAL 3.8, dropping it is what closes it)
+            raise
+        b = None
+        GS.close(ds, what)              # a failed final flush (a full disk) raises too
         ds = None
+        GS.reads_back(out_path, a, what)    # and so does one GDAL does not report
         return True
 
     def export_conditioned_dem(self, dem, out_path, dx=1.0, xll=0.0, yll=0.0, nodata=-9999.0,

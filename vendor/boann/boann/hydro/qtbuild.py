@@ -8,6 +8,9 @@ Each tile takes the finest level any rule asks for, then the 2:1 rule refines it
     qt_coarsest M       the coarsest cell in metres (default 8x the DEM cell; at most the tile)
     qt_tol M            relief: the coarsest level whose leaf mean beds stand within M metres
                         of every fine bed under them (default 0.10)
+    qt_relief plane     (Boann 13.7.0) measure the relief from each leaf's least-squares plane
+                        instead of its mean: an even slope coarsens, its ditches and roads do
+                        not (default mean)
     qt_channels         refine the main channels: D4 flow accumulation on the filled DEM above
                         qt_channel_km2 (default 1.0 km2), plus qt_channel_buffer metres each
                         side (default 20), at the finest level
@@ -86,6 +89,7 @@ def options(d):
                               "DEM to the finest cell first".format(fm, d.dx))
     return {"tile": tile, "kmax": max(0, min(kmax, top)),
             "tol": _num(par, "qt_tol", TOL_DEFAULT),
+            "plane": _relief(par),
             "channels": "qt_channels" in par and par["qt_channels"] not in ("0", 0, "false"),
             "channel_km2": _num(par, "qt_channel_km2", CHANNEL_KM2),
             "channel_buffer": _num(par, "qt_channel_buffer", CHANNEL_BUFFER),
@@ -93,6 +97,13 @@ def options(d):
             "point_radius": _num(par, "qt_point_radius", POINT_RADIUS),
             "areas": _path(d, "qt_areas"), "levels": _path(d, "qt_levels"),
             "blockmap": _path(d, "qt_blockmap")}
+
+
+def _relief(par):
+    v = str(par.get("qt_relief", "mean")).strip().lower()
+    if v not in ("mean", "plane"):
+        raise EngineError("the .par file's 'qt_relief' is mean or plane, not {!r}".format(v))
+    return v == "plane"
 
 
 # -- raster helpers ----------------------------------------------------------------------------
@@ -232,8 +243,10 @@ def levels_for_deck(d, log=None):
         lv = read_levels(o["levels"], d, tile, kmax)
         notes["block_map"] = os.path.basename(o["levels"])
     else:
-        lv = qtmesh.levels_by_relief(d.z, d.valid, o["tol"], kmax, tile)
+        lv = qtmesh.levels_by_relief(d.z, d.valid, o["tol"], kmax, tile, plane=o["plane"])
         notes["relief_tol_m"] = o["tol"]
+        if o["plane"]:
+            notes["relief"] = "plane"
         want = np.full((ny, nx), kmax, np.int64)     # the finest level any rule asks, per cell
         if o["channels"]:
             # looked up by name, as cli.py finds prep: this folder also runs alone (a copy of
@@ -344,6 +357,9 @@ def mesh_command(par_path, log=print):
     st = m.stats()
     st.update(notes)
     st["block_map"] = paths
+    bw = list(getattr(d, "breakline_warnings", None) or [])    # breakline.load's (Boann 14.1.0)
+    if bw:
+        st["breakline_warnings"] = bw
     if log:
         log("Quadtree: {:,} cells for {:,} fine cells ({}x fewer), {:,} faces".format(
             st["leaf_cells"], st["fine_cells"], st["reduction"], st["faces"]))
@@ -354,4 +370,6 @@ def mesh_command(par_path, log=print):
                 log("  {}: {}".format(k, notes[k]))
         for p in paths:
             log("  wrote " + p)
+        for w in bw:
+            log("warning: " + w)                    # as `boann run` prints them (outputs.post_run)
     return st

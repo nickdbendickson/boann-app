@@ -7,7 +7,7 @@ fine (LiDAR) grid resolves inside it. Here each coarse cell keeps its r x r sub-
   - per face : wetted cross-sectional AREA A(eta), conveyance K(eta) and wet width W(eta).
 
 Each is an integral over the sub-cells, built ONCE from the fine grid; the solver then reads the
-curves and never touches the fine grid again (subfv_hllc_ref.py, nit_ref.py). The reductions the
+curves and never touches the fine grid again (nit_ref.py for NIT). The reductions the
 tests pin:
 
   - FLAT cell  -> V = dx^2 (eta - z), A = dx * hflow, Manning K -> identical to the plain engine;

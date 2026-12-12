@@ -41,7 +41,7 @@ class NitParams(ctypes.Structure):
     buffer (in the kernels' precision), so this struct is the same for float and double builds."""
     _fields_ = [(n, ctypes.c_uint32) for n in (
         "nx", "ny", "r", "m", "n_p", "n_series", "rain1", "rule", "gate", "theta", "n_culv", "cblk",
-        "n_bface", "bbase", "loss", "nlev", "sw")]
+        "n_bface", "bbase", "loss", "nlev", "sw", "n_sface", "sbase")]
 
 
 def face_words(r, nlev=0):
