@@ -13,12 +13,16 @@ import shutil
 import numpy as np
 
 from . import raster
-from .study import PRESETS, StudyError
+from .study import (PRESETS, StudyError, BREAKLINE_SOLVERS, BRIDGE_SOLVERS, CULVERT_SOLVERS,
+                    LOSS_SOLVERS, QUADTREE_BRIDGE_SOLVERS, QUADTREE_SOLVERS,
+                    QUADTREE_STRUCTURE_SOLVERS, RAIN_SOLVERS, STRUCTURE_SOLVERS, SUBFV_MAX_R,
+                    solver_phrase)
 
 G = 9.81
-BYTES_PER_CELL = {"acc": 160, "fv": 220, "fv2": 300, "dg2": 520, "nit": 400}
-# cell updates a second before this computer has been timed (a cautious CPU guess)
-GUESS_RATE = {"acc": 60e6, "fv": 25e6, "fv2": 12e6, "dg2": 5e6, "nit": 15e6}
+BYTES_PER_CELL = {"acc": 160, "fv": 220, "fv2": 300, "dg2": 520, "nit": 400, "subfv": 480}
+# cell updates a second before this computer has been timed (a cautious CPU guess).
+# subfv is counted on its coarse cells (the fine DEM is larger by r*r).
+GUESS_RATE = {"acc": 60e6, "fv": 25e6, "fv2": 12e6, "dg2": 5e6, "nit": 15e6, "subfv": 8e6}
 MAX_CELLS = 60_000_000
 BIG_CELLS = 8_000_000
 
@@ -127,17 +131,40 @@ def run_checks(study):
     h = g.ny * g.dx * k
     nx, ny = int(w / cell + 1e-4), int(h / cell + 1e-4)
     cells = nx * ny
+    file_cells = cells
+    if study.solver == "subfv":
+        # The written DEM is the fine grid (cell / r). The solver steps the coarse cells, and
+        # that is what the run-time guess counts. The stop below uses the fine grid, which is
+        # what gets written and read.
+        grid = study.dem_cell
+        rsub = study.subgrid_r or 1
+        nx, ny = int(w / grid + 1e-4), int(h / grid + 1e-4)
+        file_cells = nx * ny
+        cells = max(1, int(round(file_cells / float(rsub * rsub))))
+        per = 200 + 16 * rsub * rsub
+        mem = (file_cells * 8 + cells * per) / 1e6
+        native = src.dx * k
+        if abs(grid - native) > max(1e-4, 1e-6 * native):
+            out.append(("warn", "Sub-grid FV writes a {:.3g} m DEM (the source is {:.3g} m) "
+                        "with factor {} so the solver cells stay {:g} m. The factor is a whole "
+                        "number from 1 to {}.".format(grid, native, rsub, cell, SUBFV_MAX_R)))
+    else:
+        mem = cells * BYTES_PER_CELL.get(study.solver, 300) / 1e6
     summary["cells"] = cells
     summary["grid"] = [ny, nx]
     summary["cell"] = cell
-    mem = cells * BYTES_PER_CELL.get(study.solver, 300) / 1e6
     summary["memory_mb"] = round(mem)
-    if cells > MAX_CELLS:
+    shown = file_cells if study.solver == "subfv" else cells
+    if shown > MAX_CELLS:
         out.append(("stop", "{:,} cells is more than this app runs ({:,}). Use larger cells or a "
-                    "smaller study area.".format(cells, MAX_CELLS)))
-    elif cells > BIG_CELLS:
+                    "smaller study area.".format(shown, MAX_CELLS)))
+    elif shown > BIG_CELLS:
         out.append(("warn", "{:,} cells is a big model (about {:,.0f} MB of memory).".format(
-            cells, mem)))
+            shown, mem)))
+    elif study.solver == "subfv":
+        out.append(("ok", "{:,} fine cells of {:g} m ({} x {}); the solver runs on about {:,} "
+                    "cells of {:g} m (subgrid {}). About {:,.0f} MB of memory.".format(
+                        file_cells, study.dem_cell, nx, ny, cells, cell, study.subgrid_r, mem)))
     else:
         out.append(("ok", "{:,} cells of {:g} m ({} x {}), about {:,.0f} MB of memory.".format(
             cells, cell, nx, ny, mem)))
@@ -189,6 +216,9 @@ def run_checks(study):
         elif max(vs) > 300:
             out.append(("warn", "Rain of {:g} mm/h is extreme; check the units are mm per hour."
                         .format(max(vs))))
+        if study.solver not in RAIN_SOLVERS:
+            out.append(("stop", "Rainfall does not run on {}. Pick {}.".format(
+                study.solver, solver_phrase(RAIN_SOLVERS, "or"))))
     for p in c["gauges"]:
         if not (xmin < p["x"] < xmax and ymin < p["y"] < ymax):
             out.append(("warn", "Gauge {} is outside the study area and will be left out."
@@ -248,31 +278,64 @@ def run_checks(study):
                 out.append(("stop", "Bridge {}: an end is outside the study area.".format(
                     b["name"])))
                 break
-    from .study import BRIDGE_SOLVERS, CULVERT_SOLVERS
+    if study.solver in ("subfv", "nit"):
+        out.extend(_coarse_placement(study, xmin, ymin, xmax, ymax))
     if c.get("culverts") and study.solver not in CULVERT_SOLVERS:
-        out.append(("stop", "Culverts run on the acc, fv and nit solvers; this study uses {}. "
-                    "Pick another solver or accuracy setting.".format(study.solver)))
+        out.append(("stop", "Culverts run on {}; this study uses {}. Pick another solver or "
+                    "accuracy setting.".format(solver_phrase(CULVERT_SOLVERS), study.solver)))
     if c.get("bridges") and study.solver not in BRIDGE_SOLVERS:
-        out.append(("stop", "Bridges run on the acc, fv and nit solvers; this study uses {}. "
-                    "Pick another solver or accuracy setting.".format(study.solver)))
-    from .study import BREAKLINE_SOLVERS, QUADTREE_BRIDGE_SOLVERS, QUADTREE_SOLVERS
+        out.append(("stop", "Bridges run on {}; this study uses {}. Pick another solver or "
+                    "accuracy setting.".format(solver_phrase(BRIDGE_SOLVERS), study.solver)))
     for b in c.get("breaklines", []):
         if not all(xmin < x < xmax and ymin < y < ymax for x, y in b["pts"]):
             out.append(("warn", "Breakline {}: part of it is outside the study area; that part "
                         "is left out.".format(b["name"])))
     if c.get("breaklines") and study.solver not in BREAKLINE_SOLVERS:
-        out.append(("stop", "Breaklines run on the acc and fv solvers; this study uses {}. "
-                    "Pick another solver or accuracy setting.".format(study.solver)))
+        out.append(("stop", "Breaklines run on {}; this study uses {}. Pick another solver or "
+                    "accuracy setting.".format(solver_phrase(BREAKLINE_SOLVERS), study.solver)))
     elif c.get("breaklines"):
         out.append(("ok", "{} breakline(s): their crests sit on the cell edges, so water crosses "
                     "only above the crest.".format(len(c["breaklines"]))))
+    for s in c.get("structures") or []:
+        pts = s["pts"]
+        inside = [xmin < x < xmax and ymin < y < ymax for x, y in pts]
+        if s["kind"] == "pump":
+            if not inside[0] or not inside[-1]:
+                out.append(("stop", "Pump {}: its intake and outlet must be inside the study "
+                            "area.".format(s["name"])))
+        elif not any(inside):
+            out.append(("stop", "{} {}: the line is outside the study area.".format(
+                s["kind"].capitalize(), s["name"])))
+        elif not all(inside):
+            out.append(("warn", "{} {}: part of it is outside the study area; that part is left "
+                        "out.".format(s["kind"].capitalize(), s["name"])))
+        if s["kind"] == "pump" and s.get("on") is None:
+            out.append(("stop", "Pump {}: give the level it switches on (m).".format(s["name"])))
+        if s["kind"] == "pump" and s.get("q") is None and not s.get("curve"):
+            out.append(("stop", "Pump {}: give a flow (m3/s) or a lift curve.".format(s["name"])))
+        if s["kind"] == "road" and s.get("culvert") and s["culvert"] not in {
+                q["name"] for q in c.get("culverts") or []}:
+            out.append(("stop", "Road {}: culvert {} is not in this study.".format(
+                s["name"], s["culvert"])))
+    if c.get("structures"):
+        if study.quadtree and study.solver in QUADTREE_SOLVERS \
+                and study.solver not in QUADTREE_STRUCTURE_SOLVERS:
+            out.append(("stop", "Weirs, roads, gates and pumps do not run on the quadtree. "
+                        "Use the uniform grid."))
+        elif study.solver not in STRUCTURE_SOLVERS:
+            out.append(("stop", "Weirs, roads, gates and pumps run on {}; this study uses {}. "
+                        "Pick another solver or the uniform grid.".format(
+                            solver_phrase(STRUCTURE_SOLVERS), study.solver)))
+        elif not study.quadtree or study.solver in QUADTREE_STRUCTURE_SOLVERS:
+            out.append(("ok", "{} weir, road, gate or pump structure(s).".format(
+                len(c["structures"]))))
     if study.quadtree:
         if study.solver not in QUADTREE_SOLVERS:
             out.append(("stop", "The quadtree grid runs the acc and fv solvers; this study uses "
                         "{}. Pick acc or fv, or the uniform grid.".format(study.solver)))
         elif c.get("bridges") and study.solver not in QUADTREE_BRIDGE_SOLVERS:
-            out.append(("stop", "Bridges are not on the quadtree fv solver yet. Use acc "
-                        "(Screen or Everyday) or the uniform grid for this study."))
+            out.append(("stop", "Bridges do not run on the quadtree with {}. Use the uniform "
+                        "grid.".format(study.solver)))
         else:
             out.append(("ok", "Quadtree grid: bigger cells (up to 8x) where the ground varies "
                         "less than {:g} m; channels, breaklines, inflows and culverts stay at the "
@@ -320,7 +383,8 @@ def run_checks(study):
     try:
         free = shutil.disk_usage(study.folder if os.path.isdir(study.folder)
                                  else os.path.dirname(study.folder)).free
-        need = cells * 4 * 40
+        # sub-grid FV writes its maps on the fine DEM; every other solver, on `cells`
+        need = (file_cells if study.solver == "subfv" else cells) * 4 * 40
         if free < need:
             out.append(("stop", "Not enough disk space for the results ({:,.0f} MB free, about "
                         "{:,.0f} MB needed).".format(free / 1e6, need / 1e6)))
@@ -332,7 +396,6 @@ def run_checks(study):
 def loss_checks(c, q, solver, src):
     """Findings for the losses settings (study.cfg["losses"])."""
     from . import engine                         # here: engine imports this module
-    from .study import LOSS_SOLVERS
     out = []
     level = engine.losses_level()
     extra = (q["runon"] or q["frozen"] or q["melt"] or q["recovery_hours"]
@@ -345,11 +408,11 @@ def loss_checks(c, q, solver, src):
                     "and return flow need Boann 13.3.0 or newer; this copy only has the rain "
                     "losses."))
     if solver not in LOSS_SOLVERS:
-        out.append(("stop", "Losses run on acc, fv and nit; pick one of those (now {})."
-                    .format(solver)))
-    if c.get("mesh") == "quadtree":
-        out.append(("stop", "Losses run on the uniform grid only (Boann's quadtree engines refuse "
-                    "them): set the grid to uniform or turn the losses off."))
+        out.append(("stop", "Losses run on {}; pick one of those (now {}).".format(
+            solver_phrase(LOSS_SOLVERS), solver)))
+    if c.get("mesh") == "quadtree" and q.get("runon"):
+        out.append(("stop", "Ponded water soaking in (run-on) does not run on the quadtree. "
+                    "Use the uniform grid, or turn run-on off."))
     if not c["rain"] and not q["melt"] and not (q["runon"] and c["inflows"]):
         out.append(("warn", "The losses act on rain and snowmelt (and, with ponded water "
                     "soaking in, on inflow water); this study has none, so they do nothing."))
@@ -389,6 +452,86 @@ def loss_checks(c, q, solver, src):
                     "gone."))
     if q["frozen"] and q["frozen_until"] is None:
         out.append(("ok", "Frozen ground ({}) for the whole run.".format(q["frozen"])))
+    return out
+
+
+def _coarse_placement(study, xmin, ymin, xmax, ymax):
+    """Stops for features sub-grid FV and NIT would drop or abort on.
+
+    Both engines place culverts, pumps, bridges and lines on the coarse solver grid. A culvert
+    or pump whose ends share one coarse cell is left out of the run. A weir, road, gate or
+    breakline is snapped to cell corners and kept only on faces whose two cells have ground.
+    A bridge is kept when the deck separates two cell centres and the face midpoint lies on
+    the segment, again only where both cells have ground. Anything else aborts the run, or,
+    for a breakline, leaves the line out."""
+    c = study.cfg
+
+    def inside(x, y):
+        return xmin < x < xmax and ymin < y < ymax
+
+    culverts = [q for q in c.get("culverts") or []
+                if inside(q["x1"], q["y1"]) and inside(q["x2"], q["y2"])]
+    pumps, faces = [], []
+    for s in c.get("structures") or []:
+        pts = s["pts"]
+        if s["kind"] == "pump":
+            if inside(pts[0][0], pts[0][1]) and inside(pts[-1][0], pts[-1][1]):
+                pumps.append(s)
+        elif any(inside(x, y) for x, y in pts):
+            faces.append((s["kind"], s["name"], pts))
+    for b in c.get("breaklines") or []:
+        if any(inside(x, y) for x, y in b["pts"]):
+            faces.append(("breakline", b["name"], b["pts"]))
+    bridges = [b for b in c.get("bridges") or []
+               if inside(b["x1"], b["y1"]) and inside(b["x2"], b["y2"])]
+    if not culverts and not pumps and not faces and not bridges:
+        return []
+    try:
+        frame, valid = study._placed()
+    except (StudyError, raster.RasterError, OSError) as e:
+        return [("stop", str(e))]
+    _xll, _ytop, dx, _nx, _ny = frame
+    label = "sub-grid FV" if study.solver == "subfv" else "NIT"
+    out = []
+    for q in culverts:
+        if study.placement_cell(q["x1"], q["y1"], frame) == study.placement_cell(
+                q["x2"], q["y2"], frame):
+            out.append(("stop", "Culvert {}: both ends fall in one {:g} m {} cell, so the run "
+                        "leaves it out. Draw it so the ends are in different solver cells, or "
+                        "use a smaller cell size.".format(q["name"], dx, label)))
+    for s in pumps:
+        a, b = s["pts"][0], s["pts"][-1]
+        ca, cb = (study.placement_cell(a[0], a[1], frame),
+                  study.placement_cell(b[0], b[1], frame))
+        if ca == cb:
+            out.append(("stop", "Pump {}: its intake and outlet fall in one {:g} m {} cell, so "
+                        "the run leaves it out. Place the ends in different solver cells, or "
+                        "use a smaller cell size.".format(s["name"], dx, label)))
+            continue
+        for end, cell in (("intake", ca), ("outlet", cb)):
+            j, i = cell
+            ny, nx = valid.shape
+            if 0 <= j < ny and 0 <= i < nx and valid[j, i]:
+                continue
+            out.append(("stop", "Pump {}: its {} is on a {:g} m {} cell with no ground, so the "
+                        "run stops. Move that end onto the ground.".format(
+                            s["name"], end, dx, label)))
+    titles = {"breakline": "Breakline"}
+    for kind, name, pts in faces:
+        if study.crosses_placement_face(pts, frame, valid):
+            continue
+        title = titles.get(kind, kind.capitalize())
+        out.append(("stop", "{} {}: the line does not cross a face between two {:g} m {} "
+                    "cells that both have ground, so it never reaches the solver. Draw it "
+                    "further across the flow, or use a smaller cell size.".format(
+                        title, name, dx, label)))
+    for b in bridges:
+        pts = [[b["x1"], b["y1"]], [b["x2"], b["y2"]]]
+        if study.crosses_bridge_face(pts, frame, valid):
+            continue
+        out.append(("stop", "Bridge {}: its deck does not cross a face between two {:g} m {} "
+                    "cells that both have ground, so the run stops. Draw it across the "
+                    "opening, or use a smaller cell size.".format(b["name"], dx, label)))
     return out
 
 

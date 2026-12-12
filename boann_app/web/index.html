@@ -30,7 +30,7 @@
         <li><b>Terrain</b>: a GeoTIFF or ASCII grid (UTM or State Plane), or download one from USGS 3DEP.</li>
         <li><b>Area and accuracy</b>: draw the area to model and pick Screen, Everyday or Final.</li>
         <li><b>Water</b>: a dam breach, a flow hydrograph, or rain.</li>
-        <li><b>Structures and breaklines</b>: optional culverts, bridges and road or rail fills drawn as breaklines.</li>
+        <li><b>Structures and breaklines</b>: optional culverts, bridges, weirs, roads, gates, pumps and road or rail fills drawn as breaklines.</li>
         <li><b>Check and run</b>: the app checks the setup before it runs.</li>
         <li><b>Results</b>: peak depth, speed, arrival time, gauges, and files to take away.</li>
       </ol>
@@ -111,7 +111,7 @@
               </label>
             </div>
             <div id="meshBox" hidden>
-              <p class="muted small">The quadtree runs acc and fv. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid.</p>
+              <p class="muted small">The quadtree runs acc and fv, including culverts, bridges and breaklines. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid. Weirs, roads, gates and pumps need the uniform grid. Losses run on the quadtree too, except ponded water soaking in.</p>
               <div class="row"><button id="meshPreview" class="small">Preview grid</button><label class="inline small"><input type="checkbox" id="meshShow" checked> Show on the map</label></div>
               <div id="meshInfo" class="info"></div>
             </div>
@@ -125,6 +125,7 @@
                     <option value="acc">acc - local inertial</option>
                     <option value="fv">fv - finite volume (FV1)</option>
                     <option value="nit">nit - sub-grid local inertial</option>
+                    <option value="subfv">subfv - sub-grid finite volume</option>
                     <option value="fv2">fv2 - second-order FV (second opinion)</option>
                     <option value="dg2">dg2 - discontinuous Galerkin (second opinion)</option>
                   </select>
@@ -208,12 +209,16 @@
           <!-- structures -->
           <div class="step" data-step="structures">
             <h3>Culverts, bridges and breaklines</h3>
-            <p class="muted">Optional. The road or rail fill stays in the DEM; a culvert carries water through it and a bridge opening limits flow under the deck. Culverts and bridges run on acc, fv and nit (every accuracy setting). A culvert can be set part blocked, by sediment on its floor or debris at its inlet. Sizes, inverts and levels are in metres; leave an invert or deck level empty to take it from the DEM.</p>
+            <p class="muted">Optional. The road or rail fill stays in the DEM; a culvert carries water through it and a bridge opening limits flow under the deck. Culverts and bridges run on acc, fv, fv2, dg2, subfv and nit. A culvert can be set part blocked, by sediment on its floor or debris at its inlet. Sizes, inverts and levels are in metres; leave an invert or deck level empty to take it from the DEM.</p>
             <div class="row"><button id="addCulvert">Add a culvert</button><button id="addBridge">Add a bridge</button></div>
             <div id="culvertList"></div>
             <div id="bridgeList"></div>
+            <h4>Weirs, roads, gates and pumps</h4>
+            <p class="muted small">A weir or road sets the flow over its crest (a road can name a culvert, and the two are reported as one crossing). A gate is an opening on a sill. A pump moves water from its intake to its outlet. They run on acc, fv, fv2, dg2, subfv and nit, on the uniform grid. Leave a weir or road crest empty to take the highest ground across the line from the DEM. Levels are metres.</p>
+            <div class="row"><button id="addWeir">Add a weir</button><button id="addRoad">Add a road</button><button id="addGate">Add a gate</button><button id="addPump">Add a pump</button></div>
+            <div id="structureList"></div>
             <h4>Breaklines</h4>
-            <p class="muted small">Road and rail fills, levees and dam crests narrower than a cell get averaged away and water sheets across them. A breakline puts the crest back on the cell edges, so water crosses only above it (acc and fv). Draw it along the top of the fill; leave the crest empty to take the highest ground across the line from the DEM.</p>
+            <p class="muted small">Road and rail fills, levees and dam crests narrower than a cell get averaged away and water sheets across them. A breakline puts the crest back on the cell edges, so water crosses only above it (acc, fv, fv2, dg2 and subfv; not nit). Draw it along the top of the fill; leave the crest empty to take the highest ground across the line from the DEM.</p>
             <div class="row"><button id="addBreakline">Add a breakline</button></div>
             <div id="breaklineList"></div>
           </div>
