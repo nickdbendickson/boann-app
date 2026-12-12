@@ -38,7 +38,7 @@ class RunStudy(QgsProcessingAlgorithm):
     DEM, EXTENT, PRESET, HOURS, N, LANDCOVER = "DEM", "EXTENT", "PRESET", "HOURS", "N", "LANDCOVER"
     BREACH, PEAK, TP, DUR, RAIN, RAINH = "BREACH", "PEAK", "TP", "DURATION", "RAIN_MM", "RAIN_H"
     CULVERTS, BRIDGES, GAUGES, NAME, FOLDER = "CULVERTS", "BRIDGES", "GAUGES", "NAME", "FOLDER"
-    BREAKLINES, QUADTREE, QTTOL = "BREAKLINES", "QUADTREE", "QUADTREE_TOL"
+    BREAKLINES, STRUCTURES, QUADTREE, QTTOL = "BREAKLINES", "STRUCTURES", "QUADTREE", "QUADTREE_TOL"
 
     def name(self):
         return "runstudy"
@@ -48,8 +48,8 @@ class RunStudy(QgsProcessingAlgorithm):
 
     def shortHelpString(self):
         return ("Runs Boann on a DEM: a dam-breach hydrograph at a point and/or rain on the whole "
-                "area, culverts and bridges from line layers (drawn upstream end first / along "
-                "the upstream deck edge), gauges from a point layer, Manning's n uniform or from "
+                "area, culverts, bridges, breaklines and weirs, roads, gates and pumps from line "
+                "layers, gauges from a point layer, Manning's n uniform or from "
                 "NLCD land cover. Screen = acc 10 m, Everyday = acc 4 m, Final = fv 4 m. The study "
                 "is written to the studies folder (it opens in the Boann app too), the checks "
                 "run first, and the results are loaded as layers with a PDF report.")
@@ -76,7 +76,8 @@ class RunStudy(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterFeatureSource(self.CULVERTS, "Culverts (lines, upstream end first)", [QgsProcessing.TypeVectorLine], optional=True))
         self.addParameter(QgsProcessingParameterFeatureSource(self.BRIDGES, "Bridges (lines along the upstream deck edge)", [QgsProcessing.TypeVectorLine], optional=True))
         self.addParameter(QgsProcessingParameterFeatureSource(self.BREAKLINES, "Breaklines (road / rail fills, levees: lines along the crest; crest_z field optional)", [QgsProcessing.TypeVectorLine], optional=True))
-        self.addParameter(QgsProcessingParameterBoolean(self.QUADTREE, "Quadtree grid (bigger cells where the ground is flat; acc and fv)", False))
+        self.addParameter(QgsProcessingParameterFeatureSource(self.STRUCTURES, "Weirs, roads, gates and pumps (lines; type field weir, road, gate or pump)", [QgsProcessing.TypeVectorLine], optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(self.QUADTREE, "Quadtree grid (bigger cells where the ground is flat; acc and fv, bridges included)", False))
         self.addParameter(QgsProcessingParameterNumber(self.QTTOL, "Quadtree: bigger cells where the ground varies less than (m)", QgsProcessingParameterNumber.Double, 0.10, minValue=0.02, maxValue=2.0))
         self.addParameter(QgsProcessingParameterFeatureSource(self.GAUGES, "Gauges (points)", [QgsProcessing.TypeVectorPoint], optional=True))
         self.addParameter(QgsProcessingParameterString(self.NAME, "Study name", "QGIS study"))
@@ -120,6 +121,7 @@ class RunStudy(QgsProcessingAlgorithm):
             for key, fn, kind in ((self.CULVERTS, common.culverts_from, "culverts"),
                                   (self.BRIDGES, common.bridges_from, "bridges"),
                                   (self.BREAKLINES, common.breaklines_from, "breaklines"),
+                                  (self.STRUCTURES, common.structures_from, "structures"),
                                   (self.GAUGES, common.points_from, "gauges")):
                 src = self.parameterAsSource(p, key, context)
                 cfg[kind] = fn(src, crs) if src is not None else []

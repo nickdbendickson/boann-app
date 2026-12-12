@@ -53,12 +53,17 @@ GPU (Metal).
    | Final | `fv` (FV1, shock-capturing) | 4 m |
 
    Run length and Manning's n are on this step too. *Advanced* holds the cell size, the solver
-   (acc, fv, nit, fv2, dg2) and the edges water leaves by.
+   (acc, fv, nit, subfv, fv2, dg2) and the edges water leaves by. **subfv** is sub-grid finite
+   volume: the app writes the DEM Boann reads as the fine grid and a `subgrid` factor from 1 to
+   8 so the solver cells match the cell size. Rain and losses do not run on subfv. Screen,
+   Everyday and Final stay acc, acc and fv.
 
    **Grid**: *uniform* (every cell the same size) or *quadtree*: cells grow to 2, 4 or 8 times
    the cell size where the ground under them varies less than 10, 25 or 50 cm, while channels,
    breaklines, inflows, culverts and gauges keep the finest cell. The quadtree runs acc (as
-   `accq`) and fv (as `fvq`; no bridges yet), and the results come back on the finest grid.
+   `accq`) and fv (as `fvq`, bridges included), and the results come back on the finest grid.
+   Losses run on it too, except ponded water soaking in. Weirs, roads, gates and pumps need
+   the uniform grid.
    *Preview grid* runs `boann mesh` and colours the bigger cells on the map with the cell count.
 
    **Find watershed**: click the outlet on the stream and the app traces what drains to it
@@ -72,19 +77,26 @@ GPU (Metal).
    starts from typical values and every value can be changed.
 3. **Water**: a dam breach (peak flow, time to peak, duration → a hydrograph), any flow
    hydrograph (hour, m3/s), and/or rain over the whole area (a total over hours, or a series).
-   **Losses** (off by default; acc, fv and nit on the uniform grid): the ground soaks up part of
+   **Losses** (off by default; acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv
+   except ponded water soaking in; not subfv): the ground soaks up part of
    the rain by curve number (one value, or from NLCD land cover and a soil group) or Green-Ampt
    (soil texture and starting wetness). Also: ponded water soaking in (Green-Ampt), frozen
    ground, snowmelt (a melt series and the snow water on the ground), soil recovery after a dry
    spell, and return flow (a share of the soaked-in water coming back over a time constant).
 4. **Structures and breaklines**: draw a culvert from its upstream end to its downstream end, and a
    bridge along its upstream deck edge. Culverts: pipe or box, size, barrels, inverts (empty =
-   the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv and nit.
-   Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on acc, fv and nit. A culvert can be part blocked (sediment on the floor or debris at the inlet).
+   the DEM's lowest bed at that end), barrel n, HDS-5 inlet type; they run on acc, fv, fv2, dg2,
+   subfv and nit.
+   Bridges: deck top, low chord (empty = from the road and a 1 m deck), piers; they run on the
+   same solvers, including the quadtree. A culvert can be part blocked (sediment on the floor or debris at the inlet).
    The road or rail fill stays in the DEM, so water that tops it flows over it.
+   **Weirs, roads, gates and pumps**: draw the line (a pump is intake, then outlet). They are
+   written as `works.geojson` (`structurefile`). A weir or road crest left empty is the highest
+   ground across the line. A gate needs an opening (m). A pump needs the level it switches on
+   and a flow. They run on acc, fv, fv2, dg2, subfv and nit, on the uniform grid.
    **Breaklines**: click along the top of a road or rail fill, levee or dam crest (double-click
    or Enter to finish). Boann puts the crest on the cell edges, so a fill narrower than a cell
-   still holds water back until it is topped (acc and fv). The crest is the one you type, or
+   still holds water back until it is topped (acc, fv, fv2, dg2 and subfv; not nit). The crest is the one you type, or
    the highest ground across the line on the source DEM (written as `crest_dem.asc`).
 5. **Gauges**: click points to get depth and speed over time.
 6. **Check and run**: the checks below run first, and the Run button stays off while anything
@@ -129,7 +141,8 @@ A red item stops the run. An amber one is a warning to read first.
   study.json          what you set up
   inputs/             an uploaded or downloaded DEM, the watershed, the land-cover cache
   model/case.toml     the Boann case: `boann run model/case.toml` repeats the app's run exactly
-  model/dem.asc, run.bci, run.bdy, storm.rain, points.csv, n.asc, culverts.txt, bridges.txt
+  model/dem.asc, run.bci, run.bdy, storm.rain, points.csv, n.asc, culverts.txt, bridges.txt,
+  breaklines.geojson, works.geojson
   model/results/      Boann's outputs (GeoTIFF, GeoJSON, CSV, run_run.json, the engine's grids)
 ```
 
@@ -212,7 +225,7 @@ set up studies in QGIS:
 - **A Boann dock** (toolbar button or Plugins > Boann): pick or make a study, choose the DEM
   layer, set the area from the map view or by drawing, find a watershed by clicking its outlet,
   pick Screen / Everyday / Final, place a breach on the map and/or add rain, take culverts,
-  bridges and gauges from line and point layers, Check, Run (in the background, with progress
+  bridges, breaklines, weirs, roads, gates, pumps and gauges from line and point layers, Check, Run (in the background, with progress
   and Cancel), and get the results as styled layers (peak depth, speed, arrival time, hazard
   class, flood extent) and the PDF report.
 - **Processing tools** (Boann > Run a flood study, Find the watershed above a point) for models,
@@ -220,7 +233,11 @@ set up studies in QGIS:
 
 Culvert lines run from the upstream end to the downstream end; fields used when present:
 `name, shape, span, rise` (or `diameter`), `barrels, inv_up, inv_dn, n, inlet`. Bridge lines run
-along the upstream deck edge; fields `name, deck_top, low_chord, piers, pier_width`. All metres.
+along the upstream deck edge; fields `name, deck_top, low_chord, piers, pier_width`. Weir, road,
+gate and pump lines need a `type` field (`weir`, `road`, `gate` or `pump`); a gate needs
+`opening` (m) and a pump needs `on` (m) and `q` (m3/s). Sizes and levels are metres. Weirs,
+roads, gates and pumps run on the uniform grid (acc, fv, fv2, dg2, subfv, nit), not on the
+quadtree.
 
 Studies are the same folders as the app's (`~/Boann Studies`), so a study made in QGIS opens in
 the app and the other way round. A DEM layer the app cannot read directly (a VRT, a JPEG-compressed
@@ -233,5 +250,5 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 ## Not yet (planned)
 
-- Editing the quadtree block map by hand; losses on the quadtree (Boann's quadtree engines refuse them).
+- Editing the quadtree block map by hand. Ponded water soaking in (run-on) does not run on the quadtree. NIT still uses Boann's default sub-grid factor on the model DEM; the app writes a fine DEM and a factor only for subfv.
 - An ensembles UI and a signed Windows installer.

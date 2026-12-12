@@ -19,9 +19,15 @@ study.json
     low_chord (None = from the DEM / deck depth), piers, pier_width}],
     breaklines [{name, pts: [[x, y], ...], crest_z (m, or None = the highest ground across the
     line on the source DEM)}]: road and rail fills, levees and dam crests put on the cell
-    edges, so water crosses them only above the crest (acc and fv; Boann 11.1.0),
-    mesh ("uniform", or "quadtree": bigger cells where the ground is flat; fv and acc; Boann
-    11.2.0), mesh_tol (m: a bigger cell is used where the ground under it varies less than this),
+    edges, so water crosses them only above the crest (acc, fv, fv2, dg2, subfv; Boann 14.11.0),
+    structures [{name, kind (weir|road|gate|pump), pts: [[x, y], ...], and the kind's fields}]:
+    weirs, roads, gates and pumps written as works.geojson (structurefile). On the uniform grid
+    for acc, fv, fv2, dg2, subfv and nit (Boann 14.11.0); the quadtree solvers refuse them.
+    A weir or road crest_z left empty is read from the source DEM, like a breakline. A gate's
+    opening is metres or [[hour, m], ...]. A pump needs an on level and a flow (q) or a curve
+    [[lift m, m3/s], ...]. A road may name a culvert (culvert),
+    mesh ("uniform", or "quadtree": bigger cells where the ground is flat; fv and acc), mesh_tol
+    (m: a bigger cell is used where the ground under it varies less than this),
     losses (None = all rain runs off; Boann 11.2.0 / 13.3.0) {method (scs | greenampt | none),
     cn, cn_landcover (true = curve numbers from NLCD land cover and the soil group hsg A-D),
     texture (Green-Ampt: one of TEXTURES), saturation (0-1, the soil's wetness at the start),
@@ -62,13 +68,13 @@ PRESETS = {
     "final": {"label": "Final", "solver": "fv", "cell": 4.0,
               "about": "Record runs. Shock-capturing finite volume (FV1) on 4 m cells."},
 }
-SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
+SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv", "nit")
 DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday", "cell": None,
             "solver": None, "roughness": 0.05, "hours": 24.0, "edges": "NSEW", "inflows": [],
             "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
             "watershed": None, "culverts": [], "bridges": [], "dem_source": None,
-            "breaklines": [], "mesh": "uniform", "mesh_tol": 0.10, "mesh_preview": None,
-            "report_basemap": "topo", "losses": None}
+            "breaklines": [], "structures": [], "mesh": "uniform", "mesh_tol": 0.10,
+            "mesh_preview": None, "report_basemap": "topo", "losses": None}
 # a change to any of these makes the last grid preview stale
 MESH_INPUTS = ("dem", "area", "preset", "cell", "mesh", "mesh_tol", "breaklines", "inflows",
                "culverts", "bridges", "gauges", "z_units")
@@ -78,19 +84,45 @@ HSG = ("A", "B", "C", "D")
 # USDA texture classes in the order `boann losses greenampt --texture` numbers them (1-11)
 TEXTURES = ("sand", "loamy sand", "sandy loam", "loam", "silt loam", "sandy clay loam",
             "clay loam", "silty clay loam", "sandy clay", "silty clay", "clay")
-LOSS_SOLVERS = ("acc", "fv", "nit")
+# What the vendored Boann 14.11.0 actually runs (hydro/version.py, hydro/tomldeck.py,
+# hydro/fvdeck.py refuse_* and the engines). Screen / Everyday / Final stay acc / acc / fv.
+# Culverts and bridges: uniform acc, fv, fv2 (14.10), dg2 (14.4), subfv (14.11), nit,
+# and on the quadtree accq (12.4) and fvq (bridges 13.9).
+CULVERT_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv", "nit")
+BRIDGE_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv", "nit")
+# Breaklines: acc, fv, fv2 (14.10), dg2 (14.5), subfv (14.11), including quadtree acc/fv.
+# NIT stops on a breakline file.
+BREAKLINE_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv")
+# Rainfall, and the losses that ride on it (SCS, Green-Ampt, snowmelt, return flow):
+# acc, fv, fv2 (14.10), dg2 (14.8), nit. Sub-grid FV still refuses rainfall (and snowmelt,
+# which the deck reader turns into rainfall). Quadtree acc/fv run losses except run-on.
+LOSS_SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
+RAIN_SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
+# Weirs, roads, gates, pumps (structurefile): the same uniform solvers as culverts.
+# fvq and accq stop on a structure file.
+STRUCTURE_KINDS = ("weir", "road", "gate", "pump")
+STRUCTURE_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv", "nit")
 CULVERT_SHAPES = ("box", "pipe")
 CULVERT_INLETS = ("", "box_wingwall_30_75", "box_wingwall_90_15", "box_wingwall_0",
                   "pipe_concrete_square_headwall", "pipe_concrete_groove_headwall",
                   "pipe_concrete_groove_projecting", "pipe_cmp_headwall", "pipe_cmp_mitered",
                   "pipe_cmp_projecting")
-# solvers that run each kind of structure in the bundled Boann
-CULVERT_SOLVERS = ("acc", "fv", "nit")
-BRIDGE_SOLVERS = ("acc", "fv", "nit")        # fv and nit from Boann 10.11.0
-BREAKLINE_SOLVERS = ("acc", "fv")            # Boann 11.1.0
-QUADTREE_SOLVERS = ("acc", "fv")             # fvq (11.2.0) and accq (11.4.0)
-QUADTREE_BRIDGE_SOLVERS = ("acc",)           # accq has bridges (11.5.0), fvq not yet
+QUADTREE_SOLVERS = ("acc", "fv")             # accq (12.3) and fvq (12.1)
+QUADTREE_BRIDGE_SOLVERS = ("acc", "fv")      # accq (12.4) and fvq (13.9)
+# empty: both quadtree engines stop on structurefile
+QUADTREE_STRUCTURE_SOLVERS = ()
+# engine_subfv.MAX_R: the kernel's per-cell scratch is r*r and stops above 8.
+# (tomldeck allows 1..16 because NIT does; this app never writes that for subfv.)
+SUBFV_MAX_R = 8
 MESH_TOLS = (0.10, 0.25, 0.50)               # the choices the app offers (m)
+
+
+def solver_phrase(names, conj="and"):
+    """'acc, fv and nit' (or 'or') for a check message."""
+    names = [str(n) for n in names]
+    if len(names) <= 1:
+        return "".join(names)
+    return "{} {} {}".format(", ".join(names[:-1]), conj, names[-1])
 
 
 class StudyError(ValueError):
@@ -266,6 +298,7 @@ class Study(object):
             d["crest_z"] = None if v in (None, "") else _number(v, "breakline crest")
             lines.append(d)
         c["breaklines"] = lines
+        c["structures"] = _structures(c.get("structures"))
         if c["report_basemap"] not in ("topo", "imagery", "none"):
             raise StudyError("the report's basemap is topo, imagery or none")
         if c["mesh"] not in ("uniform", "quadtree"):
@@ -298,12 +331,40 @@ class Study(object):
     @property
     def cell(self):
         """The model's cell size in metres: the one asked for, else the preset's, never finer
-        than the DEM."""
+        than the DEM. For sub-grid FV this is the solver (coarse) cell."""
         want = self.cfg["cell"] or PRESETS[self.cfg["preset"]]["cell"]
         g = self.source_dem() if self.cfg["dem"] else None
         if g is not None and g.dx * self.k > want:
             return g.dx * self.k
         return float(want)
+
+    @property
+    def subgrid_r(self):
+        """Sub-grid factor written for subfv, or None for every other solver.
+
+        The deck DEM is the fine grid and `subgrid r` (1 to 8) makes each solver cell r by r
+        fine cells. r is the whole number that puts the solver cells on `cell`, and is written
+        explicitly so Boann does not apply its default of 4. NIT is left as it is: the app
+        still writes NIT the model DEM with no factor, and Boann's own default applies."""
+        if self.solver != "subfv":
+            return None
+        if not self.cfg.get("dem"):
+            return 1
+        fine = self.area_dem().dx * self.k
+        want = self.cell
+        if fine <= 0:
+            return 1
+        r = int(want / fine + 0.5)
+        return min(SUBFV_MAX_R, max(1, r))
+
+    @property
+    def dem_cell(self):
+        """Cell size (m) of the DEM written for Boann. Sub-grid FV writes a fine DEM of
+        cell / r; every other solver writes the solver cell."""
+        r = self.subgrid_r
+        if not r:
+            return self.cell
+        return self.cell / float(r)
 
     @property
     def k(self):
@@ -375,8 +436,10 @@ class Study(object):
         return g
 
     def model_dem_native(self):
-        """The model's cells in the DEM's own units (before a feet DEM is put in metres)."""
-        return raster.resample(self.area_dem(), self.cell / self.k)
+        """The model's cells in the DEM's own units (before a feet DEM is put in metres).
+        Sub-grid FV resamples to the fine cell (solver cell / r); anything else, to the
+        solver cell, as before."""
+        return raster.resample(self.area_dem(), self.dem_cell / self.k)
 
     def model_dem(self):
         """The grid Boann runs, in metres (coordinates and heights)."""
@@ -556,42 +619,112 @@ class Study(object):
         return t
 
     def write_breaklines(self, g, notes):
-        """breaklines.geojson (metres) and, for lines with no crest given, crest_dem.asc: the
-        study area's DEM at its own cell size (finer than the model, or the same), cut to the
-        lines with a margin, so Boann reads each crest as the highest ground across the line."""
+        """breaklines.geojson (metres). A line with no crest is filled from crest_dem.asc, which
+        write_model writes once for every such line (breaklines and weirs / roads share it)."""
         k = self.k
         feats = []
-        need_dem = False
         for b in self.cfg["breaklines"]:
             props = {"name": b["name"]}
             if b["crest_z"] is not None:
                 props["crest_z"] = b["crest_z"]
-            else:
-                need_dem = True
             feats.append({"type": "Feature", "properties": props,
                           "geometry": {"type": "LineString",
                                        "coordinates": [[x * k, y * k] for x, y in b["pts"]]}})
         with open(os.path.join(self.model, "breaklines.geojson"), "w", encoding="utf-8") as f:
             json.dump({"type": "FeatureCollection", "features": feats}, f)
-        out = {"breaklines": "breaklines.geojson"}
-        if need_dem:
-            src = self.area_dem()
-            xs = [x for b in self.cfg["breaklines"] for x, _ in b["pts"]]
-            ys = [y for b in self.cfg["breaklines"] for _, y in b["pts"]]
-            m = 3 * self.cell / k + 20.0 / k
-            cut = raster.clip(src, min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m)
-            if cut.nx * cut.ny > 40e6:
-                raise StudyError("the breaklines span {:,} DEM cells; give them a crest "
-                                 "elevation or draw them in a smaller area".format(
-                                     cut.nx * cut.ny))
-            if k != 1.0 or self.zk != 1.0:
-                cut = raster.scale_grid(cut, k, self.zk)
-            raster.write_asc(os.path.join(self.model, "crest_dem.asc"), cut)
-            out["breakline_dem"] = "crest_dem.asc"
+        notes.append("{} breakline(s) on the cell edges".format(len(feats)))
+        return {"breaklines": "breaklines.geojson"}
+
+    def write_structures(self, g, notes):
+        """works.geojson (metres): one LineString per weir, road, gate or pump. Boann reads it
+        as structurefile. A weir or road with no crest uses the same crest DEM as a breakline."""
+        k = self.k
+        feats = []
+        for s in self.cfg.get("structures") or []:
+            props = {"name": s["name"], "type": s["kind"]}
+            if s["kind"] in ("weir", "road"):
+                if s.get("crest_z") is not None:
+                    props["crest_z"] = s["crest_z"]
+                for key in ("c", "n"):
+                    if s.get(key) is not None:
+                        props[key] = s[key]
+                if s["kind"] == "road" and s.get("culvert"):
+                    props["culvert"] = s["culvert"]
+            elif s["kind"] == "gate":
+                if s.get("sill") is not None:
+                    props["sill"] = s["sill"]
+                props["opening"] = s["opening_series"] if s.get("opening_series") \
+                    else s["opening"]
+                for key in ("cc", "cs", "width", "c", "n"):
+                    if s.get(key) is not None:
+                        props[key] = s[key]
+            else:
+                if s.get("on") is None:
+                    raise StudyError("pump {}: give the level it switches on (m)".format(s["name"]))
+                props["on"] = s["on"]
+                if s.get("off") is not None:
+                    props["off"] = s["off"]
+                if s.get("curve"):
+                    props["curve"] = s["curve"]
+                elif s.get("q") is not None:
+                    props["q"] = s["q"]
+                else:
+                    raise StudyError("pump {}: give a flow (m3/s) or a lift curve".format(s["name"]))
+                if s.get("radius"):
+                    props["radius"] = s["radius"]
+            feats.append({"type": "Feature", "properties": props,
+                          "geometry": {"type": "LineString",
+                                       "coordinates": [[x * k, y * k] for x, y in s["pts"]]}})
+        with open(os.path.join(self.model, "works.geojson"), "w", encoding="utf-8") as f:
+            json.dump({"type": "FeatureCollection", "features": feats}, f)
+        notes.append("{} structure(s) (weirs, roads, gates, pumps) in works.geojson".format(
+            len(feats)))
+        return {"structures": "works.geojson"}
+
+    def _crest_sources(self):
+        """Polylines (DEM coordinates) whose crest Boann should read from the source DEM, and a
+        short name for the note ('breakline' keeps the wording a breakline-only case has always
+        used)."""
+        lines, bits = [], []
+        if any(b.get("crest_z") is None for b in self.cfg.get("breaklines") or []):
+            lines += [b["pts"] for b in self.cfg["breaklines"] if b.get("crest_z") is None]
+            bits.append("breakline")
+        structures = self.cfg.get("structures") or []
+        if any(s["kind"] in ("weir", "road") and s.get("crest_z") is None for s in structures):
+            lines += [s["pts"] for s in structures
+                      if s["kind"] in ("weir", "road") and s.get("crest_z") is None]
+            bits.append("weir and road")
+        if not lines:
+            return [], None
+        if bits == ["breakline"]:
+            what = "breakline"
+        elif bits == ["weir and road"]:
+            what = "weir and road"
+        else:
+            what = "breakline, weir and road"
+        return lines, what
+
+    def _write_crest_dem(self, lines, notes, what):
+        """crest_dem.asc: the study area's DEM at its own cell size, cut to the lines with a
+        margin, so Boann reads each crest as the highest ground across the line."""
+        k = self.k
+        src = self.area_dem()
+        xs = [x for line in lines for x, _ in line]
+        ys = [y for line in lines for _, y in line]
+        m = 3 * self.cell / k + 20.0 / k
+        cut = raster.clip(src, min(xs) - m, min(ys) - m, max(xs) + m, max(ys) + m)
+        if cut.nx * cut.ny > 40e6:
+            raise StudyError("the crests span {:,} DEM cells; give them a crest elevation or "
+                             "draw them in a smaller area".format(cut.nx * cut.ny))
+        if k != 1.0 or self.zk != 1.0:
+            cut = raster.scale_grid(cut, k, self.zk)
+        raster.write_asc(os.path.join(self.model, "crest_dem.asc"), cut)
+        if what == "breakline":
             notes.append("breakline crests read from the source DEM ({:g} m cells) as the highest "
                          "ground across each line".format(cut.dx))
-        notes.append("{} breakline(s) on the cell edges".format(len(feats)))
-        return out
+        else:
+            notes.append("{} crests read from the source DEM ({:g} m cells) as the highest "
+                         "ground across each line".format(what, cut.dx))
 
     # ------------------------------------------------------------ writing the model
 
@@ -603,7 +736,7 @@ class Study(object):
         for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml",
                      "n.asc", "culverts.txt", "bridges.txt", "app_notes.json", "melt.rain",
                      "lc.asc", "hsg.asc", "cn.asc", "tex.asc", "ga_ks.asc", "ga_psi.asc",
-                     "ga_dtheta.asc", "breaklines.geojson", "crest_dem.asc"):
+                     "ga_dtheta.asc", "breaklines.geojson", "crest_dem.asc", "works.geojson"):
             p = os.path.join(self.model, name)
             if os.path.exists(p):
                 os.remove(p)
@@ -655,6 +788,10 @@ class Study(object):
             output["pointfile"] = "points.csv"
             output["sampleint"] = max(30.0, min(600.0, sim_s / 500.0))
         domain = {"dem": "dem.asc", "roughness": self.cfg["roughness"]}
+        if self.solver == "subfv":
+            # [domain] r is the deck word "subgrid" (tomldeck). Written even when it is 1, so
+            # subfv does not fall back to its default of 4 and coarsen the grid again.
+            domain["r"] = int(self.subgrid_r or 1)
         notes = []
         if self.cfg.get("landcover"):
             from . import fetch
@@ -678,6 +815,12 @@ class Study(object):
             sources["bridges"] = "bridges.txt"
         if self.cfg.get("breaklines"):
             sources.update(self.write_breaklines(g, notes))
+        if self.cfg.get("structures"):
+            sources.update(self.write_structures(g, notes))
+        crest_lines, crest_what = self._crest_sources()
+        if crest_lines:
+            self._write_crest_dem(crest_lines, notes, crest_what)
+            sources["breakline_dem"] = "crest_dem.asc"
         mesh = None
         if self.quadtree:
             mesh = {"kind": "quadtree", "tol": self.cfg["mesh_tol"], "refine_channels": True,
@@ -686,6 +829,9 @@ class Study(object):
                          "{:g} m; channels, breaklines, inflows and culverts kept at {:g} m"
                          .format(8 * g.dx, self.cfg["mesh_tol"], g.dx))
         losses_table = self._write_losses(g, notes)
+        if self.solver == "subfv":
+            notes.append("sub-grid FV: fine DEM {:g} m, solver cells {:g} m (subgrid {})".format(
+                g.dx, self.cell, int(self.subgrid_r or 1)))
         with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
             json.dump(notes, f, indent=1)
         if g.epsg and k == 1.0:
@@ -764,6 +910,90 @@ class Study(object):
         p = os.path.join(self.model, "results")
         if os.path.isdir(p):
             shutil.rmtree(p)
+
+
+def _opt_num(q, key, what, lo=None, hi=None):
+    v = q.get(key)
+    if v in (None, ""):
+        return None
+    x = _number(v, what)
+    if lo is not None and x < lo:
+        raise StudyError("{} must be {} or more".format(what, lo))
+    if hi is not None and x > hi:
+        raise StudyError("{} must be {} or less".format(what, hi))
+    return x
+
+
+def _line_length(pts):
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+def _structures(items):
+    """Weirs, roads, gates and pumps checked for kind and range."""
+    out, names = [], set()
+    for i, q in enumerate(items or []):
+        if not isinstance(q, dict):
+            raise StudyError("a structure must be a weir, road, gate or pump")
+        kind = str(q.get("kind") or q.get("type") or "").strip().lower()
+        if kind not in STRUCTURE_KINDS:
+            raise StudyError("a structure is a weir, road, gate or pump")
+        name = safe_name(q.get("name"), "{}{}".format(kind, i + 1))
+        if name in names:
+            raise StudyError("two structures are named {}".format(name))
+        names.add(name)
+        pts = q.get("pts")
+        if pts is None and all(k in q for k in ("x1", "y1", "x2", "y2")):
+            pts = [[q["x1"], q["y1"]], [q["x2"], q["y2"]]]
+        if not isinstance(pts, list) or len(pts) < 2 or len(pts) > 5000:
+            raise StudyError("{} {}: 2 to 5000 points".format(kind, name))
+        pts = [[_number(p[0], kind + " x"), _number(p[1], kind + " y")] for p in pts]
+        if _line_length(pts) <= 0:
+            raise StudyError("{} {}: the line has no length".format(kind, name))
+        d = {"name": name, "kind": kind, "pts": pts,
+             "crest_z": _opt_num(q, "crest_z", "crest"),
+             "c": _opt_num(q, "c", "weir coefficient", 0),
+             "n": _opt_num(q, "n", "Villemonte n", 0.1),
+             "sill": _opt_num(q, "sill", "sill"),
+             "cc": _opt_num(q, "cc", "gate Cc", 0),
+             "cs": _opt_num(q, "cs", "gate Cs", 0),
+             "width": _opt_num(q, "width", "gate width", 0),
+             "on": _opt_num(q, "on", "pump on level"),
+             "off": _opt_num(q, "off", "pump off level"),
+             "q": _opt_num(q, "q", "pump flow", 0),
+             "radius": _opt_num(q, "radius", "pump radius", 0)}
+        ref = str(q.get("culvert") or "").strip()
+        d["culvert"] = safe_name(ref) if ref else None
+        series = q.get("opening_series")
+        if series:
+            d["opening_series"] = [[_number(t, "opening hour"), _number(v, "opening")]
+                                   for t, v in series]
+            if any(v < 0 for _t, v in d["opening_series"]):
+                raise StudyError("gate {}: openings must be 0 or more".format(name))
+            d["opening"] = None
+        else:
+            d["opening_series"] = None
+            d["opening"] = _opt_num(q, "opening", "gate opening", 0)
+        curve = q.get("curve")
+        if curve:
+            pts_c = [[_number(a, "pump lift"), _number(b, "pump flow")] for a, b in curve]
+            if any(b < 0 for _a, b in pts_c):
+                raise StudyError("pump {}: pump flows must be 0 or more".format(name))
+            if any(b2[0] <= b1[0] for b1, b2 in zip(pts_c, pts_c[1:])):
+                raise StudyError("pump {}: the curve's lifts must rise".format(name))
+            d["curve"] = pts_c
+        else:
+            d["curve"] = None
+        if kind == "gate" and d["opening"] is None and not d["opening_series"]:
+            raise StudyError("gate {}: give an opening (m), or a series of hour and opening"
+                             .format(name))
+        if kind == "pump":
+            if d["on"] is not None and d["off"] is not None and d["off"] > d["on"]:
+                raise StudyError("pump {}: the off level must not be above the on level".format(
+                    name))
+            if d["on"] is not None and d["q"] is None and not d["curve"]:
+                raise StudyError("pump {}: give a flow (m3/s) or a lift curve".format(name))
+        out.append(d)
+    return out
 
 
 def _losses(q):

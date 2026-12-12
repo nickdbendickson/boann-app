@@ -262,6 +262,9 @@ class StudyTests(unittest.TestCase):
         bdy = open(os.path.join(s.model, "run.bdy")).read().splitlines()
         self.assertEqual(float(bdy[4].split()[0]), 80 / 4.0)       # per unit width
         self.assertIn("a_b,", open(os.path.join(s.model, "points.csv")).read())
+        self.assertNotIn("\nr =", text)
+        self.assertNotIn("works.geojson", text)
+        self.assertIn('name = "acc"', text)
 
     def test_losses_settings_and_checks(self):
         s = self.study()
@@ -306,10 +309,14 @@ class StudyTests(unittest.TestCase):
                       "losses": {"method": "none", "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
             self.assertFalse(any("nothing puts water" in t for t in checks.blocking(f)), f)
-            # Boann's quadtree engines refuse losses
+            # quadtree acc/fv run losses; run-on is still refused
             s.update({"mesh": "quadtree"})
             f, _ = checks.run_checks(s)
-            self.assertTrue(any("uniform grid only" in t for t in checks.blocking(f)), f)
+            self.assertFalse(checks.blocking(f), f)
+            s.update({"losses": {"method": "greenampt", "runon": True,
+                                 "melt": [[0, 5], [10, 5]], "swe": 30}})
+            f, _ = checks.run_checks(s)
+            self.assertTrue(any("run-on" in t for t in checks.blocking(f)), f)
         finally:
             engine.losses_level = old
 
@@ -344,18 +351,153 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(any("invert" in n for n in notes))
         f, _ = checks.run_checks(s)
         self.assertFalse(checks.blocking(f), f)
-        s.update({"preset": "final"})                     # fv: culverts and bridges (11.0)
+        s.update({"preset": "final"})                     # fv: culverts and bridges
         self.assertFalse(checks.blocking(checks.run_checks(s)[0]))
-        s.update({"solver": "fv2"})
-        stop = checks.blocking(checks.run_checks(s)[0])
-        self.assertTrue(any("Culverts run" in t for t in stop), stop)
-        self.assertTrue(any("Bridges run" in t for t in stop), stop)
+        for solver in ("fv2", "dg2", "subfv", "nit"):
+            s.update({"solver": solver})
+            self.assertFalse(checks.blocking(checks.run_checks(s)[0]), solver)
         self.assertRaises(StudyError, s.update, {"culverts": [{"x1": 0, "y1": 0, "x2": 1,
                                                                "y2": 1, "blocked": 0.95}]})
         self.assertRaises(StudyError, s.update, {"bridges": [{"x1": 0, "y1": 0, "x2": 1, "y2": 1,
                                                               "deck_top": 1, "low_chord": 2}]})
         self.assertRaises(StudyError, s.update, {"culverts": [{"x1": 0, "y1": 0, "x2": 1,
                                                                "y2": 1, "shape": "oval"}]})
+
+    def test_solver_feature_matrix(self):
+        """Boann 14.11.0: each newly allowed combination passes, and each still-refused one
+        stops with a message that names the feature."""
+        x0, y0 = self.src
+        culvert = {"name": "c1", "x1": x0 + 200, "y1": y0, "x2": x0 + 220, "y2": y0,
+                   "shape": "pipe", "rise": 1.2}
+        bridge = {"name": "b1", "x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300, "y2": y0 + 40,
+                  "low_chord": 401.0, "deck_top": 403.0}
+        wall = {"name": "fill", "pts": [[x0 + 400, y0 - 80], [x0 + 400, y0 + 80]], "crest_z": 412.0}
+        weir = {"name": "w", "kind": "weir", "pts": [[x0 + 250, y0 - 40], [x0 + 250, y0 + 40]],
+                "crest_z": 411.0}
+        rain = [[0, 10], [1, 10]]
+        losses = {"method": "scs", "cn": 75}
+        runon = {"method": "greenampt", "runon": True}
+
+        def stops(solver, **kw):
+            kw.setdefault("inflows", self.study().cfg["inflows"])
+            return checks.blocking(checks.run_checks(self.study(solver=solver, **kw))[0])
+
+        for solver in ("acc", "fv", "fv2", "dg2", "subfv", "nit"):
+            self.assertFalse(stops(solver, culverts=[culvert], bridges=[bridge]), solver)
+            self.assertFalse(stops(solver, structures=[weir]), solver)
+        for solver in ("acc", "fv", "fv2", "dg2", "subfv"):
+            self.assertFalse(stops(solver, breaklines=[wall]), solver)
+        self.assertTrue(any("Breaklines" in t for t in stops("nit", breaklines=[wall])))
+        for solver in ("fv2", "dg2", "subfv", "nit"):
+            self.assertTrue(any("quadtree" in t for t in stops(solver, mesh="quadtree")), solver)
+        self.assertFalse(stops("fv", mesh="quadtree", bridges=[bridge]))
+        self.assertFalse(stops("acc", mesh="quadtree", bridges=[bridge], breaklines=[wall]))
+        self.assertTrue(any("quadtree" in t for t in stops("fv", mesh="quadtree", structures=[weir])))
+        self.assertTrue(any("quadtree" in t for t in stops("acc", mesh="quadtree", structures=[weir])))
+        self.assertTrue(any("Rainfall" in t for t in stops("subfv", rain=rain, inflows=[])))
+        self.assertFalse(stops("fv2", rain=rain, inflows=[]))
+        self.assertFalse(stops("dg2", rain=rain, inflows=[], losses=losses))
+        for solver in ("acc", "fv", "fv2", "dg2", "nit"):
+            self.assertFalse(stops(solver, rain=rain, inflows=[], losses=losses), solver)
+        self.assertTrue(any("Losses" in t for t in stops(
+            "subfv", rain=rain, inflows=[], losses=losses)))
+        self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=losses))
+        self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=losses))
+        self.assertTrue(any("run-on" in t for t in stops(
+            "acc", mesh="quadtree", rain=rain, inflows=[], losses=runon)))
+        self.assertFalse(stops("fv2", rain=rain, inflows=[], losses=runon))
+        road = {"name": "rd", "kind": "road", "pts": [[x0 + 200, y0 - 30], [x0 + 200, y0 + 30]],
+                "culvert": "missing"}
+        self.assertTrue(any("culvert" in t for t in stops("fv", structures=[road])))
+        self.assertFalse(stops("fv", culverts=[culvert], structures=[{
+            "name": "rd", "kind": "road", "pts": [[x0 + 200, y0 - 30], [x0 + 200, y0 + 30]],
+            "culvert": "c1"}]))
+        bad = Study(os.path.join(self.tmp, "badgate"))
+        self.assertRaises(StudyError, bad.update, {
+            "dem": self.dem, "structures": [{
+                "kind": "gate", "pts": [[x0, y0], [x0 + 10, y0]]}]})
+        self.assertRaises(StudyError, self.study().update, {"structures": [{
+            "kind": "pump", "pts": [[x0, y0], [x0 + 10, y0]], "on": 5, "off": 6, "q": 1}]})
+        bare = self.study(structures=[{"kind": "pump", "pts": [[x0, y0], [x0 + 20, y0]], "q": 1}])
+        self.assertTrue(any("switches on" in t for t in checks.blocking(checks.run_checks(bare)[0])))
+
+    def test_subfv_writes_fine_dem_and_factor(self):
+        """subfv writes [domain] r and a fine DEM. r = 1 is written too, so Boann does not
+        apply its default of 4. An everyday acc case does not gain either."""
+        s = self.study(solver="subfv")
+        self.assertEqual(s.subgrid_r, 1)
+        self.assertAlmostEqual(s.dem_cell, s.cell)
+        case = s.write_model()
+        text = open(case).read()
+        self.assertIn('name = "subfv"', text)
+        self.assertIn("r = 1.0", text)
+        sys.path.insert(0, engine.VENDOR)
+        from boann.hydro.tomldeck import read_case
+        lines, name, _backend, _notes = read_case(case)
+        self.assertEqual(name, "subfv")
+        self.assertIn(("subgrid", "1"), lines)
+        g = raster.read_asc(os.path.join(s.model, "dem.asc"))
+        self.assertAlmostEqual(g.dx, 4.0)
+        self.assertAlmostEqual(g.dx * s.subgrid_r, s.cell)
+        dem, src = valley(self.tmp, dx=2.0, ny=40, nx=40)
+        s2 = Study(os.path.join(self.tmp, "fine"))
+        s2.update({"dem": dem, "hours": 1.0, "solver": "subfv", "cell": 10.0,
+                   "inflows": [{"name": "q", "x": src[0], "y": src[1],
+                                "series": breach_series(80, 0.25, 1.0)}]})
+        self.assertEqual(s2.subgrid_r, 5)
+        self.assertAlmostEqual(s2.dem_cell, 2.0)
+        text = open(s2.write_model()).read()
+        self.assertIn("r = 5.0", text)
+        g = raster.read_asc(os.path.join(s2.model, "dem.asc"))
+        self.assertAlmostEqual(g.dx, 2.0, places=6)
+        self.assertAlmostEqual(g.dx * s2.subgrid_r, s2.cell, places=6)
+        bdy = open(os.path.join(s2.model, "run.bdy")).read().splitlines()
+        self.assertAlmostEqual(float(bdy[4].split()[0]), 80 / g.dx, places=4)
+        # factor caps at 8, and the fine DEM is resampled so the solver cells stay put
+        z = np.full((30, 30), 100.0)
+        p = os.path.join(self.tmp, "fine1.asc")
+        raster.write_asc(p, raster.Grid(z, 500000.0, 5000000.0, 1.0, 26914, "m", False))
+        s3 = Study(os.path.join(self.tmp, "cap"))
+        s3.update({"dem": p, "hours": 1.0, "solver": "subfv", "cell": 10.0,
+                   "inflows": [{"name": "q", "x": 500010.0, "y": 5000010.0,
+                                "series": [[0, 1], [1, 1]]}]})
+        self.assertEqual(s3.subgrid_r, 8)
+        self.assertAlmostEqual(s3.dem_cell, 1.25)
+        f, _ = checks.run_checks(s3)
+        self.assertTrue(any(lv == "warn" and "factor" in t for lv, t in f), f)
+        self.assertFalse(checks.blocking(f), f)
+
+    def test_structures_written(self):
+        x0, y0 = self.src
+        s = self.study(
+            culverts=[{"name": "c1", "x1": x0 + 180, "y1": y0, "x2": x0 + 200, "y2": y0,
+                       "shape": "box", "span": 2, "rise": 1.2}],
+            structures=[
+                {"name": "w 1", "kind": "weir", "pts": [[x0 + 220, y0 - 20], [x0 + 240, y0 + 20]]},
+                {"kind": "gate", "pts": [[x0 + 260, y0 - 10], [x0 + 260, y0 + 10]],
+                 "opening": 0.4, "sill": 400.0},
+                {"kind": "pump", "pts": [[x0 + 280, y0], [x0 + 320, y0]], "on": 401.0,
+                 "off": 400.0, "q": 2.0},
+                {"kind": "road", "pts": [[x0 + 180, y0 - 15], [x0 + 180, y0 + 15]],
+                 "culvert": "c1", "crest_z": 404.0}])
+        self.assertFalse(checks.blocking(checks.run_checks(s)[0]))
+        text = open(s.write_model()).read()
+        self.assertIn('structures = "works.geojson"', text)
+        self.assertIn('breakline_dem = "crest_dem.asc"', text)
+        gj = json.load(open(os.path.join(s.model, "works.geojson")))
+        kinds = [f["properties"]["type"] for f in gj["features"]]
+        self.assertEqual(kinds, ["weir", "gate", "pump", "road"])
+        weir, gate, pump, road = [f["properties"] for f in gj["features"]]
+        self.assertEqual(weir["name"], "w_1")
+        self.assertNotIn("crest_z", weir)
+        self.assertEqual(gate["opening"], 0.4)
+        self.assertEqual(gate["sill"], 400.0)
+        self.assertEqual(pump["on"], 401.0)
+        self.assertEqual(pump["q"], 2.0)
+        self.assertEqual(road["culvert"], "c1")
+        self.assertTrue(os.path.isfile(os.path.join(s.model, "crest_dem.asc")))
+        notes = json.load(open(os.path.join(s.model, "app_notes.json")))
+        self.assertTrue(any("weir and road" in n for n in notes), notes)
 
     def test_watershed(self):
         """A valley draining east: the watershed above a point on the channel holds the valley
@@ -436,7 +578,7 @@ class NoDg2Tests(unittest.TestCase):
         self.assertEqual(os.listdir(pre), ["libmf_fv_omp.so"])
         self.assertFalse(os.path.exists(os.path.join(root, "boann", "hydro", "engine_dg2.py")))
         os.environ["BOANN_HOME"] = root
-        self.assertEqual(engine.solvers(), ["acc", "fv", "fv2", "nit"])
+        self.assertEqual(engine.solvers(), ["acc", "fv", "fv2", "subfv", "nit"])
         s = Study(os.path.join(self.tmp, "s"))
         self.assertRaises(StudyError, s.update, {"solver": "dg2"})
         s.update({"solver": "fv2"})
@@ -448,6 +590,7 @@ class NoDg2Tests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("'dg2'", r.stdout)
         self.assertIn("'fv2'", r.stdout)
+        self.assertIn("'subfv'", r.stdout)
         # Boann itself still starts and lists every other solver
         rc, so, se = engine.call("version")
         self.assertEqual(rc, 0, se)
@@ -648,13 +791,16 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(sum(st["by_size"].values()), st["cells"])
                 self.assertTrue(os.path.isfile(os.path.join(s.model, "results",
                                                             "run_blocks.asc")))
-            # the quadtree fv has no bridges yet: the checks stop it
+            # quadtree fv runs bridges (Boann 13.9.0); weirs still need the uniform grid
             s = Study(os.path.join(tmp, "qtbridge"))
             s.update({"dem": dem, "preset": "final", "mesh": "quadtree", "rain": [[0, 10], [1, 10]],
                       "bridges": [{"x1": x0 + 300, "y1": y0 - 40, "x2": x0 + 300,
                                    "y2": y0 + 40}]})
+            self.assertFalse(checks.blocking(checks.run_checks(s)[0]))
+            s.update({"structures": [{"name": "w", "kind": "weir", "crest_z": 412.0,
+                                      "pts": [[x0 + 300, y0 - 40], [x0 + 300, y0 + 40]]}]})
             stop = checks.blocking(checks.run_checks(s)[0])
-            self.assertTrue(any("quadtree fv" in t for t in stop), stop)
+            self.assertTrue(any("quadtree" in t for t in stop), stop)
         finally:
             if old is not None:
                 os.environ["HOME"] = old

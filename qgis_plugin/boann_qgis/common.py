@@ -22,7 +22,9 @@ from qgis.core import (QgsColorRampShader, QgsCoordinateReferenceSystem,  # noqa
 from qgis.PyQt.QtGui import QColor  # noqa: E402
 
 from boann_app import checks, engine, raster, report, results  # noqa: E402,F401
-from boann_app.study import PRESETS, Study, StudyError, breach_series, safe_name  # noqa: E402,F401
+from boann_app.study import (PRESETS, Study, StudyError, breach_series, safe_name,  # noqa: E402,F401
+                             BREAKLINE_SOLVERS, BRIDGE_SOLVERS, CULVERT_SOLVERS,
+                             STRUCTURE_SOLVERS, solver_phrase)
 from boann_app.version import APP_VERSION  # noqa: E402,F401
 
 WORKSPACE = os.path.join(os.path.expanduser("~"), "Boann Studies")
@@ -185,6 +187,40 @@ def breaklines_from(layer, dem_crs):
             pts = [list(to_dem_crs(dem_crs, lcrs, p.x(), p.y())) for p in part]
             out.append({"name": name if len(parts) == 1 else "{}_{}".format(name, j + 1),
                         "pts": pts, "crest_z": _field(f, ("crest_z", "crest"))})
+    return out
+
+
+def structures_from(layer, dem_crs):
+    """Weirs, roads, gates and pumps from a line layer. The type field is weir, road, gate or
+    pump. Other fields, when present: crest_z, c, n, culvert (a road), sill, opening, width
+    (a gate), on, off, q, radius (a pump). A line with no known type is left out."""
+    out = []
+    if layer is None:
+        return out
+    lcrs = _crs(layer)
+    for i, f in enumerate(layer.getFeatures()):
+        g = f.geometry()
+        if g.isEmpty() or g.type() != QgsWkbTypes.LineGeometry:
+            continue
+        kind = str(_field(f, ("type", "kind"), "") or "").strip().lower()
+        if kind not in ("weir", "road", "gate", "pump"):
+            continue
+        parts = g.asMultiPolyline() if g.isMultipart() else [g.asPolyline()]
+        name = str(_field(f, ("name", "id"), "{}{}".format(kind, i + 1)))
+        for j, part in enumerate(parts):
+            if len(part) < 2:
+                continue
+            pts = [list(to_dem_crs(dem_crs, lcrs, p.x(), p.y())) for p in part]
+            d = {"name": name if len(parts) == 1 else "{}_{}".format(name, j + 1),
+                 "kind": kind, "pts": pts,
+                 "crest_z": _field(f, ("crest_z", "crest")),
+                 "c": _field(f, ("c", "coefficient")), "n": _field(f, ("n",)),
+                 "culvert": _field(f, ("culvert",)), "sill": _field(f, ("sill",)),
+                 "opening": _field(f, ("opening",), 1.0 if kind == "gate" else None),
+                 "width": _field(f, ("width",)), "on": _field(f, ("on", "on_level")),
+                 "off": _field(f, ("off", "off_level")), "q": _field(f, ("q", "flow")),
+                 "radius": _field(f, ("radius",))}
+            out.append(d)
     return out
 
 
