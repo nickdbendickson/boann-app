@@ -1,9 +1,9 @@
 // DamSafety sub-grid finite-volume kernels: the shock-capturing HLLC scheme of kernels_fv.metal,
 // but each coarse cell keeps its r x r fine (LiDAR) sub-cells as stage tables, so a channel the
-// flat cell loses is retained in the cell storage and the face conveyance. It reduces to
-// kernels_fv.metal exactly on a flat fine DEM.
+// flat cell loses is retained in the cell storage and the face conveyance. The GPU/CPU mirror of
+// subfv_hllc_ref.py (the float64 oracle); it reduces to kernels_fv.metal exactly on a flat fine DEM.
 //
-// Numerics:
+// Numerics (see subfv_hllc_ref.py for the derivation):
 //   - conserved per cell: water VOLUME V and the two total momenta Px, Py (so u = Px / V). The
 //     water-surface elevation eta is V inverted through the cell hypsometric curve (the sorted
 //     sub-elevations s, m = r*r per cell), recomputed each step into the eta buffer;

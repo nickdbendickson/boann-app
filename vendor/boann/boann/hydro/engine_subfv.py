@@ -6,7 +6,7 @@ fully-resolved run yet still produces a fine-resolution inundation map.
 Integration model (so it consumes an ordinary Runner deck unchanged):
   - the deck DEM is treated as the FINE (LiDAR) grid;
   - a 'subgrid <r>' keyword in the .par sets the coarsening factor; the solver runs on a grid of
-    dx * r cells built from the fine DEM as sub-grid tables (kernels_subfv.metal);
+    dx * r cells built from the fine DEM as sub-grid tables (kernels_subfv.metal / subfv_hllc_ref.py);
   - every output raster is downscaled back to the deck's native (fine) resolution with
     subgrid.fine_depth, so Hazard / Screening read them exactly as from any other engine.
 
