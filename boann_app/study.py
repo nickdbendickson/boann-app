@@ -382,12 +382,8 @@ class Study(object):
     def _placed(self):
         """The solver grid features are placed on, and which coarse cells hold any ground.
         A coarse cell is valid when any of its fine cells is, as sub-grid FV and NIT do.
-        Cached for this study's settings: the check asks once per feature."""
-        key = (self.solver, self.cfg.get("dem"), self.cfg.get("cell"), self.cfg.get("preset"),
-               self.cfg.get("z_units"),
-               tuple(self.cfg["area"]) if self.cfg.get("area") else None)
-        if getattr(self, "_placed_key", None) == key:
-            return self._placed_val
+        Built from the DEM each time: the source read already notices a replaced file or a
+        new .prj, and a saved copy here would not."""
         g = self.model_dem()
         r = self.placement_r or 1
         nxp = ((g.nx + r - 1) // r) * r
@@ -397,9 +393,7 @@ class Study(object):
         nyc, nxc = nyp // r, nxp // r
         valid = fine.reshape(nyc, r, nxc, r).any(axis=(1, 3))
         ytop = g.yll + g.ny * g.dx
-        self._placed_key = key
-        self._placed_val = ((g.xll, ytop, g.dx * r, nxc, nyc), valid)
-        return self._placed_val
+        return (g.xll, ytop, g.dx * r, nxc, nyc), valid
 
     def placement_grid(self):
         """(xll, ytop, dx, nx, ny) in metres of the grid those features are placed on.

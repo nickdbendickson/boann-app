@@ -537,6 +537,21 @@ class StudyTests(unittest.TestCase):
                                   "pts": [[xv, g.yll + 40 * g.dx], [xv, g.yll + 80 * g.dx]]}]})
         self.assertFalse(any("never reaches the solver" in t
                              for t in checks.blocking(checks.run_checks(s)[0])))
+        # a pump end on a coarse cell with no ground aborts the run, even when the ends differ
+        s.update({"structures": [{"name": "dry", "kind": "pump", "on": 401.0, "q": 1.0,
+                                  "pts": [[xh, g.yll + 60 * g.dx], [xv, g.yll + 60 * g.dx]]}]})
+        stop = checks.blocking(checks.run_checks(s)[0])
+        self.assertTrue(any("dry" in t and "no ground" in t for t in stop), stop)
+        # the placement grid is read from the DEM each time, so a replaced file is seen
+        live_path = os.path.join(self.tmp, "live.asc")
+        shutil.copy(self.dem, live_path)
+        shutil.copy(os.path.splitext(self.dem)[0] + ".prj", os.path.splitext(live_path)[0] + ".prj")
+        live = self.study(dem=live_path, solver="subfv")
+        wide = live.placement_grid()[3]
+        cut = raster.read_asc(live_path)
+        cut.z = cut.z[:, :30]
+        raster.write_asc(live_path, cut)
+        self.assertLess(live.placement_grid()[3], wide)
         # NIT's default factor is 4 on the 4 m valley, so a 2 m culvert shares a solver cell
         x0, y0 = self.src
         s = self.study(solver="nit", culverts=[{

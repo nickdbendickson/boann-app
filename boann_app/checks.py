@@ -487,8 +487,7 @@ def _coarse_placement(study, xmin, ymin, xmax, ymax):
     if not culverts and not pumps and not faces and not bridges:
         return []
     try:
-        frame = study.placement_grid()
-        valid = study.placement_valid()
+        frame, valid = study._placed()
     except (StudyError, raster.RasterError, OSError) as e:
         return [("stop", str(e))]
     _xll, _ytop, dx, _nx, _ny = frame
@@ -502,10 +501,21 @@ def _coarse_placement(study, xmin, ymin, xmax, ymax):
                         "use a smaller cell size.".format(q["name"], dx, label)))
     for s in pumps:
         a, b = s["pts"][0], s["pts"][-1]
-        if study.placement_cell(a[0], a[1], frame) == study.placement_cell(b[0], b[1], frame):
+        ca, cb = (study.placement_cell(a[0], a[1], frame),
+                  study.placement_cell(b[0], b[1], frame))
+        if ca == cb:
             out.append(("stop", "Pump {}: its intake and outlet fall in one {:g} m {} cell, so "
                         "the run leaves it out. Place the ends in different solver cells, or "
                         "use a smaller cell size.".format(s["name"], dx, label)))
+            continue
+        for end, cell in (("intake", ca), ("outlet", cb)):
+            j, i = cell
+            ny, nx = valid.shape
+            if 0 <= j < ny and 0 <= i < nx and valid[j, i]:
+                continue
+            out.append(("stop", "Pump {}: its {} is on a {:g} m {} cell with no ground, so the "
+                        "run stops. Move that end onto the ground.".format(
+                            s["name"], end, dx, label)))
     titles = {"breakline": "Breakline"}
     for kind, name, pts in faces:
         if study.crosses_placement_face(pts, frame, valid):
