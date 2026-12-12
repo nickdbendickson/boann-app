@@ -143,7 +143,12 @@ struct Params {
     uint nc;              // leaf cells
     uint nf;              // faces
     uint gw;              // threads a row of the list dispatches
-    uint pad;
+    uint skip;            // 1: dry-tile skip (Boann 13.7.0): only faces and cells of tiles with
+                          // tsk[tile] != 0 run; k_cont marks tsk[nt + tile] where a cell holds
+                          // water; tsk[2 nt + cell] is the cell's tile
+    uint nt;              // tiles (the quadtree's 16 x 16-fine-cell blocks)
+    uint loss;            // 1: rainfall losses (losses.py; Boann 13.7.0): nm[nc + C] is leaf C's
+                          // share of the rain that reaches the grid (the mean of its fine cells')
     real dx;              // the fine cell (m)
     real dt_max;          // initial_tstep
     real alpha;           // min(cfl, CFL_MAX)
@@ -194,7 +199,8 @@ struct Params {
     device const real* fzc B(26), \
     device const uint* coff B(27), \
     device const uint* cface B(28), \
-    constant Params& p B(29), \
+    device uint* tsk B(29), \
+    constant Params& p B(30), \
     uint2 gid GID
 
 // -- copied from kernels_acc9.metal ---------------------------------------------------------------
@@ -585,6 +591,36 @@ inline real a9_patch_water(device const real* h, device const uint* s_cell, uint
     return w;
 }
 
+// a pump on the culvert link (Boann 13.4.0; structure.py): eqcap < 0 marks it, hd[2] / hd[3] are
+// its on / off intake levels, its table (nt lifts, then nt flows) the pump curve. It starts when
+// the intake level reaches on and stops when it falls to off (state word 6); Q from the curve at
+// the static lift (outlet level - intake level), the first flow below the first lift and the
+// last past the last; then the link's relaxation and draw cap as for a culvert.
+inline real a9_pump(device const real* tb, uint nt, real e_in, real e_out, real on, real off,
+                    device real* stw) {
+    real run = stw[6];
+    if (run == RL(0.0) && e_in >= on) {
+        run = RL(1.0);
+    } else if (run != RL(0.0) && e_in <= off) {
+        run = RL(0.0);
+    }
+    stw[6] = run;
+    if (run == RL(0.0)) {
+        return RL(0.0);
+    }
+    const real lift = e_out - e_in;
+    if (lift <= tb[0]) {
+        return tb[nt];
+    }
+    for (uint j = 1u; j < nt; ++j) {
+        if (lift <= tb[j]) {
+            const real f = (lift - tb[j - 1u]) / (tb[j] - tb[j - 1u]);
+            return tb[nt + j - 1u] + f * (tb[nt + j] - tb[nt + j - 1u]);
+        }
+    }
+    return tb[2u * nt - 1u];
+}
+
 inline void a9_culverts(device const real* z, device const real* h, device real* inq,
                         device const uint* s_cell, device const real* ser_ab, device real* sdh,
                         device real* st, constant Params& p) {
@@ -613,7 +649,9 @@ inline void a9_culverts(device const real* z, device const real* h, device real*
         }
         const bool bl = sdh[s_st + 6u] != RL(0.0);
         real q = RL(0.0);
-        if (de > RL(0.0)) {
+        if (hd[16] < RL(0.0)) {
+            q = a9_pump(blk + (uint)(hd[7] + RL(0.5)), nt, e_in, e_out, hd[2], hd[3], sdh + s_st);
+        } else if (de > RL(0.0)) {
             q = a9_ctab(blk + (uint)(hd[bl ? 21 : 7] + RL(0.5)), e_in - hd[0], de, hd[2], hd[3],
                         nh, nt);
         } else if (de < RL(0.0)) {
@@ -722,6 +760,18 @@ inline real aq_side_speed(device const real* z, device const real* h, device con
     return u;
 }
 
+// the dry-tile skip (Boann 13.7.0): whether a cell's tile runs this chunk. A tile off holds no
+// water and none can reach it before the host redraws the tiles (engine_accq.Engine.redraw), so
+// its cells and the faces between two of them would change nothing (two dry cells carry no flow).
+inline bool aq_on(device const uint* tsk, uint c, constant Params& p) {
+    return c != AQ_NONE && tsk[tsk[2u * p.nt + c]] != 0u;
+}
+
+inline bool aq_face_on(device const uint* fcn, device const uint* tsk, uint f,
+                       constant Params& p) {
+    return p.skip == 0u || aq_on(tsk, fcn[4u * f], p) || aq_on(tsk, fcn[4u * f + 1u], p);
+}
+
 kernel void k_head(AQ_ARGS) {
     if (gid.x != 0u || gid.y != 0u) {
         return;
@@ -742,7 +792,7 @@ kernel void k_faces(AQ_ARGS) {
         return;
     }
     const uint f = aq_index(gid, p);
-    if (f >= p.nf) {
+    if (f >= p.nf || !aq_face_on(fcn, tsk, f, p)) {
         return;
     }
     const uint info = finfo[f];
@@ -804,7 +854,7 @@ kernel void k_scale(AQ_ARGS) {
         return;
     }
     const uint C = aq_index(gid, p);
-    if (C >= p.nc) {
+    if (C >= p.nc || (p.skip != 0u && !aq_on(tsk, C, p))) {
         return;
     }
     const real out = ((aq_side_out(qfn, flen, sz, coff, cface, C, AQ_W, RL(-1.0)) +
@@ -814,7 +864,14 @@ kernel void k_scale(AQ_ARGS) {
     const real dt = st[S_DT];
     const real cs = sz[C] * p.dx;
     const real vout = dt * cs * out;
-    const real avail = h[C] * cs * cs + inq[C] + st[S_RDEPTH] * cs * cs;
+    real avail;
+    if (p.loss != 0u) {
+        // rainfall losses: the leaf's share of the rain; the plain expression below is kept as
+        // it was so a run without losses is computed exactly as before
+        avail = h[C] * cs * cs + inq[C] + (st[S_RDEPTH] * nm[p.nc + C]) * cs * cs;
+    } else {
+        avail = h[C] * cs * cs + inq[C] + st[S_RDEPTH] * cs * cs;
+    }
     real f = RL(1.0);
     if (vout > avail) {
         f = a9_max(avail, RL(0.0)) / vout;
@@ -830,7 +887,7 @@ kernel void k_fscale(AQ_ARGS) {
     }
     real ein = RL(0.0), eout = RL(0.0);
     const uint f = aq_index(gid, p);
-    if (f < p.nf) {
+    if (f < p.nf && aq_face_on(fcn, tsk, f, p)) {
         const uint kind = (finfo[f] >> 1) & 7u;
         real v = qfn[f];
         if (kind == AQ_IN) {
@@ -894,7 +951,7 @@ kernel void k_cont(AQ_ARGS) {
     }
     real clip = RL(0.0);
     const uint C = aq_index(gid, p);
-    if (C < p.nc) {
+    if (C < p.nc && (p.skip == 0u || aq_on(tsk, C, p))) {
         const real qe = aq_side(qf, flen, sz, coff, cface, C, AQ_E);
         const real qw = aq_side(qf, flen, sz, coff, cface, C, AQ_W);
         const real qs = aq_side(qf, flen, sz, coff, cface, C, AQ_S);
@@ -932,7 +989,12 @@ kernel void k_cont(AQ_ARGS) {
             inq[C] = RL(0.0);
         }
         if ((okc & A9_OK_VALID) != 0) {
-            real hn = hc + st[S_RDEPTH];
+            real hn;
+            if (p.loss != 0u) {
+                hn = hc + st[S_RDEPTH] * nm[p.nc + C];   // rainfall losses: the leaf's share
+            } else {
+                hn = hc + st[S_RDEPTH];
+            }
             if (hn < RL(0.0)) {
                 clip = -hn * a;
                 hn = RL(0.0);
@@ -951,6 +1013,9 @@ kernel void k_cont(AQ_ARGS) {
             }
         }
         h[C] = hc;
+        if (p.skip != 0u && hc > RL(0.0)) {
+            tsk[p.nt + tsk[2u * p.nt + C]] = 1u;      // the tile held water this chunk
+        }
     }
 #if defined(A9_ROWS)
     if (clip != RL(0.0)) {
@@ -977,7 +1042,7 @@ kernel void k_obs(AQ_ARGS) {
     }
     real s = RL(0.0);
     const uint C = aq_index(gid, p);
-    if (C < p.nc) {
+    if (C < p.nc && (p.skip == 0u || p.mode != 0u || aq_on(tsk, C, p))) {
         const real hc = h[C], zc = z[C], etac = zc + hc;
         const real ux = a9_max(aq_side_speed(z, h, qf, fcn, finfo, coff, cface, C, AQ_W, p),
                                aq_side_speed(z, h, qf, fcn, finfo, coff, cface, C, AQ_E, p));

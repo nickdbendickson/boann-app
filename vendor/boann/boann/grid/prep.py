@@ -29,6 +29,7 @@ elevations are taken in its CRS's linear unit unless --z-unit says otherwise. Th
 """
 import argparse
 import sys
+import warnings
 
 import numpy as np
 
@@ -70,21 +71,21 @@ def _z_to_m(flag, wkt):
 
 
 def _raster_wkt(path):
-    from osgeo import gdal
-    gdal.UseExceptions()
-    return gdal.Open(path).GetProjection()
+    # never gdal.UseExceptions() (it switches GDAL for the whole process): gdalsafe raises in
+    # both modes (Boann 14.1.0)
+    from . import gdalsafe as GS
+    return GS.open_raster(path).GetProjection()
 
 
 def _read_dem(path):
     """(z float64 with NaN for no data, x0 top-left x, y0 top-left y, dx, wkt)."""
-    from osgeo import gdal
-    gdal.UseExceptions()
-    ds = gdal.Open(path)
+    from . import gdalsafe as GS
+    ds = GS.open_raster(path)
     gt = ds.GetGeoTransform()
     if abs(gt[2]) > 0 or abs(gt[4]) > 0 or abs(abs(gt[1]) - abs(gt[5])) > 1e-9 * abs(gt[1]):
         raise ValueError("{}: the DEM must be north-up with square cells".format(path))
-    b = ds.GetRasterBand(1)
-    z = b.ReadAsArray().astype(np.float64)
+    b = GS.band(ds, path)
+    z = GS.call("reading {}".format(path), b.ReadAsArray).astype(np.float64)
     nd = b.GetNoDataValue()
     if nd is not None:
         z[z == nd] = np.nan
@@ -278,17 +279,34 @@ def cmd_check(a, say):
     return 1 if ne else 0
 
 
+_GDAL_WARNED = "hasWarnedAboutUserHasNotSpecifiedIfUsingExceptions"   # osgeo's (GDAL 3.8)
+
+
 def main(argv, say=print):
     a = _parser().parse_args(argv)
     if not a.what:
         _parser().print_help()
         return 2
+    # GDAL 3.7+ warns, once per process, that the exception mode was never chosen. Boann leaves
+    # the mode to the process (it is process-wide) and works in both, so here the warning says
+    # nothing; it is hidden, and GDAL's once-only flag is put back so the host still gets it.
     try:
-        return {"crest": cmd_crest, "culverts": cmd_culverts, "deck": cmd_deck,
-                "check": cmd_check}[a.what](a, say)
+        from osgeo import gdal
+        warned = hasattr(gdal, _GDAL_WARNED)
+    except ImportError:
+        gdal, warned = None, True
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", r"Neither (gdal|ogr|osr)\.UseExceptions\(\)",
+                                    FutureWarning)
+            return {"crest": cmd_crest, "culverts": cmd_culverts, "deck": cmd_deck,
+                    "check": cmd_check}[a.what](a, say)
     except (ValueError, OSError, RuntimeError) as e:
         print("ERROR: {}".format(e), file=sys.stderr)
         return 1
+    finally:
+        if not warned and hasattr(gdal, _GDAL_WARNED):
+            delattr(gdal, _GDAL_WARNED)
 
 
 if __name__ == "__main__":                                          # pragma: no cover

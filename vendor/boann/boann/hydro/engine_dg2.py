@@ -18,7 +18,12 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, discontinuous Galerkin 2nd order (RKDG2, on the GPU via Metal)"
-VERSION = "0.4.0"     # 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.10.0"    # 0.10.0 (Boann 14.9.0): weirs, roads, gates and pumps (structurefile; FV1's mf_structure / mf_pump byte-for-byte; new input, no existing result moves).
+# was: 0.9.0 (Boann 14.8.0): rainfall (rainfall; into each cell's element average, FV1's rule) and its losses (losses.py); new input, no existing result moves.
+# was: 0.8.0 (Boann 14.6.0): Wu eddy viscosity (visc wu; k_viscn/viscf/visca_dg2), ice cover and depth-varying n, off by default.
+# was: 0.7.0 (Boann 14.5.0): breaklines (breaklinefile; new input, no existing result moves). A crest face is reconstructed on the crest (Audusse, FV1's mf_crest / mf_crest_cap, byte-for-byte) from the element averages; both the average and slope equations take the step's bed terms; FV2 and sub-grid FV still refuse.
+                      # 0.6.0 (Boann 14.4.0, first numbered 14.1.0): culverts and bridges (culvertfile, bridgefile; new inputs, no existing result moves).
+                      # 0.5.0 (Boann 14.0.0): FREE edge faces solved like interior faces against a ghost on the falling ground (results move at FREE edges). 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: DG2's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.93.0): a face against NoData is a reflecting wall; 0.2.0 (Runner 3.67.0): edge/Gauss velocities reconstructed as primitives
 
 

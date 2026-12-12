@@ -1,6 +1,7 @@
 """Readers and writers of the .par deck (with its .dem.asc / .bci / .bdy / .n / .start / .gauge
 files) and of the ESRI ASCII result grids, for every Boann solver."""
 import os
+import warnings
 
 import numpy as np
 
@@ -137,6 +138,120 @@ def _write_asc_fast(path, a, header, fmt):
                 os.remove(path)
             except OSError:
                 pass
+
+
+# -- DEM unit contract ---------------------------------------------------------------------
+# An ESRI ASCII grid carries no unit field, so the DEM's vertical/horizontal unit can only
+# come from the deck. Boann solves in SI and converts no unit; a grid in US survey feet read
+# as metres inflates every elevation and depth ~3.28x and flips the ACER TM-11 hazard class.
+_METRE_UNITS = {"m", "metre", "metres", "meter", "meters"}
+_FOOT_UNITS = {"ft", "foot", "feet", "usft", "usfeet", "ussurveyfoot", "surveyfoot",
+               "intlfoot", "internationalfoot", "ussurveyfeet"}
+
+
+def _norm_unit(v):
+    if v is None or v is True:
+        return None
+    return str(v).strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+
+
+def _feet(norm):
+    return norm is not None and norm not in _METRE_UNITS and (
+        norm in _FOOT_UNITS or "foot" in norm or "feet" in norm)
+
+
+def declared_feet(par):
+    """The axes, of "z" and "xy", whose declaration in the deck (z_units / xy_units) is feet, as
+    resolve_units refuses them; nothing raised or warned. `boann run` adds to a coordinate-system
+    stop what its route does to them (crs_units.stop_message). Boann 14.1.0."""
+    return tuple(a for a in ("z", "xy") if _feet(_norm_unit(par.get(a + "_units"))))
+
+
+def _declare(axis):
+    return ("'{0}_units metres' in the .par deck ([domain] {0}_units = \"metres\" in a TOML "
+            "case)".format(axis))
+
+
+def resolve_units(par):
+    """Resolve the deck's declared vertical/horizontal grid units, or refuse.
+
+    A non-metre ``z_units`` / ``xy_units`` declaration is refused (convert the heights or reproject
+    the grid to metres first); an undeclared unit warns and is recorded as an unverified metre
+    assumption. The declaration covers every height and coordinate in the deck: breakline.load()
+    also stops on breakline heights that read as feet, on a breakline file none of whose lines meets
+    the grid while some lie far off it, and on a breaklinedem that reads as feet, misses the grid or
+    is far from the model DEM. A TOML case declares them as [domain] z_units / xy_units (tomldeck.py
+    writes them into the .par). Returns the (vertical, horizontal) unit strings for the run's stats
+    and run.json's units (outputs.post_run, which warns there when one is assumed), so the basis is
+    never left implicit. Nothing here reads the grid's values: a grid in feet declared metres, or
+    left undeclared, runs.
+    """
+    def one(decl, axis):
+        norm = _norm_unit(decl)
+        if norm is None:
+            return "metres (assumed; unverified)", True
+        if norm in _METRE_UNITS:
+            return "metres (declared)", False
+        if _feet(norm):
+            # `boann run` checks the case's coordinate system first (crs_units.py), so here its
+            # crs key or .prj is not in feet, or there is none
+            if axis == "z":
+                fix = ("If the grid's heights are in metres, only change the declaration: set "
+                       "{0}. If they are in feet, convert them once: multiply them by 0.3048 "
+                       "(US survey feet: 0.3048006), keeping them as floating point (for "
+                       "example gdal_calc.py --type=Float32), then set {0}; a .prj beside the "
+                       "grid must then give the heights in metres, or nothing of them. `boann "
+                       "run` read no height unit but the metre in the case's coordinate system "
+                       "(its crs key or the .prj beside the DEM); it reads none from a system "
+                       "with no vertical part, nor from an EPSG code newer than its lists, which "
+                       "can be a compound system with heights in feet. "
+                       "A reprojection converts heights only from a vertical system in feet; "
+                       "from one in metres, or from none, it does not convert them (it can "
+                       "shift them to another vertical datum or to ellipsoidal heights, unless "
+                       "given -novshift), so do not "
+                       "count one as their conversion, and once they are multiplied do not "
+                       "reproject from a system that gives them in feet (that converts them "
+                       "again). Convert a breaklinedem and breakline heights (vertex z, "
+                       "crest_z) the same way.".format(_declare(axis)))
+            else:
+                fix = ("`boann run` read no unit but the metre in the case's coordinate "
+                       "system (its crs key or the .prj beside the DEM), or there is none; it "
+                       "judges an EPSG code by the registry's lists (projected, geographic, "
+                       "Mercator, Plate Carree and compound codes), so a code newer than them "
+                       "passes it. If the "
+                       "grid is in metres, only change the declaration: set {0}. If it is in "
+                       "feet, reproject the grid from the CRS it is really in (the case's "
+                       "coordinate system is missing or wrong, or a code Boann does not read) to "
+                       "a metre CRS, for example gdalwarp -s_srs EPSG:2265 "
+                       "-t_srs EPSG:26914 -novshift -ot Float32 -tr 10 10 (without -s_srs "
+                       "gdalwarp only relabels the grid; without -novshift it can shift the "
+                       "heights of a source with a vertical CRS to another datum or to "
+                       "ellipsoidal heights), which writes the target's coordinate system for "
+                       "it. If the source CRS has a vertical CRS on NAVD88 or NGVD29, keep it "
+                       "in metres in the target instead (EPSG:26914+5703 or EPSG:26914+7968) "
+                       "and leave out -novshift: GDAL 3.4 or later then converts heights in "
+                       "feet (with -novshift it does not). Multiply heights in feet that GDAL "
+                       "did not convert "
+                       "by 0.3048, keeping them as floating point; then set {0}. Reproject a "
+                       "breakline file and a breaklinedem to the same CRS.".format(_declare(axis)))
+            raise EngineError(
+                "the deck's {0}_units '{1}' is feet: Boann solves in metres and does not "
+                "convert units. {2}".format(axis, decl, fix))
+        raise EngineError(
+            "the deck's {0}_units '{1}' is not a known unit; supply a metre grid and "
+            "set {2} (Boann solves in SI).".format(axis, decl, _declare(axis)))
+
+    z_str, z_warn = one(par.get("z_units"), "z")
+    xy_str, xy_warn = one(par.get("xy_units"), "xy")
+    if z_warn or xy_warn:
+        warnings.warn(
+            "DEM units were not declared in the deck; Boann is assuming metres. A grid "
+            "in feet read as metres inflates depths ~3.28x and can flip the hazard "
+            "class. Set 'z_units metres' / 'xy_units metres' in the .par deck (in a TOML "
+            "case: [domain] z_units = \"metres\" / xy_units = \"metres\") to silence this "
+            "and record the basis in the run outputs.",
+            stacklevel=2)
+    return z_str, xy_str
 
 
 def read_par(path):

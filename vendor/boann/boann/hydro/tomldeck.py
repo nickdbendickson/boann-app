@@ -10,9 +10,13 @@ writes that .par so it can be read or kept.
     roughness_file = "n.asc"     # manningfile (optional)
     start = "start.asc"          # startfile: initial depth (optional)
     arrival_depth = 0.0305       # inittm_depth, m
+    z_units = "metres"           # the DEM's height unit; feet are refused (convert first)
+    xy_units = "metres"          # the DEM's horizontal unit; feet are refused (reproject first)
     crs = "EPSG:26914"           # the outputs' coordinate system (EPSG, WKT or a .prj path)
     dem_fine = "dem1m.asc"       # NIT: a fine DEM that becomes the DEMfile, with r below
     r = 4                        # NIT / subfv: sub-grid factor (the deck word "subgrid")
+    roughness_classes = "lc.asc" # nclassfile: land-cover class grid for depth-varying n (14.6.0)
+    roughness_depth_table = "nd.txt"  # ndepthfile: CLASS Y1 N1 Y2 N2 per line (with the above)
 
     [time]
     sim_time = 86400.0           # s
@@ -26,11 +30,15 @@ writes that .par so it can be read or kept.
     bdy = "run.bdy"
     rain = "storm.rain"          # rainfall
     breach = "breach.txt"        # breachfile
+    reservoir = "dam.reservoir.json"  # reservoirfile: level-pool reservoir + breach (reservoir.py)
     gauges = "run.gauge"         # gaugefile
-    culverts = "run.culvert"     # culvertfile (ACC, NIT, FV1; culvert_* tuning words go in [solver])
-    bridges = "run.bridge"       # bridgefile (ACC, NIT, FV1; bridge_rules goes in [solver])
-    breaklines = "fills.geojson" # breaklinefile: crest elevations on cell edges (ACC, FV1)
+    culverts = "run.culvert"     # culvertfile (ACC, NIT, FV1, DG2, subfv; culvert_* in [solver])
+    bridges = "run.bridge"       # bridgefile (ACC, NIT, FV1, DG2, subfv; bridge_rules in [solver])
+    breaklines = "fills.geojson" # breaklinefile: crests on cell edges (ACC, FV1, DG2, subfv)
     breakline_dem = "lidar1m.asc"  # breaklinedem: where crests come from when the lines carry no z
+    structures = "works.geojson" # structurefile: weirs, roads, gates, pumps (ACC, NIT, FV1, FV2, DG2, subfv)
+    ice = "ice.geojson"          # icefile: static ice cover polygons (14.6.0; ice_thickness,
+                                 # ice_n, ice_sg go in [solver])
     physicalinflow = true
 
     [output]
@@ -52,6 +60,8 @@ writes that .par so it can be read or kept.
     name = "acc"                 # acc, fv, fv2, dg2, subfv, nit (the command line's --solver wins)
     limitslopes = true           # any other key is a .par word: true writes the bare word,
     facerule = "slope"           # false leaves it out, a value writes "word value"
+    ndepth = "0.2 0.06 2.0 0.025"  # one depth-varying n curve everywhere (ACC, FV1, DG2; 14.6.0)
+    visc = "wu"                  # DG2 Wu eddy viscosity ("wu C3D C2D"; 14.6.0)
 
     [losses]                     # losses (losses.py, Boann 11.2.0 / 13.3.0); off when absent
     method = "scs"               # losses: scs (curve number) or greenampt
@@ -83,6 +93,8 @@ writes that .par so it can be read or kept.
     finest = 2.0                 # m: must be the DEM's cell (qt_finest, checked)
     coarsest = 16.0              # m (qt_coarsest; default 8x finest)
     tol = 0.10                   # m: relief rule (qt_tol)
+    relief = "plane"             # relief from each cell's plane, not its mean (qt_relief; 13.7.0)
+    dry_skip = false             # quadtree FV1's dry-tile skip off (qt_dryskip 0; on by default)
     refine_channels = true       # qt_channels; channel_km2 / channel_buffer (m)
     line_buffer = 20.0           # m each side of breaklines (qt_line_buffer)
     point_radius = 300.0         # m around inflow points (qt_point_radius)
@@ -108,8 +120,12 @@ PATHS = {("domain", "dem"): "DEMfile", ("domain", "roughness_file"): "manningfil
          ("domain", "start"): "startfile", ("sources", "bci"): "bcifile",
          ("sources", "bdy"): "bdyfile", ("sources", "rain"): "rainfall",
          ("sources", "breach"): "breachfile", ("sources", "gauges"): "gaugefile",
+         ("sources", "reservoir"): "reservoirfile",
          ("sources", "culverts"): "culvertfile", ("sources", "bridges"): "bridgefile",
          ("sources", "breaklines"): "breaklinefile", ("sources", "breakline_dem"): "breaklinedem",
+         ("sources", "structures"): "structurefile",
+         ("sources", "ice"): "icefile", ("domain", "roughness_classes"): "nclassfile",
+         ("domain", "roughness_depth_table"): "ndepthfile",
          ("output", "pointfile"): "pointfile", ("output", "flowlines"): "flowlines",
          ("output", "restartfile"): "restartfile", ("losses", "cn_file"): "cnfile",
          ("losses", "ks_file"): "ga_ksfile", ("losses", "psi_file"): "ga_psifile",
@@ -136,9 +152,13 @@ NUMBERS = {("domain", "roughness"): "fpfric", ("domain", "arrival_depth"): "init
            ("mesh", "channel_km2"): "qt_channel_km2", ("mesh", "channel_buffer"): "qt_channel_buffer",
            ("mesh", "line_buffer"): "qt_line_buffer", ("mesh", "point_radius"): "qt_point_radius"}
 WORDS = {("output", "dirroot"): "dirroot", ("output", "resroot"): "resroot",
-         ("losses", "method"): "losses", ("losses", "frozen"): "frozen"}
+         ("losses", "method"): "losses", ("losses", "frozen"): "frozen",
+         ("mesh", "relief"): "qt_relief"}
 FLAGS = {("sources", "physicalinflow"): "physicalinflow", ("losses", "runon"): "runon",
          ("mesh", "refine_channels"): "qt_channels"}
+# the DEM unit contract (deckio.resolve_units): written as the .par words of the same name
+UNITS = {("domain", "z_units"): "z_units", ("domain", "xy_units"): "xy_units"}
+OFF_FLAGS = {("mesh", "dry_skip"): "qt_dryskip"}    # on by default; false writes '<word> 0'
 KEPT = {("domain", "crs"), ("domain", "dx_fine"), ("output", "arrival_depths"),
         ("output", "outputs"), ("output", "extent_depths"), ("output", "arrival_bands")}
 SPECIAL = {("domain", "dem_fine"), ("domain", "r"), ("solver", "name"), ("solver", "backend"),
@@ -362,11 +382,22 @@ def read_case(path):
                     raise TomlError("[output] resroot must be a plain file name (letters, digits, "
                                     "'_', '-', '.'), not {!r}".format(v))
                 lines.append((WORDS[key], p(v) if k == "dirroot" else v))
+            elif key in UNITS:
+                # a unit name may be several words ("US survey feet"): the .par line keeps the
+                # rest of the line, and deckio.resolve_units names or refuses it
+                if not isinstance(v, str) or not v.strip() or _breaks_a_line(v):
+                    raise TomlError("[{}] {} must be a unit name such as \"metres\"".format(t, k))
+                lines.append((UNITS[key], " ".join(v.split())))
             elif key in FLAGS:
                 if not isinstance(v, bool):
                     raise TomlError("[{}] {} must be true or false".format(t, k))
                 if v:
                     lines.append((FLAGS[key], None))
+            elif key in OFF_FLAGS:
+                if not isinstance(v, bool):
+                    raise TomlError("[{}] {} must be true or false".format(t, k))
+                if not v:
+                    lines.append((OFF_FLAGS[key], "0"))
             elif key in KEPT:
                 if (k == "crs" and isinstance(v, str)
                         and os.path.isfile(os.path.join(wd, v))):

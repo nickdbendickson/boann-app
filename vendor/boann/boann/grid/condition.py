@@ -77,20 +77,47 @@ def _gdal():
     return gdal, ogr, osr
 
 
+def _linear(g, ogr):
+    """`g` in types GDAL's rasterizer burns: it leaves out curves (CurvePolygon, MultiSurface,
+    CircularString, ...; an Esri town limit with true arcs keeps them in a GeoPackage) and
+    triangles, TINs and polyhedral surfaces, without an error (Boann 14.1.0)."""
+    if g.HasCurveGeometry():
+        g = g.GetLinearGeometry()
+    t = ogr.GT_Flatten(g.GetGeometryType())
+    if t in (ogr.wkbTriangle, ogr.wkbTIN, ogr.wkbPolyhedralSurface):
+        return ogr.ForceToMultiPolygon(g)
+    if t == ogr.wkbGeometryCollection:
+        c = ogr.Geometry(ogr.wkbGeometryCollection)
+        for i in range(g.GetGeometryCount()):
+            c.AddGeometry(_linear(g.GetGeometryRef(i).Clone(), ogr))
+        return c
+    return g
+
+
 def keepout_mask(shape, geotransform, wkt, layers, buffer_m=DEFAULT_BUFFER_M):
     """Burn the features of `layers` (vector paths) onto a grid of `shape` / `geotransform` /
     `wkt`, each grown by `buffer_m` metres (in the grid's CRS, so the grid must be projected in
-    metres). Returns (mask bool array, n_features, per-layer counts dict)."""
+    metres). Returns (mask bool array, n_features, per-layer counts dict). A layer with no CRS is
+    taken to be in the grid's. Curved and triangulated geometries are burned as polygons and
+    lines. A layer that cannot be opened raises IOError. One that cannot be read to its end (a
+    cut-short shapefile), whose feature cannot be moved onto the grid's CRS (a point outside that
+    CRS's area; a GeoPackage layer that GDAL 3.8 or earlier saved with no CRS, which reads back as
+    "Undefined geographic SRS") or used (a ring not closed), one with a CRS on a grid with none, or
+    one that cannot be burned raises RuntimeError naming it. Both GDAL modes do the same (Boann
+    14.1.0: in the default mode GDAL printed an error and the feature was left out, or, for a
+    layer in a CRS GDAL could not move onto the grid's, burned where it was)."""
     gdal, ogr, osr = _gdal()
     ny, nx = shape
     from . import gdalsafe as GS
-    mem = GS.checked(gdal.GetDriverByName("MEM").Create("", int(nx), int(ny), 1, gdal.GDT_Byte),
-                     "creating the keep-out mask")
-    mem.SetGeoTransform(tuple(geotransform))
-    mem.SetProjection(wkt)
-    dst = osr.SpatialReference()
-    dst.ImportFromWkt(wkt)
-    dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    what = "building the keep-out mask"
+    mem = GS.call(what, gdal.GetDriverByName("MEM").Create, "", int(nx), int(ny), 1, gdal.GDT_Byte)
+    GS.call(what, mem.SetGeoTransform, tuple(geotransform))
+    dst = None
+    if wkt:
+        GS.call(what, mem.SetProjection, wkt)
+        dst = osr.SpatialReference()
+        GS.call("reading the DEM's coordinate system", dst.ImportFromWkt, wkt)
+        dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     x0, dx, _r1, y0, _r2, dy = geotransform
     xa, xb = sorted((x0, x0 + dx * nx))
     ya, yb = sorted((y0, y0 + dy * ny))
@@ -106,33 +133,47 @@ def keepout_mask(shape, geotransform, wkt, layers, buffer_m=DEFAULT_BUFFER_M):
         n_here = 0
         for li in range(src.GetLayerCount()):
             lyr = src.GetLayer(li)
+            name = "keep-out layer {}{}".format(
+                path, " ({})".format(lyr.GetName()) if src.GetLayerCount() > 1 else "")
             srs = lyr.GetSpatialRef()
             tr = None
+            if srs is not None:
+                own = srs.GetName() or "unnamed"
+                onto = "from its coordinate system ({}) onto the DEM's".format(own)
+                if own.startswith("Undefined"):     # a GeoPackage's srs_id 0 or -1
+                    onto += (" (GDAL 3.8 and earlier save a GeoPackage layer with no coordinate "
+                             "system as {}; give the layer the DEM's)".format(own))
+                if dst is None:
+                    raise RuntimeError("moving {} {} failed: the DEM has none".format(name, onto))
             if srs is not None and not srs.IsSame(dst):
                 srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-                tr = osr.CoordinateTransformation(srs, dst)
+                tr = GS.call("moving {} {}".format(name, onto),
+                             osr.CreateCoordinateTransformation, srs, dst)
             tmp = ogr.GetDriverByName("Memory").CreateDataSource("keepout")
             out = tmp.CreateLayer("keepout", dst, ogr.wkbUnknown)
-            for feat in lyr:
+            for feat in GS.features(lyr, "reading " + name):
                 g = feat.GetGeometryRef()
                 if g is None or g.IsEmpty():
                     continue
+                at = "feature {} of {}".format(feat.GetFID(), name)
                 g = g.Clone()
                 if tr is not None:
-                    g.Transform(tr)
-                if not g.Intersects(box):
+                    GS.call("moving {} {}".format(at, onto), g.Transform, tr)
+                g = GS.call("using " + at, _linear, g, ogr)
+                if not GS.call("placing " + at, g.Intersects, box):
                     continue
                 if buffer_m > 0:
-                    g = g.Buffer(float(buffer_m), 4)
+                    g = GS.call("growing " + at, g.Buffer, float(buffer_m), 4)
                 nf = ogr.Feature(out.GetLayerDefn())
-                nf.SetGeometry(g)
-                out.CreateFeature(nf)
+                GS.call("copying " + at, nf.SetGeometry, g)
+                GS.call("copying " + at, out.CreateFeature, nf)
                 n_here += 1
             if n_here:
-                gdal.RasterizeLayer(mem, [1], out, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
+                GS.call("burning " + name, gdal.RasterizeLayer, mem, [1], out, burn_values=[1],
+                        options=["ALL_TOUCHED=TRUE"])
         per[path] = n_here
         total += n_here
-    return mem.GetRasterBand(1).ReadAsArray().astype(bool), total, per
+    return GS.call(what, GS.band(mem, "the keep-out mask").ReadAsArray).astype(bool), total, per
 
 
 def condition(dem, cell_m, keepout=None, freeze_mask=None, min_accum_cells=20,
@@ -195,8 +236,8 @@ def condition(dem, cell_m, keepout=None, freeze_mask=None, min_accum_cells=20,
 def _read_raster(path):
     from . import gdalsafe as GS
     ds = GS.open_raster(path)
-    b = ds.GetRasterBand(1)
-    a = b.ReadAsArray().astype(np.float64)
+    b = GS.band(ds, path)                  # a file with no band: RuntimeError naming it
+    a = GS.call("reading {}".format(path), b.ReadAsArray).astype(np.float64)
     nd = b.GetNoDataValue()
     if nd is not None:
         a[a == nd] = np.nan
@@ -205,18 +246,32 @@ def _read_raster(path):
 
 
 def _write_geotiff(path, a, gt, wkt, nodata=-9999.0):
+    """Write `a` (NaN = NoData) as a Float32 GeoTIFF; RuntimeError "creating <path> failed: ..."
+    or "writing <path> failed: ..." in both GDAL modes when it cannot be (a full disk included:
+    the file is read back, as GDAL 3.8 can lose the error). Boann 14.1.0. Returns `path`, which
+    may be path-like."""
     from . import gdalsafe as GS
     gdal, _ogr, _osr = _gdal()
-    ds = GS.checked(gdal.GetDriverByName("GTiff").Create(
-        path, a.shape[1], a.shape[0], 1, gdal.GDT_Float32,
-        options=["COMPRESS=DEFLATE", "TILED=YES"]), "creating {}".format(path))
-    ds.SetGeoTransform(gt)
-    ds.SetProjection(wkt)
-    b = ds.GetRasterBand(1)
-    b.SetNoDataValue(nodata)
-    b.WriteArray(np.where(np.isfinite(a), a, nodata).astype(np.float32))
-    ds.FlushCache()
+    res = np.where(np.isfinite(a), a, nodata).astype(np.float32)
+    ds = GS.create(gdal.GetDriverByName("GTiff"), path, a.shape[1], a.shape[0], 1,
+                   gdal.GDT_Float32, options=["COMPRESS=DEFLATE", "TILED=YES"])
+    what = "writing {}".format(path)
+    b = None
+    try:
+        GS.call(what, ds.SetGeoTransform, gt)
+        GS.call(what, ds.SetProjection, wkt)
+        b = GS.band(ds, path)
+        GS.call(what, b.SetNoDataValue, nodata)
+        GS.call(what, b.WriteArray, res)
+    except BaseException:
+        b = None
+        GS.abandon(ds)                     # close it now; the error above is the one to report
+        ds = None                          # (before GDAL 3.8, dropping it is what closes it)
+        raise
+    b = None
+    GS.close(ds, what)
     ds = None
+    GS.reads_back(path, res, what)         # a write error GDAL did not report
     return path
 
 
@@ -265,6 +320,9 @@ def condition_file(dem_path, out_path, keepout_layers=(), dam_folder=None,
     with DL.DeltaLog(run_id=run_id, path=db) as dlog:
         DL.log_reconnect(dlog, records, cell_m=cell)
         dlog.assert_export_allowed(acknowledge=acknowledge)
+        for old in (out_path + ".json", out_path + ".deltalog.md"):
+            if os.path.exists(old):
+                os.remove(old)             # they describe the DEM being replaced
         _write_geotiff(out_path, out, gt, wkt)
         summary = dlog.summary()
     info.update({"dem": os.path.abspath(dem_path), "out": os.path.abspath(out_path),

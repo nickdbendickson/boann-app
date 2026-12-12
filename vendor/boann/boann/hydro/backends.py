@@ -63,12 +63,21 @@ def tiles_wanted():
 def tile_count(ny, nx):
     """Tiles of the largest window (the whole grid): the length of the tseed / ton buffers."""
     return (-(-int(ny) // TILE)) * (-(-int(nx) // TILE))
-FV_KERNELS = ("k_begin_fv", "k_faces_fv", "k_cont_fv", "k_end_fv",
+# Kernels a step dispatches only when the deck asks for them (Boann 14.6.0: depth-varying n and
+# DG2's eddy viscosity; Boann 14.7.0: FV1 culvert rate/apply); a run without the words never
+# calls them (the profiler lists none).
+OPTIONAL_KERNELS = frozenset(("k_ndep", "k_ndep_fv", "k_ndep_dg2", "k_viscn_dg2", "k_viscf_dg2",
+                              "k_visca_dg2", "k_culv_rate", "k_culv_apply", "k_culv_rate_fv2",
+                              "k_culv_apply_fv2", "k_culv_rate_subfv", "k_culv_apply_subfv"))
+FV_KERNELS = ("k_begin_fv", "k_culv_rate", "k_culv_apply", "k_ndep_fv", "k_faces_fv", "k_cont_fv", "k_end_fv",
               "k_tclear_fv", "k_tseed_fv", "k_tgrow_fv")
-FV2_KERNELS = ("k_stage_p_fv2", "k_begin_fv2", "k_save_fv2", "k_faces_fv2", "k_cont_fv2",
-               "k_stage_c_fv2", "k_end_fv2", "k_tclear_fv2", "k_tseed_fv2", "k_tgrow_fv2")
-DG2_KERNELS = ("k_stage_p_dg2", "k_begin_dg2", "k_save_dg2", "k_limit_dg2", "k_faces_dg2",
-               "k_cont_dg2", "k_stage_c_dg2", "k_end_dg2",
+FV2_KERNELS = ("k_stage_p_fv2", "k_begin_fv2", "k_culv_rate_fv2", "k_culv_apply_fv2", "k_save_fv2",
+               "k_faces_fv2", "k_cont_fv2", "k_stage_c_fv2", "k_end_fv2", "k_tclear_fv2",
+               "k_tseed_fv2", "k_tgrow_fv2")
+DG2_KERNELS = ("k_stage_p_dg2", "k_begin_dg2", "k_ndep_dg2", "k_save_dg2", "k_limit_dg2",
+               "k_faces_dg2",
+               "k_cont_dg2", "k_stage_c_dg2", "k_end_dg2", "k_viscn_dg2", "k_viscf_dg2",
+               "k_visca_dg2",
                "k_tclear_dg2", "k_tseed_dg2", "k_tgrow_dg2")
 
 
@@ -84,8 +93,10 @@ class Params(ctypes.Structure):
             "dx", "dt0", "alpha", "g", "dry", "maxhflow", "velmin", "arr_depth", "t0", "t_end",
             "theta")] + [("rain", ctypes.c_uint32), ("n_wl", ctypes.c_uint32),
                          ("n_bface", ctypes.c_uint32), ("bbase", ctypes.c_uint32),
-                         ("n_zface", ctypes.c_uint32), ("zbase", ctypes.c_uint32)]
-    # "rain" is the rainfall switch (FV1; FV2 / DG2 declare that word
+                         ("n_zface", ctypes.c_uint32), ("zbase", ctypes.c_uint32),
+                         ("visc3d", ctypes.c_float), ("visc2d", ctypes.c_float),
+                         ("ndep", ctypes.c_uint32)]
+    # "rain" is the rainfall switch (FV1, FV2 14.10.0, DG2 14.8.0; each engine declares that word
     # as an unused float pad4, left 0 = 0.0f). "n_wl" (Boann 6.8.0) counts the water-level (HFIX /
     # HVAR) boundary faces, listed in s_cell / s_series after the n_src point sources; 0 in every
     # deck without one. "n_bface" / "bbase" (Boann 10.11.0; were the old ACC engine's src_cfl /
@@ -93,6 +104,9 @@ class Params(ctypes.Structure):
     # block in ser_q (bridge.kernel_pack); FV2 / DG2 declare them to keep the layout, 0.
     # "n_zface" / "zbase" (Boann 11.1.0): FV1's breakline crest faces and their block's
     # offset in ser_q (breakline.kernel_pack); 0 in FV2 / DG2 and in a deck without one.
+    # "visc3d" / "visc2d" (Boann 14.6.0): DG2's Wu eddy viscosity coefficients C3D / C2D (deck word
+    # "visc wu"); 0 = off, and 0 always on FV1 / FV2. "ndep" (Boann 14.6.0): where the depth-varying
+    # n grids start in n2 (roughness.kernel_grids; FV1 and DG2), 0 = off.
 
 
 def _wl_counts(ny, nx, n_src, n_wl):
@@ -106,7 +120,7 @@ def _wl_counts(ny, nx, n_src, n_wl):
 
 
 def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
-                     loss=False):
+                     loss=False, ndep=False):
     """[(name, dtype, count)] in the order of kernels_fv.metal's buffer indices 0..27.
     fxs / fys are the normal momentum flux + bed term seen by the face's + side cell (Boann 8.9.0,
     Xia et al. 2017 surface reconstruction: fxhu / fyhv carry the - side's), one float per face;
@@ -114,15 +128,17 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
     Culverts (FV1, kernels_fv.metal mf_culverts): n_culv_src entries after the sources and
     water-level faces in s_cell (plus one header word), one float each at the end of src, and the
     culvert block (n_cblock floats) after the series values in ser_q. loss (FV1 rainfall losses,
-    Params.rain = 2): n2 carries a second grid, each cell's share of the rain (losses.py)."""
+    Params.rain = 2): n2 carries a second grid, each cell's share of the rain (losses.py). ndep
+    (Boann 14.6.0): five more grids, the depth-varying n curves (roughness.kernel_grids)."""
     cells = ny * nx
+    ndep_cells = 5 * cells if ndep else 0
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
     if n_culv_src:
         nsrcb += n_culv_src
         n_src += 1 + n_culv_src
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = np.float32, np.uint32
-    return [("z", f, cells), ("n2", f, cells * (2 if loss else 1)), ("h", f, cells),
+    return [("z", f, cells), ("n2", f, cells * (2 if loss else 1) + ndep_cells), ("h", f, cells),
             ("hu", f, cells), ("hv", f, cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
             ("arr", f, cells), ("vmax", f, 2 * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:) peak depth x speed
             ("s_cell", u, n_src), ("s_series", u, n_src), ("ser_off", u, n_series + 1),
@@ -133,36 +149,58 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
             ("tseed", u, tile_count(ny, nx)), ("ton", u, tile_count(ny, nx))]
 
 
-def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0):
+def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
+                      split=False, loss=False):
     """[(name, dtype, count)] in the order of kernels_fv2.metal's buffer indices 0..29: the FV1
     layout without its tile buffers (0..23), the previous-step state h0/hu0/hv0 and the
     stage-start depth hs, then tseed/ton. Params is bound at 30 (30 buffers + Params = 31 slots,
-    the Metal cap). The minmod slopes are not stored; they are recomputed inline."""
+    the Metal cap). The minmod slopes are not stored; they are recomputed inline. Culverts and
+    pumps (Boann 14.10.0) as FV1's: n_culv_src entries (plus one header word) after the sources
+    and water-level faces in s_cell, one float each at the end of src, the culvert block (n_cblock
+    floats) after the series values in ser_q; without them the layout is the one before. split
+    (bridges, breaklines and structures, Boann 14.10.0): hs carries one more float per x face then
+    per y face past the cells, the + side's normal momentum surplus at a capped bridge or
+    structure face (kernels_fv2.metal mf_fsplit). loss (rainfall losses, Boann 14.10.0): n2
+    carries FV1's second grid, each cell's share of the rain (Params.rain 2)."""
     cells = ny * nx
     f, u = np.float32, np.uint32
-    base = [b for b in fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl)
+    base = [b for b in fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl,
+                                        n_culv_src=n_culv_src, n_cblock=n_cblock, loss=loss)
             if b[0] not in ("tseed", "ton", "fxs", "fys")]
-    return base + [("h0", f, cells), ("hu0", f, cells), ("hv0", f, cells), ("hs", f, cells),
+    nhs = cells + (ny * (nx + 1) + (ny + 1) * nx if split else 0)
+    return base + [("h0", f, cells), ("hu0", f, cells), ("hv0", f, cells), ("hs", f, nhs),
                    ("tseed", u, tile_count(ny, nx)), ("ton", u, tile_count(ny, nx))]
 
 
-def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0):
+def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
+                      loss=False, ndep=False):
     """[(name, dtype, count)] in the order of kernels_dg2.metal's buffer indices 0..29. The three
     conserved variables (Uh, Uhu, Uhv) and their previous-step RK2 copy (Uh0, Uhu0, Uhv0) are stored
     packed, three modal coefficients per cell (3*cells floats): [3 i + 0] element average, [3 i + 1]
     x-slope, [3 i + 2] y-slope. The bed z is piecewise constant (one float per cell). fs holds each
     face's surface-reconstruction bed terms (Boann 12: four runs over the x faces, then four over the
     y faces), written by k_faces_dg2 and read by k_cont_dg2. tseed and ton are the dry-tile skip.
-    30 buffers plus Params at 30 fill Metal's 31-slot cap."""
+    30 buffers plus Params at 30 fill Metal's 31-slot cap. Culverts (Boann 14.1.0) as FV1's:
+    n_culv_src entries (plus one header word) after the sources and water-level faces in s_cell,
+    one float each at the end of src, the culvert block (n_cblock floats) after the series values
+    in ser_q; without them the layout is the one before. loss (Boann 14.8.0, rainfall losses,
+    Params.rain = 2): n2 carries a second grid, each cell's share of the rain, as FV1's. ndep
+    (Boann 14.6.0): five more grids after those, the depth-varying n curves
+    (roughness.kernel_grids)."""
     cells = ny * nx
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
+    if n_culv_src:
+        nsrcb += n_culv_src
+        n_src += 1 + n_culv_src
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = np.float32, np.uint32
-    return [("z", f, cells), ("n2", f, cells), ("Uh", f, 3 * cells), ("Uhu", f, 3 * cells),
+    n2_grids = (2 if loss else 1) + (5 if ndep else 0)
+    return [("z", f, cells), ("n2", f, cells * n2_grids), ("Uh", f, 3 * cells),
+            ("Uhu", f, 3 * cells),
             ("Uhv", f, 3 * cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
             ("arr", f, cells), ("vmax", f, 2 * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:) peak depth x speed
             ("s_cell", u, n_src), ("s_series", u, n_src), ("ser_off", u, n_series + 1),
-            ("ser_t", f, n_values), ("ser_q", f, n_values), ("cursor", u, n_series),
+            ("ser_t", f, n_values), ("ser_q", f, n_values + n_cblock), ("cursor", u, n_series),
             ("st", u, S_WORDS), ("fxh", f, xf), ("fxhu", f, xf), ("fxhv", f, xf),
             ("fyh", f, yf), ("fyhu", f, yf), ("fyhv", f, yf),
             ("Uh0", f, 3 * cells), ("Uhu0", f, 3 * cells), ("Uhv0", f, 3 * cells),
@@ -204,7 +242,18 @@ def _fv_plan(p):
     one = (1, 1, 1)
     faces = (p.wc + 1, p.wr + 1, 1)
     cells = (p.wc, p.wr, 1)
-    return [("k_begin_fv", one), ("k_faces_fv", faces), ("k_cont_fv", cells), ("k_end_fv", one)]
+    out = [("k_begin_fv", one)]
+    # the culverts: one thread each to plan their rates (parallel), then one thread to book them
+    # in deck order. Only when the deck has culverts, so a culvert-free run keeps its 14.6.0
+    # dispatches (k_ndep_fv still only when the deck asks for depth-varying n).
+    nc = int(getattr(p, "n_culv", 0))
+    if nc:
+        out += [("k_culv_rate", (nc, 1, 1)), ("k_culv_apply", one)]
+    # Boann 14.6.0: k_ndep_fv (depth-varying n) only when the deck asks for it
+    if p.ndep:
+        out += [("k_ndep_fv", cells)]
+    out += [("k_faces_fv", faces), ("k_cont_fv", cells), ("k_end_fv", one)]
+    return out
 
 
 def _fv_tile_plan(p):
@@ -223,7 +272,11 @@ def _fv2_plan(p):
     # one SSP-RK2 step: predictor sweep (stage 0), then corrector sweep (stage 1), then close.
     # k_save_fv2 saves the stage-start depth hs at both stages and U^n once at stage 0; the slopes are
     # recomputed inline in faces/cont (cont reads its neighbours from hs, not the h it overwrites).
-    return [("k_stage_p_fv2", one), ("k_begin_fv2", one), ("k_save_fv2", cells),
+    # Culverts and pumps (Boann 14.10.0): planned once a step from U^n, after the predictor's
+    # k_begin_fv2, only when the deck has them (a culvert-free run keeps its dispatches).
+    nc = int(getattr(p, "n_culv", 0))
+    culv = [("k_culv_rate_fv2", (nc, 1, 1)), ("k_culv_apply_fv2", one)] if nc else []
+    return [("k_stage_p_fv2", one), ("k_begin_fv2", one)] + culv + [("k_save_fv2", cells),
             ("k_faces_fv2", faces), ("k_cont_fv2", cells),
             ("k_stage_c_fv2", one), ("k_begin_fv2", one), ("k_save_fv2", cells),
             ("k_faces_fv2", faces), ("k_cont_fv2", cells), ("k_end_fv2", one)]
@@ -244,11 +297,14 @@ def _dg2_plan(p):
     cells = (p.wc, p.wr, 1)
     # one SSP-RK2 step: predictor sweep (stage 0), then corrector sweep (stage 1), then close.
     # k_save_dg2 copies U^n once at stage 0; k_limit_dg2 is a no-op when Params.limiter is 0.
-    return [("k_stage_p_dg2", one), ("k_begin_dg2", one), ("k_save_dg2", cells),
+    return [("k_stage_p_dg2", one), ("k_begin_dg2", one)] + (
+            [("k_ndep_dg2", cells)] if p.ndep else []) + [("k_save_dg2", cells),
             ("k_limit_dg2", cells), ("k_faces_dg2", faces), ("k_cont_dg2", cells),
             ("k_stage_c_dg2", one), ("k_begin_dg2", one), ("k_save_dg2", cells),
-            ("k_limit_dg2", cells), ("k_faces_dg2", faces), ("k_cont_dg2", cells),
-            ("k_end_dg2", one)]
+            ("k_limit_dg2", cells), ("k_faces_dg2", faces), ("k_cont_dg2", cells)] + (
+            # Boann 14.6.0: the Wu eddy viscosity after the corrector (only when asked)
+            [("k_viscn_dg2", cells), ("k_viscf_dg2", faces), ("k_visca_dg2", cells)]
+            if (p.visc3d > 0.0 or p.visc2d > 0.0) else []) + [("k_end_dg2", one)]
 
 
 def _dg2_tile_plan(p):
@@ -271,19 +327,24 @@ class FvqParams(ctypes.Structure):
     """struct Params of kernels_fvq.metal, field for field."""
     _fields_ = [(n, ctypes.c_uint32) for n in (
         "nc", "nf", "gw", "free_mask", "n_src", "n_series", "clip_end", "rain", "n_culv",
-        "pad")] + [
+        "skip", "nt", "n_bface", "bbase")] + [
         (n, ctypes.c_float) for n in ("dx", "dt0", "alpha", "g", "dry", "arr_depth", "t0",
                                       "t_end")]
 
 
-def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_cblock=0):
-    """[(name, dtype, count)] in the order of kernels_fvq.metal's buffer indices 0..28 (Params
-    at 29). Cells nc, faces nf, cell-side list entries nside. Culverts (Boann 12.4.0): n_culv_src
+def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_cblock=0,
+                      nt=1, loss=False):
+    """[(name, dtype, count)] in the order of kernels_fvq.metal's buffer indices 0..29 (Params
+    at 30, Metal's last buffer slot). Dry-tile skip (Boann 13.7.0): tsk = 2 nt + nc words, the
+    tiles' run and held-water flags, then each cell's tile (tsk_cells). Cells nc, faces nf,
+    cell-side list entries nside. loss: n2 carries a second list, each leaf's rainfall factor
+    (Params.rain 2). Culverts (Boann 12.4.0): n_culv_src
     entries after the point sources and one header word in s_cell, one float each after the
     cells in src; their block (n_cblock floats) after the series values in ser_q."""
     f, u = np.float32, np.uint32
     n_ce = (1 + n_culv_src) if n_culv_src else 0
-    return [("z", f, nc), ("n2", f, nc), ("h", f, nc), ("hu", f, nc), ("hv", f, nc),
+    return [("z", f, nc), ("n2", f, nc * (2 if loss else 1)), ("h", f, nc), ("hu", f, nc),
+            ("hv", f, nc),
             ("src", f, nc + n_culv_src), ("hmax", f, nc), ("tmax", f, nc), ("arr", f, nc),
             ("vmax", f, 2 * nc), ("cs", f, nc), ("s_cell", u, n_src + n_ce),
             ("s_series", u, n_src), ("ser_off", u, n_series + 1), ("ser_t", f, n_values),
@@ -291,7 +352,7 @@ def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_
             ("cursor", u, n_series), ("st", u, S_WORDS), ("fh", f, nf), ("fml", f, nf),
             ("fmr", f, nf), ("ft", f, nf), ("fcell", u, 2 * nf), ("fnb", u, 2 * nf),
             ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf), ("coff", u, 4 * nc + 1),
-            ("cface", u, nside)]
+            ("cface", u, nside), ("tsk", u, 2 * max(int(nt), 1) + nc)]
 
 
 def _fvq_plan(p):
@@ -639,10 +700,61 @@ def threadgroup_env():
 
 # -- CPU ----------------------------------------------------------------------------------
 
+_COMPILER_CACHE = None   # None = not probed yet; False = none works; str = absolute path
+
+
+def _compiler_smoke(cxx):
+    """True when `cxx` can compile a tiny C++ unit that needs the standard library headers.
+
+    A PATH hit alone is not enough: on some Linux images `c++` / `clang++` resolve to a clang
+    that has no libc++ / libstdc++ headers, so `#include <algorithm>` fails while `g++` works.
+    `boann check` used to report ready from the PATH hit and then every CPU solver failed."""
+    src = out = None
+    try:
+        fd, src = tempfile.mkstemp(suffix=".cpp")
+        os.close(fd)
+        with open(src, "w") as f:
+            f.write("#include <algorithm>\nint mf_compiler_probe(){return 0;}\n")
+        fd, out = tempfile.mkstemp(suffix=library_ext())
+        os.close(fd)
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        # Match the shared-library flags of cpu_build_command (no OpenMP): a compiler that cannot
+        # build this cannot build the kernels either.
+        cmd = [cxx, "-std=c++14", "-shared", "-fPIC", "-x", "c++", src, "-o", out]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        return r.returncode == 0
+    except OSError:
+        return False
+    finally:
+        for p in (src, out):
+            if not p:
+                continue
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def find_compiler():
-    for c in (os.environ.get("CXX"), "c++", "clang++", "g++"):
-        if c and shutil.which(c):
-            return shutil.which(c)
+    """Absolute path of a C++ compiler that can actually build the CPU kernels, or None.
+
+    Tries $CXX, then g++ (libstdc++ headers), then clang++, then c++. Each candidate must pass a
+    compile smoke test; a broken default `c++` falls through to g++."""
+    global _COMPILER_CACHE
+    if _COMPILER_CACHE is not None:
+        return _COMPILER_CACHE or None
+    for c in (os.environ.get("CXX"), "g++", "clang++", "c++"):
+        if not c:
+            continue
+        path = shutil.which(c)
+        if path and _compiler_smoke(path):
+            _COMPILER_CACHE = path
+            return path
+    _COMPILER_CACHE = False
     return None
 
 

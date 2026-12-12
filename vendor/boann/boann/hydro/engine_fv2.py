@@ -10,7 +10,12 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, shock-capturing 2nd order (MUSCL + SSP-RK2, on the GPU via Metal)"
-VERSION = "0.4.0"     # 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.10.0"    # 0.10.0 (Boann 14.10.0): rainfall and rainfall losses (rainfall, losses; new inputs, no existing result moves).
+                      # 0.9.0 (Boann 14.10.0): weirs, roads, gates and pumps (structurefile; new input, no existing result moves).
+                      # 0.8.0 (Boann 14.10.0): breaklines (breaklinefile; new input, no existing result moves).
+                      # 0.7.0 (Boann 14.10.0): bridges (bridgefile; new input, no existing result moves).
+                      # 0.6.0 (Boann 14.10.0): culverts (culvertfile; new input, no existing result moves).
+                      # 0.5.0 (Boann 14.0.0): FREE edge cells extend their slopes outward and the floor is capped by the bed fall (results move at FREE edges). 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV2's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.93.0): a face
                       # against NoData is a reflecting wall; 0.2.0 (Runner 3.66.0): face velocities
                       # reconstructed, not discharges

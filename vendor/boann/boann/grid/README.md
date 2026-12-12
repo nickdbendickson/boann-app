@@ -79,21 +79,20 @@ python -m DamSafety_Core.boann.grid bench -size medium      # priority-flood and
 python -m DamSafety_Core.boann.grid fill in.asc out.asc --fill-method relax
 ```
 
-`tests/test_metalterrain.py` checks, through the CPU build (so it runs in the cloud with no
-GPU): the fill equals `priority_flood` to float precision, two runs are byte-identical, a
-NoData-ringed basin drains finitely (the Phase-A bug), the `TParams`/buffer layout matches the
-kernel, and the backend is metalflood's. On a Mac with a Metal GPU the Apple-GPU fill is also
-checked against the CPU build.
+Standalone Boann ships a small grid smoke test in `tests/test_grid.py` (pure-Python priority-flood
+fallback and synthetic DEMs). The fuller DamSafety suite (`tests/test_metalterrain.py` and related)
+lives with the Runner / Core checkout that lends `priority_flood` through `hydro/host.py`; this
+repository does not vendor those host tests.
 
 ## Status
 
 Depression-fill is the reference, correct, GPU-and-CPU piece. Built on it in Python decision logic
-(each with a delta-log class, the freeze-mask dam-safety invariant, and tests): artifact triage
-(`audit.py`), crossing reconnection and channel burn (`burn.py`), culvert/HDS-5 ratings
-(`culvert.py`), and the below-water channel-prism carve (`prism.py`). The carve is **RESEARCH**:
-`carve_channels` derives the channel network and drainage area from the flow accumulation, traces
-ordered flowlines, and cuts a regional-hydraulic-geometry prism (width/depth = a·DA^b) below the
-LiDAR surface, which sees the water, not the bed. Its default coefficients (Bieger et al. 2015
-national) are **not** calibrated for North Dakota, so it is not wired into a default conditioner
-run; a hazard-affecting carve must pass a verified regional / StreamStats regression. See the
-conditioner design notes.
+(each with a delta-log class and the freeze-mask dam-safety invariant): artifact triage
+(`audit.py`), crossing reconnection and channel burn (`burn.py`), and the below-water channel-prism
+carve (`prism.py`). Culvert *finder* / deck tools are in `crossings.py` and `prep.py` (they use
+`hydro/culvert.py` for deck checks). The prism carve is **RESEARCH** and is **not** on the default
+conditioner path: `carve_channels` derives the channel network and drainage area from the flow
+accumulation, traces ordered flowlines, and cuts a regional-hydraulic-geometry prism
+(width/depth = a·DA^b) below the LiDAR surface, which sees the water, not the bed. Its default
+coefficients (Bieger et al. 2015 national) are **not** calibrated for North Dakota; a
+hazard-affecting carve must pass a verified regional / StreamStats regression.

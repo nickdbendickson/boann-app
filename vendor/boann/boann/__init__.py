@@ -8,5 +8,33 @@
 
 The Runner's core/metalflood and core/metalterrain and Screening's core/metalflood are two-line
 shims onto these packages (DamSafety_Core/alias.py), so their old import paths keep working.
-Boann's version is hydro/version.BOANN_VERSION. Importing this package imports nothing.
+Boann's version is hydro/version.BOANN_VERSION.
+
+Public flood-engine entry points are re-exported here for `from boann import run_par, available`.
+Importing this package still loads only hydro's public API (not the grid conditioner).
 """
+from .hydro import (  # noqa: F401
+    BOANN_VERSION,
+    NAME, VERSION, EngineError, Cancelled, run_par,
+    FV_NAME, FV_VERSION, run_par_fv,
+    FV2_NAME, FV2_VERSION, run_par_fv2,
+    DG2_NAME, DG2_VERSION, run_par_dg2,
+    NIT_NAME, NIT_VERSION, run_par_nit,
+    SUBFV_NAME, SUBFV_VERSION, run_par_subfv,
+    ACCQ_NAME, ACCQ_VERSION, run_par_accq,
+    FVQ_NAME, FVQ_VERSION, run_par_fvq,
+    BackendError, metal_available, find_compiler, prebuilt_available, available,
+)
+
+__all__ = [
+    "BOANN_VERSION",
+    "NAME", "VERSION", "EngineError", "Cancelled", "run_par",
+    "FV_NAME", "FV_VERSION", "run_par_fv",
+    "FV2_NAME", "FV2_VERSION", "run_par_fv2",
+    "DG2_NAME", "DG2_VERSION", "run_par_dg2",
+    "NIT_NAME", "NIT_VERSION", "run_par_nit",
+    "SUBFV_NAME", "SUBFV_VERSION", "run_par_subfv",
+    "ACCQ_NAME", "ACCQ_VERSION", "run_par_accq",
+    "FVQ_NAME", "FVQ_VERSION", "run_par_fvq",
+    "BackendError", "metal_available", "find_compiler", "prebuilt_available", "available",
+]

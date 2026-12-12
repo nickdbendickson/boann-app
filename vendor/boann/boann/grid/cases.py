@@ -1,6 +1,7 @@
-"""Synthetic DEMs for the BoannGrid fill tests (tests/test_metalterrain.py) and its bench
-(__main__.py): a tilted plane with gaussian pits (closed depressions to fill), and a variant
-ringed by NoData with an interior pit (the free-exit case the Phase-A conditioner got wrong)."""
+"""Synthetic DEMs for the BoannGrid fill tests (`tests/test_grid.py`, and DamSafety's
+`test_metalterrain.py` when the host lends priority_flood) and its bench (__main__.py): a tilted
+plane with gaussian pits (closed depressions to fill), and a variant ringed by NoData with an
+interior pit (the free-exit case the Phase-A conditioner got wrong)."""
 import numpy as np
 
 
