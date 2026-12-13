@@ -65,7 +65,7 @@ STEP_SEGMENTS = 16            # backwater profile segments along the barrel
 BLOCK = 24                    # reals per culvert in the kernel's culvert block
 N_STATE = 7                   # state words per culvert: Q, eta_in, eta_out, |Q|max, eta_in max,
                               # eta_out max, blocked (0 open, 1 blocked; 10.12.0)
-PATCH_TRIES = 3               # cells a patch may step outward to find bed below the soffit
+PATCH_TRIES = 3               # cells a patch may search outward to find bed below the soffit
 
 
 class CulvertError(ValueError):
@@ -425,7 +425,43 @@ def read_culverts(path):
 
 # -- patches --------------------------------------------------------------------------------------
 
-def _end_patch(c, grid, z, end, outward, coupling, depth=0.0, shift=0.0):
+def _below_soffit(grid, z, cells, soffit):
+    """The candidate cells that exist, are valid, and whose bed is below the soffit."""
+    return [(j, i) for j, i in cells
+            if grid.inside(j, i) and grid.valid[j, i] and z[j, i] < soffit]
+
+
+def _neighborhood_below(grid, z, end, outward, soffit):
+    """Valid cells within PATCH_TRIES of `end` whose bed is below `soffit` and that are not
+    back down the barrel.
+
+    The on-axis strip is only as wide as the opening (one cell on a coarse grid). A road-fill
+    cell on that strip is above the soffit while the channel cell beside it, the cell the
+    invert was taken from, is below it and off the strip. The nearest such cell is the patch,
+    with any other within half a cell of it (the end sitting on a shared corner)."""
+    dx = grid.dx
+    ux, uy = outward
+    j0, i0 = grid.cell_of(end[0], end[1])
+    found = []
+    for dj in range(-PATCH_TRIES, PATCH_TRIES + 1):
+        for di in range(-PATCH_TRIES, PATCH_TRIES + 1):
+            j, i = j0 + dj, i0 + di
+            if not grid.inside(j, i) or not grid.valid[j, i] or not z[j, i] < soffit:
+                continue
+            cx = float(grid.x_centre(i))
+            cy = float(grid.y_centre(j))
+            along = (cx - end[0]) * ux + (cy - end[1]) * uy
+            if along < -0.5 * dx:
+                continue
+            found.append((math.hypot(cx - end[0], cy - end[1]), j, i))
+    if not found:
+        return []
+    found.sort()
+    nearest = found[0][0]
+    return [(j, i) for dist, j, i in found if dist <= nearest + 0.5 * dx]
+
+
+def _end_patch(c, grid, z, end, outward, coupling, depth=0.0, shift=0.0, wide=True):
     """(rows, cols) of the cells a culvert end draws from or feeds.
 
     'patch' (design candidate C2): one layer of cells across the barrel direction at the end,
@@ -433,7 +469,10 @@ def _end_patch(c, grid, z, end, outward, coupling, depth=0.0, shift=0.0):
     (at least the one layer); 'cell' (C1): the one cell holding the end point. `shift` moves
     the layer that many metres further out (the cells a culvert reads its levels from).
     Only valid cells whose bed is below the soffit (end invert + rise) count; with none, the
-    layer steps one cell further out, up to PATCH_TRIES times."""
+    layer steps one cell further out, up to PATCH_TRIES times. With `wide` (the exchange
+    patch), the same reach is then searched off the barrel axis for the channel cell beside
+    the road fill. The level layer leaves `wide` off: a side pit out there is not the gauge,
+    and the caller reads the level from the inlet cell instead."""
     dx = grid.dx
     upstream = end is c.up
     inv = c.inv_up if upstream else c.inv_dn
@@ -464,18 +503,40 @@ def _end_patch(c, grid, z, end, outward, coupling, depth=0.0, shift=0.0):
             if not cand:
                 j, i = grid.cell_of(px, py)
                 cand = [(j, i)] if grid.inside(j, i) else []
-        keep = [(j, i) for j, i in cand if grid.valid[j, i] and z[j, i] < soffit]
+        keep = _below_soffit(grid, z, cand, soffit)
         if keep:
             return keep
+    # 14.11.2: the strip missed. A fill cell on the barrel axis is above the soffit; the
+    # channel cell beside it, within the same reach, is the one the link can draw from.
+    # 14.11.3: not for the level layer. That search is already a cell outward, and this
+    # neighbourhood drops the inlet (it lies back toward the barrel), so a different low
+    # cell would become the gauge and the road would stay uncut.
+    if wide:
+        found = _neighborhood_below(grid, z, end, outward, soffit)
+        if found:
+            return found
     raise CulvertError("culvert {}: no valid cell with bed below the soffit ({:.2f} m) within {} "
                        "cells of its {} end".format(c.name, soffit, PATCH_TRIES,
                                                     "upstream" if upstream else "downstream"))
 
 
+def _end_patch_or_none(c, grid, z, end, outward, coupling, depth=0.0, shift=0.0):
+    """The on-axis level layer, or None when it is all above the soffit.
+
+    No off-axis search: the inlet cell is behind this layer, and a side pit in the window
+    is not its gauge. The caller then reads the level from the exchange patch."""
+    try:
+        return _end_patch(c, grid, z, end, outward, coupling, depth, shift, wide=False)
+    except CulvertError:
+        return None
+
+
 def patches(c, grid, z, coupling="patch", depth=0.0, sense=0.0):
     """(inlet cells, outlet cells, inlet level cells, outlet level cells) as lists of (row, col);
     the level cells are the patches themselves when sense is 0, else the layer `sense` metres
-    (at least one cell) further out."""
+    (at least one cell) further out, on the barrel axis only. When that layer is all above
+    the soffit (the bank one cell past a ditch, or only a side pit further out), the levels
+    are read from the patches: the inlet cell is the gauge."""
     ux = (c.dn[0] - c.up[0])
     uy = (c.dn[1] - c.up[1])
     L = math.hypot(ux, uy)
@@ -488,8 +549,8 @@ def patches(c, grid, z, coupling="patch", depth=0.0, sense=0.0):
     if sense <= 0.0:
         return pin, pout, pin, pout
     sense = max(sense, grid.dx)          # at least the next layer out
-    sin = _end_patch(c, grid, z, c.up, (-ux, -uy), coupling, 0.0, sense)
-    sout = _end_patch(c, grid, z, c.dn, (ux, uy), coupling, 0.0, sense)
+    sin = _end_patch_or_none(c, grid, z, c.up, (-ux, -uy), coupling, 0.0, sense) or pin
+    sout = _end_patch_or_none(c, grid, z, c.dn, (ux, uy), coupling, 0.0, sense) or pout
     return pin, pout, sin, sout
 
 
