@@ -123,6 +123,89 @@ class RasterTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
 
 
+class RasterRobustnessTests(unittest.TestCase):
+    """A malformed or hostile GeoTIFF must raise a clean RasterError (never hang, OOM, or crash
+    with a raw traceback), and the custom LZW/deflate decoders must stay bounded."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        g = raster.read_dem(os.path.join(DATA, "small.asc"))
+        g.epsg = 26914
+        out = os.path.join(self.tmp, "valid.tif")
+        raster.write_geotiff(out, g)
+        with open(out, "rb") as f:
+            self.valid = f.read()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _read(self, b):
+        import struct  # noqa: F401  (kept local, mirroring the other raster tests)
+        p = os.path.join(self.tmp, "bad.tif")
+        with open(p, "wb") as f:
+            f.write(bytes(b))
+        return raster.read_geotiff(p)
+
+    def _patch_tag(self, b, tag, value):
+        import struct
+        n = struct.unpack("<H", b[8:10])[0]
+        for i in range(n):
+            o = 10 + 12 * i
+            t, _typ, _cnt = struct.unpack("<HHI", b[o:o + 8])
+            if t == tag:
+                b[o + 8:o + 12] = struct.pack("<H", value).ljust(4, b"\0")
+                return
+        raise AssertionError("tag {} not in the fixture".format(tag))
+
+    def test_valid_fixture_reads(self):
+        self.assertEqual(self._read(self.valid).epsg, 26914)   # the fixture itself is fine
+
+    def test_truncated_file(self):
+        self.assertRaises(raster.RasterError, self._read, self.valid[:12])
+
+    def test_directory_offset_past_eof(self):
+        import struct
+        b = bytearray(self.valid)
+        b[4:8] = struct.pack("<I", len(b) + 10_000)            # IFD offset past the file
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_image_too_large(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 256, 60000)
+        self._patch_tag(b, 257, 60000)                         # 3.6e9 cells > max_cells
+        self.assertRaisesRegex(raster.RasterError, "too large", self._read, b)
+
+    def test_bad_bits_per_sample(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 258, 24)                            # 24-bit samples: rejected
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_bad_sample_format(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 339, 7)                             # unknown sample format
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_huge_samples_per_pixel(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 277, 50000)                         # absurd band count
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_lzw_output_is_bounded(self):
+        # a long run of zero bytes would decode without end; the limit must cap it
+        out = raster._lzw_decode(b"\x00" * 200_000, limit=512)
+        self.assertLessEqual(len(out), 512 + 8)
+
+    def test_lzw_bad_code_raises(self):
+        # a first 9-bit code of 300 (no prior entry) is invalid -> clean RasterError, not IndexError
+        self.assertRaises(raster.RasterError, raster._lzw_decode, bytes([0x96, 0x00, 0x00, 0x00]))
+
+    def test_deflate_output_is_bounded(self):
+        import zlib
+        bomb = zlib.compress(b"\x00" * 20_000_000)             # ~20 MB of zeros, tiny compressed
+        out = raster._inflate(bomb, 1000)
+        self.assertLessEqual(len(out), 1000)                   # inflate stops at the limit
+
+
 class PdfTests(unittest.TestCase):
     def test_png_and_alpha_images(self):
         """A basemap PNG goes into the PDF as is (PNG predictors) and a result with alpha gets
