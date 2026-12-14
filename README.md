@@ -254,3 +254,15 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 - Editing the quadtree block map by hand. Ponded water soaking in (run-on) does not run on the quadtree. NIT still uses Boann's default sub-grid factor on the model DEM; the app writes a fine DEM and a factor only for subfv.
 - An ensembles UI and a signed Windows installer.
+
+## License
+
+Copyright (c) 2026 Nicholas Bendickson. All rights reserved. The app and everything in this
+repository except `qgis_plugin/` is proprietary software: no use, copying, modification or
+distribution without the copyright holder's written permission. See [LICENSE](LICENSE).
+
+- `vendor/boann` is the proprietary [Boann](https://github.com/nickdbendickson/Boann) engine, under the same proprietary license.
+- `qgis_plugin/` is licensed under the GNU General Public License, version 3 or later
+  (GPL-3.0-or-later), because the plugin imports QGIS. See [qgis_plugin/LICENSE](qgis_plugin/LICENSE).
+  The GPL applies only to the files in that directory; a plugin zip that bundles a copy of the app
+  or of Boann keeps those parts under the proprietary license.
