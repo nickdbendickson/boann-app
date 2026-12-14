@@ -2,8 +2,13 @@
 
 ## Unreleased
 
-- Boann 14.11.3 (boann repo 6799cb6), was 14.11.1. 14.11.2: a culvert the on-axis patch cannot seat is no longer refused when a channel cell beside the road fill, within 3 cells, has its bed below the soffit. 14.11.3: the culvert level layer stays on the barrel axis beyond the end, and reads the level from the exchange patch when that layer is above the soffit. Only culverts the earlier code refused or placed off-axis move.
-- Boann 14.11.1 (boann repo f924096), was 13.3.0. Adds, in the engines: DG2 rainfall and structures, FV2 culverts, bridges, breaklines, structures and rain, and sub-grid FV structures, culverts, bridges and breaklines (no existing result moves). `tools/strip_dg2.py` also drops DG2's re-exports from `boann/__init__.py`, so a `--no-dg2` build still imports. The README no longer says the vendored DG2 is the checked clean-room copy: it was checked at 13.1.0 and has had work since.
+- BOANN.lock re-pinned to boann 334e553: the boann repo's history was rewritten
+  (commit authors scrubbed), so every commit hash changed. The vendored files are the
+  same, so nothing else moves. The active boann-repo hashes above are updated to the new
+  history; older released entries keep their original hashes as a record.
+
+- Boann 14.11.3 (boann repo 334e553), was 14.11.1. 14.11.2: a culvert the on-axis patch cannot seat is no longer refused when a channel cell beside the road fill, within 3 cells, has its bed below the soffit. 14.11.3: the culvert level layer stays on the barrel axis beyond the end, and reads the level from the exchange patch when that layer is above the soffit. Only culverts the earlier code refused or placed off-axis move.
+- Boann 14.11.1 (boann repo 5b52d3f), was 13.3.0. Adds, in the engines: DG2 rainfall and structures, FV2 culverts, bridges, breaklines, structures and rain, and sub-grid FV structures, culverts, bridges and breaklines (no existing result moves). `tools/strip_dg2.py` also drops DG2's re-exports from `boann/__init__.py`, so a `--no-dg2` build still imports. The README no longer says the vendored DG2 is the checked clean-room copy: it was checked at 13.1.0 and has had work since.
 
 ## 0.6.2
 
