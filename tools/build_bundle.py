@@ -9,6 +9,7 @@ Windows: unzip, double-click "Boann.bat". Mac: unzip, double-click "Boann.app" (
 right-click > Open, since the app is not signed). Linux: ./boann.sh.
 """
 import argparse
+import hashlib
 import os
 import platform
 import shutil
@@ -29,6 +30,16 @@ PBS_PYTHON = "3.12.7"
 NUMPY = "numpy==2.1.2"
 TRIPLES = {"linux-x64": "x86_64-unknown-linux-gnu", "windows-x64": "x86_64-pc-windows-msvc",
            "macos-arm64": "aarch64-apple-darwin", "macos-x64": "x86_64-apple-darwin"}
+# SHA-256 of each python-build-standalone install_only archive (PBS_RELEASE / PBS_PYTHON above),
+# from the .sha256 files the release publishes. The downloaded (or --python-archive) interpreter
+# is checked against these before it is unpacked, so a tampered or corrupted archive is refused.
+# Update these together with PBS_RELEASE / PBS_PYTHON.
+PBS_SHA256 = {
+    "linux-x64": "43576f7db1033dd57b900307f09c2e86f371152ac8a2607133afa51cbfc36064",
+    "windows-x64": "f05531bff16fa77b53be0776587b97b466070e768e6d5920894de988bdcd547a",
+    "macos-arm64": "4c18852bf9c1a11b56f21bcf0df1946f7e98ee43e9e4c0c5374b2b3765cf9508",
+    "macos-x64": "60c5271e7edc3c2ab47440b7abf4ed50fbc693880b474f74f05768f5b657045a",
+}
 
 
 def platform_tag():
@@ -47,6 +58,26 @@ def python_url(tag):
 def run(cmd, **kw):
     print("+ " + " ".join(cmd), flush=True)
     subprocess.check_call(cmd, **kw)
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_extract(tar, dest):
+    """Unpack `tar` into `dest` with the stdlib 'data' filter, which blocks absolute paths, '..'
+    traversal, device files and symlinks that escape the tree (CVE-2007-4559), while still
+    allowing the in-tree symlinks a python-build-standalone archive relies on. The filter
+    argument needs Python 3.12+ (or a 3.8.17+/3.9.17+/3.10.12+/3.11.4+ backport); the bundle is
+    built on 3.12, so refuse to unpack unsafely on anything older rather than fall back."""
+    try:
+        tar.extractall(dest, filter="data")
+    except TypeError:
+        raise SystemExit("building the bundle needs Python 3.12+ (for safe tar extraction)")
 
 
 def main(argv=None):
@@ -80,8 +111,17 @@ def main(argv=None):
             print("downloading " + python_url(tag), flush=True)
             urllib.request.urlretrieve(python_url(tag), archive + ".part")
             os.replace(archive + ".part", archive)
+    want = PBS_SHA256.get(tag)
+    if not want:
+        raise SystemExit("no pinned SHA-256 for {}; add it to PBS_SHA256".format(tag))
+    got = _sha256(archive)
+    if got != want:
+        raise SystemExit("the Python archive for {} does not match its pinned SHA-256:\n"
+                         "  expected {}\n       got {}\nDelete {} and retry; if you changed "
+                         "PBS_RELEASE/PBS_PYTHON, update PBS_SHA256.".format(
+                             tag, want, got, archive))
     with tarfile.open(archive) as t:
-        t.extractall(base)                     # a single python/ folder
+        _safe_extract(t, base)                 # a single python/ folder
     py = os.path.join(base, "python", "python.exe" if os.name == "nt" else "bin/python3")
     # 2. numpy
     run([py, "-m", "pip", "install", "--no-warn-script-location", "--disable-pip-version-check",

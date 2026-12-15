@@ -1110,6 +1110,73 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/study/..%2Fetc")[0], 400)
 
 
+class BundleTests(unittest.TestCase):
+    """The double-click bundle builder verifies the downloaded Python against a pinned SHA-256 and
+    unpacks the archive safely (no path traversal), while keeping its in-tree symlinks."""
+
+    def _bundle(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+        import build_bundle
+        return build_bundle
+
+    def test_sha256_matches_hashlib(self):
+        import hashlib
+        b = self._bundle()
+        p = os.path.join(tempfile.mkdtemp(), "f.bin")
+        payload = b"boann" * 1000
+        with open(p, "wb") as f:
+            f.write(payload)
+        self.assertEqual(b._sha256(p), hashlib.sha256(payload).hexdigest())
+
+    def test_pins_cover_every_platform(self):
+        b = self._bundle()
+        self.assertEqual(set(b.PBS_SHA256), set(b.TRIPLES))
+        self.assertTrue(all(len(v) == 64 and int(v, 16) >= 0 for v in b.PBS_SHA256.values()))
+
+    def test_safe_extract_keeps_in_tree_symlink(self):
+        import io
+        import tarfile
+        if not hasattr(tarfile, "data_filter"):
+            self.skipTest("this Python has no tar data filter (needs 3.12+ or a backport)")
+        b = self._bundle()
+        tmp = tempfile.mkdtemp()
+        tarp = os.path.join(tmp, "a.tar")
+        with tarfile.open(tarp, "w") as t:
+            data = b"hello"
+            ti = tarfile.TarInfo("python/real.txt")
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+            link = tarfile.TarInfo("python/link.txt")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "real.txt"           # relative, in the same folder: a safe symlink
+            t.addfile(link)
+        dest = os.path.join(tmp, "out")
+        os.makedirs(dest)
+        with tarfile.open(tarp) as t:
+            b._safe_extract(t, dest)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "python", "real.txt")))
+        self.assertTrue(os.path.lexists(os.path.join(dest, "python", "link.txt")))
+
+    def test_safe_extract_rejects_traversal(self):
+        import io
+        import tarfile
+        if not hasattr(tarfile, "data_filter"):
+            self.skipTest("this Python has no tar data filter (needs 3.12+ or a backport)")
+        b = self._bundle()
+        tmp = tempfile.mkdtemp()
+        tarp = os.path.join(tmp, "evil.tar")
+        with tarfile.open(tarp, "w") as t:
+            data = b"pwned"
+            ti = tarfile.TarInfo("../escape.txt")
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        dest = os.path.join(tmp, "out")
+        os.makedirs(dest)
+        with tarfile.open(tarp) as t:
+            self.assertRaises(Exception, b._safe_extract, t, dest)
+        self.assertFalse(os.path.exists(os.path.join(tmp, "escape.txt")))
+
+
 class CompilerProbeTests(unittest.TestCase):
     def test_find_compiler_skips_broken_cxx(self):
         """Smoke-compile: PATH's c++ that cannot link is skipped so a working g++ is used."""
@@ -1136,8 +1203,8 @@ if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests,
-                 NetTests, ServerTests, CompilerProbeTests):
+    for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
+                 NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

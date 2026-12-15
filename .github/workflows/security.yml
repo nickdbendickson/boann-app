@@ -29,7 +29,7 @@ jobs:
       - name: Install Python scanners
         run: pip install bandit==1.9.4 semgrep==1.183.0
       - name: Bandit (high severity)
-        run: bandit -r . -lll -s B202 # B202: tarfile.extractall in tools/build_bundle.py (downloaded python archive); fix in source, then drop this skip
+        run: bandit -r . -lll
       - name: Semgrep OSS (fail on ERROR)
         env:
           SEMGREP_SEND_METRICS: "off"
