@@ -18,6 +18,9 @@
   self-check, upload cap, and the low findings), and the proprietary / GPL-3.0 license
   notices. Pull-request bundle and plugin artifacts leave DG2 out; the unit tests still run it.
 - actions/checkout is pinned at v7.0.1.
+- `docs/remaining-signoff.md`: run-on on the quadtree, the DG2 sign-off, Mac signing, and a
+  signed Windows installer. What each one is, how to run what works today, and what a person
+  still has to provide. No certificates are in the repository.
 
 - BOANN.lock re-pinned to boann 334e553: the boann repo's history was rewritten
   (commit authors scrubbed), so every commit hash changed. The vendored files are the

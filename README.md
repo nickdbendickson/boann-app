@@ -258,6 +258,8 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 ## Not yet (planned)
 
+How to run each of these, and what it needs, is in [docs/remaining-signoff.md](docs/remaining-signoff.md).
+
 - Ponded water soaking in (run-on) on the quadtree. Boann's quadtree acc and fv solvers still
   refuse it: a coarse cell holds one water level, so the app stops that combination. Use the
   uniform grid for run-on.
