@@ -186,13 +186,18 @@ def _ensemble(v):
 
 
 def ensemble_vary(ensemble):
-    """[(key, [values])] for `boann ensemble --vary`, only lists with two or more values."""
+    """[(key, [values])] for `boann ensemble --vary`.
+
+    A list of one value is included. Dropping it would make Boann use 1 for that factor
+    while the checks still show the number the person typed. The member count is the
+    product, so one value does not add runs; two lists of one value each is not an ensemble.
+    """
     if not ensemble or not ensemble.get("on"):
         return []
     out = []
     for key in ("nscale", "qscale"):
         vals = list(ensemble.get(key) or [])
-        if len(vals) >= 2:
+        if vals:
             out.append((key, vals))
     return out
 
@@ -1065,6 +1070,10 @@ class Study(object):
 
     def edit_block(self, row, col):
         """Cycle one tile of the block map: finest, 2x, 4x, 8x, then finest again."""
+        with self.lock:                          # a second click must not overwrite this one
+            return self._edit_block(row, col)
+
+    def _edit_block(self, row, col):
         g = self._block_grid()
         row, col = int(row), int(col)
         if row < 0 or col < 0 or row >= g.ny or col >= g.nx:
@@ -1088,12 +1097,13 @@ class Study(object):
 
     def clear_blocks(self):
         """Drop a hand edit. The next Preview grid rebuilds the map from the ground."""
-        self.cfg["mesh_levels"] = None
-        prev = self.cfg.get("mesh_preview")
-        if isinstance(prev, dict):
-            prev["hand"] = False
-            prev.pop("hand_counts", None)
-        self.save()
+        with self.lock:
+            self.cfg["mesh_levels"] = None
+            prev = self.cfg.get("mesh_preview")
+            if isinstance(prev, dict):
+                prev["hand"] = False
+                prev.pop("hand_counts", None)
+            self.save()
 
     def _block_grid(self):
         stored = self.cfg.get("mesh_levels")

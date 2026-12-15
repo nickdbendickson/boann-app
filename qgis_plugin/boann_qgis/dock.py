@@ -344,7 +344,7 @@ class BoannDock(QDockWidget):
                     pass
         self._show_area()
         self._show_breach()
-        has = os.path.isfile(os.path.join(self.study.model, "results", "run.max"))
+        has = results.has_results(os.path.join(self.study.model, "results"))
         self._say("<b>{}</b><br>{}".format(c["name"], "Results are there: Load results or Open "
                   "report." if has else "Set it up, then Check and Run."))
 
@@ -641,7 +641,13 @@ class BoannDock(QDockWidget):
         if r is None:
             self.timer.stop()
             return
-        if r.sim_h:
+        if r.members_total:
+            # "member k/N" is printed before member k runs
+            started = r.members_done or 0
+            finished = started if r.state not in ("starting", "running", "cancelling") else max(0, started - 1)
+            self.bar.setValue(int(1000 * min(1.0, finished / float(r.members_total))))
+            self.bar.setFormat("member {} of {}".format(started, r.members_total))
+        elif r.sim_h:
             self.bar.setValue(int(1000 * min(1.0, r.t_h / r.sim_h)))
             self.bar.setFormat("{:.2f} of {:.1f} h".format(r.t_h, r.sim_h))
         if r.state in ("starting", "running", "cancelling"):
@@ -654,10 +660,20 @@ class BoannDock(QDockWidget):
             try:
                 common.finish(self.study)
                 self._load_results()
-                m = results.mass(self.study) or {}
-                self._say("<b>Done</b> in {:.0f} s. Volume error {:.4f} %.<br>Report: <a href='{}'>"
+                m = results.mass(self.study)
+                rec = results.record(self.study) or {}
+                err = None if m is None else m.get("error_pct")
+                if err is not None and err == err:
+                    extra = "Volume error {:.4f} %.".format(err)
+                elif m is not None:
+                    extra = "Volume error could not be read."
+                elif rec.get("ensemble"):
+                    extra = "Ensemble of {} runs.".format(rec.get("members"))
+                else:
+                    extra = "No volume check."
+                self._say("<b>Done</b> in {:.0f} s. {}<br>Report: <a href='{}'>"
                           "run_report.pdf</a>".format(
-                              r.status()["elapsed_s"], m.get("error_pct", 0),
+                              r.status()["elapsed_s"], extra,
                               QUrl.fromLocalFile(os.path.join(results.results_dir(self.study),
                                                               "run_report.pdf")).toString()))
             except Exception as e:
@@ -669,7 +685,7 @@ class BoannDock(QDockWidget):
     def _load_results(self):
         if self.study is None:
             return
-        if not os.path.isfile(os.path.join(results.results_dir(self.study), "run.max")):
+        if not results.has_results(results.results_dir(self.study)):
             self._say("No results yet: Run the study first.")
             return
         common.load_results(self.study)

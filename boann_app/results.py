@@ -140,6 +140,12 @@ def results_dir(study):
     return os.path.join(study.model, "results")
 
 
+def has_results(folder):
+    """A single run's peak grid, or an ensemble's median depth map, is there to show."""
+    return (os.path.isfile(os.path.join(folder, "run.max"))
+            or os.path.isfile(os.path.join(folder, "ensemble", "ensemble_peak_depth_p50.tif")))
+
+
 def available(study):
     d = results_dir(study)
     out = []
@@ -285,6 +291,18 @@ def gauges(study):
     return out
 
 
+def _error_pct(raw):
+    """The volume-error percent, or NaN when the cell cannot be read.
+
+    NaN is what the report flags. Substituting 0 would show a perfect balance for a
+    corrupt cell. A real 0 stays 0. float('nan') is truthy, so this must not use `or 0`.
+    """
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def mass(study):
     p = os.path.join(results_dir(study), "run_mass.csv")
     if not os.path.isfile(p):
@@ -315,7 +333,7 @@ def mass(study):
            "inflow_total_m3": _f(last.get("inflow_total_m3")) or 0,
            "outflow_total_m3": _f(last.get("outflow_total_m3")) or 0,
            "rain_total_m3": _f(last.get("rain_total_m3")) or 0,
-           "error_pct": _f(last.get("cumulative_error_pct")) or 0}
+           "error_pct": _error_pct(last.get("cumulative_error_pct"))}
     return out
 
 
