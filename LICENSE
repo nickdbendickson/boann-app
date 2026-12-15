@@ -1,0 +1,58 @@
+Boann app - License
+
+Copyright (c) 2026 Nicholas Bendickson. All rights reserved.
+
+SCOPE
+
+This license covers everything in this repository EXCEPT the qgis_plugin/
+directory. Everything outside qgis_plugin/ is proprietary software, including
+the app (boann_app/), the tools, the tests, the documentation, and the copy of
+the Boann flood engine in vendor/boann, which is the proprietary Boann engine
+(see https://github.com/nickdbendickson/Boann).
+
+The qgis_plugin/ directory is NOT covered by this license. Because the QGIS
+plugin imports QGIS, which is licensed under the GNU General Public License,
+qgis_plugin/ is licensed under the GNU General Public License, version 3 or
+(at your option) any later version (GPL-3.0-or-later). Its license text is in
+qgis_plugin/LICENSE. The GPL applies only to the files in qgis_plugin/; it does
+not apply to, and does not relicense, the proprietary app or the proprietary
+Boann engine. Where a build of the plugin bundles a copy of the app or of
+Boann (for example a plugin zip made by tools/build_qgis_plugin.py), the
+bundled copy remains under this proprietary license.
+
+PROPRIETARY TERMS (everything except qgis_plugin/)
+
+Copyright (c) 2026 Nicholas Bendickson. All rights reserved.
+
+This software and its associated documentation files (together, the "Software")
+are proprietary and confidential. No license or other right is granted to you
+under this notice except as expressly stated in a separate written agreement
+signed by the copyright holder.
+
+1. No rights granted. Without the prior written permission of the copyright
+   holder, you may not use, copy, reproduce, modify, adapt, translate,
+   merge, publish, distribute, sublicense, sell, lease, lend or otherwise
+   transfer the Software or any part of it, in source or binary form, or create
+   derivative works from it. Access to the Software (for example, because it
+   is visible in a public repository) does not grant any of these rights.
+
+2. Reservation of rights. The copyright holder reserves all rights not
+   expressly granted in writing. Nothing in this notice transfers ownership
+   of, or any intellectual property right in, the Software.
+
+3. Written permission. Requests for permission must be made to the copyright
+   holder, and are effective only if granted in writing and signed by the
+   copyright holder.
+
+4. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY AND
+   NON-INFRINGEMENT.
+
+5. Limitation of liability. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE
+   FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+   CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OF, OR OTHER DEALINGS IN, THE SOFTWARE, INCLUDING ANY
+   DIRECT, INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES,
+   AND INCLUDING ANY DECISION, DESIGN OR SAFETY DETERMINATION MADE IN RELIANCE
+   ON THE SOFTWARE'S OUTPUT.
