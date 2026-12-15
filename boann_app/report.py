@@ -138,6 +138,14 @@ def _f(v, d=2, unit=""):
     return "{:,.{}f}{}".format(v, d, unit)
 
 
+def _mass_suspect(error_pct):
+    """A mass balance to flag: a volume error over 1%, or a non-finite one. NaN fails every
+    comparison, so `abs(nan) > 1` is False -- a broken balance must not read as acceptable."""
+    if not isinstance(error_pct, (int, float)):
+        return False
+    return not math.isfinite(error_pct) or abs(error_pct) > 1
+
+
 def _legend(p, x, y, w, meta):
     stops = raster.RAMPS[meta["ramp"]]
     n = 60
@@ -289,7 +297,7 @@ def build(study, run_status=None):
                 _f((mass.get("inflow_total_m3") or 0) + (mass.get("rain_total_m3") or 0), 0),
                 _f(mass.get("outflow_total_m3"), 0))),
             ("Volume error", _f(mass.get("error_pct"), 4, " %")
-             + ("  CHECK THE RUN" if abs(mass.get("error_pct") or 0) > 1 else "")),
+             + ("  CHECK THE RUN" if _mass_suspect(mass.get("error_pct")) else "")),
             ("Run", "{} on {}, {}".format(rec.get("solver", "?"), rec.get("device", "?"),
                                           _f(rec.get("wall_s"), 0, " s")))]
     for k, v in rows:

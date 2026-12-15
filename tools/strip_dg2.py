@@ -41,9 +41,37 @@ def strip(boann_root):
             if "dg2" in n.lower() and n.endswith(".pyc"):
                 os.remove(os.path.join(d, n))
                 gone.append(os.path.join(d, n))
+    _verify(boann_root)
     with open(os.path.join(boann_root, "NO_DG2.txt"), "w", encoding="utf-8") as f:
         f.write(NOTE)
     return gone
+
+
+def _verify(boann_root):
+    """Fail loudly if any DG2 code could still ship. DG2 is held out of public builds for a
+    licensing reason and the vendored Boann keeps changing, so a silent miss is not acceptable:
+    a DG2-named source, kernel, prebuilt library or bytecode file that DG2_FILES did not list, or
+    a surviving DG2 re-export in boann/__init__.py (which would also break `import boann`), must
+    stop the build rather than pass unnoticed."""
+    pkg = os.path.join(boann_root, "boann")
+    stray = []
+    for d, _dirs, names in os.walk(pkg):
+        for n in names:
+            if "dg2" in n.lower():
+                stray.append(os.path.relpath(os.path.join(d, n), boann_root))
+    if stray:
+        raise RuntimeError("strip_dg2: DG2 files remain after stripping: {}. The vendored Boann "
+                           "added or renamed a DG2 file; update DG2_FILES in strip_dg2.py."
+                           .format(", ".join(sorted(stray))))
+    top = os.path.join(pkg, "__init__.py")
+    if os.path.isfile(top):
+        with open(top, encoding="utf-8") as f:
+            text = f.read()
+        leaked = [t for t in ("engine_dg2", "DG2_NAME", "DG2_VERSION", "run_par_dg2") if t in text]
+        if leaked:
+            raise RuntimeError("strip_dg2: boann/__init__.py still references {} after stripping. "
+                               "The vendored Boann's re-exports changed; update strip_dg2.py."
+                               .format(", ".join(leaked)))
 
 
 def _guard_init(path):
@@ -51,13 +79,18 @@ def _guard_init(path):
     command line already says "not in this copy" for a missing solver)."""
     with open(path, encoding="utf-8") as f:
         lines = f.read().split("\n")
-    out = []
+    out, found = [], False
     for ln in lines:
         if ln.startswith("from .engine_dg2 import"):
+            found = True
             out += ["try:  # DG2 left out of this build (boann-app tools/strip_dg2.py)",
                     "    " + ln, "except ImportError:", "    pass"]
         else:
             out.append(ln)
+    if not found:
+        raise RuntimeError("strip_dg2: no 'from .engine_dg2 import' line in {}; the vendored "
+                           "Boann's layout changed, so DG2 may not be stripped cleanly. Update "
+                           "strip_dg2.py.".format(path))
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out))
 

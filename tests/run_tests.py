@@ -717,6 +717,32 @@ class StudyTests(unittest.TestCase):
         self.assertRaises(StudyError, s.update, {"nope": 1})
         self.assertRaises(StudyError, s.update, {"solver": "sgc"})
 
+    def test_duplicate_feature_names_refused(self):
+        """Two names that collapse to the same identifier (via safe_name) are refused, so a run
+        cannot silently bind the wrong inflow series or merge two gauges."""
+        s = Study(os.path.join(self.tmp, "dup"))
+        two = [{"name": "Main #1", "x": self.src[0], "y": self.src[1],
+                "series": breach_series(10, 0.25, 1.0)},
+               {"name": "Main (1)", "x": self.src[0] + 20, "y": self.src[1],
+                "series": breach_series(10, 0.25, 1.0)}]        # both -> "Main_1"
+        self.assertRaisesRegex(StudyError, "inflows", s.update, {"dem": self.dem, "inflows": two})
+        g = [{"name": "Gauge.A", "x": self.src[0], "y": self.src[1]},
+             {"name": "Gauge A", "x": self.src[0] + 20, "y": self.src[1]}]  # both -> "Gauge_A"
+        self.assertRaisesRegex(StudyError, "gauges", s.update, {"dem": self.dem, "gauges": g})
+        # distinct names still go through
+        ok = [{"name": "north", "x": self.src[0], "y": self.src[1]},
+              {"name": "south", "x": self.src[0] + 20, "y": self.src[1]}]
+        s.update({"dem": self.dem, "gauges": ok})
+        self.assertEqual([x["name"] for x in s.cfg["gauges"]], ["north", "south"])
+
+    def test_mass_suspect_flags_nonfinite(self):
+        """A non-finite volume error is flagged, not silently treated as acceptable."""
+        self.assertTrue(report._mass_suspect(float("nan")))
+        self.assertTrue(report._mass_suspect(float("inf")))
+        self.assertTrue(report._mass_suspect(2.5))
+        self.assertFalse(report._mass_suspect(0.5))
+        self.assertFalse(report._mass_suspect(None))
+
 
 class NoDg2Tests(unittest.TestCase):
     """A public build (tools/strip_dg2.py) has no DG2. Up to Boann 11 the DG2 solver used a
@@ -774,6 +800,21 @@ class NoDg2Tests(unittest.TestCase):
         self.assertEqual(rc, 0, se)
         self.assertNotIn("dg2", so)
         self.assertIn("fv2", so)
+
+    def test_strip_catches_a_new_dg2_file(self):
+        """If a future Boann adds a DG2 source file that DG2_FILES does not list, the strip must
+        fail loudly rather than ship DG2 in a public build."""
+        if not os.path.isdir(engine.VENDOR):
+            self.skipTest("no vendor/boann")
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+        import strip_dg2
+        root = os.path.join(self.tmp, "app", "vendor", "boann")
+        shutil.copytree(engine.VENDOR, root,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prebuilt"))
+        # a new DG2 engine file the hardcoded DG2_FILES list does not know about
+        with open(os.path.join(root, "boann", "hydro", "engine_dg2_rain.py"), "w") as f:
+            f.write("# DG2 rain module\n")
+        self.assertRaisesRegex(RuntimeError, "DG2 files remain", strip_dg2.strip, root)
 
 
 def boann_found():
