@@ -154,6 +154,11 @@ function fillForms() {
   renderGauges();
   renderStructures();
   $("lcOn").checked = !!c.landcover; $("lcBox").hidden = !c.landcover;
+  const e = c.ensemble;
+  $("ensOn").checked = !!(e && e.on);
+  $("ensBox").hidden = !(e && e.on);
+  $("ensN").value = e && e.nscale ? e.nscale.join(", ") : "";
+  $("ensQ").value = e && e.qscale ? e.qscale.join(", ") : "";
   renderWs();
   refreshNotes();
 }
@@ -161,10 +166,14 @@ function renderMesh() {
   const c = S.cur.cfg, q = c.mesh === "quadtree";
   $("meshBox").hidden = !q; $("meshTolBox").hidden = !q;
   const p = c.mesh_preview;
+  $("meshEdit").hidden = !q;
+  $("meshEditNote").hidden = !q;
+  $("meshPreview").textContent = p && p.hand ? "Rebuild from the ground" : "Preview grid";
+  const hand = p && p.hand && p.hand_counts ? `<br>Hand edit, tiles: ` + Object.entries(p.hand_counts).map(([k, v]) => `${esc(k)}: ${fmt(v, 0)}`).join(" · ") : "";
   $("meshInfo").innerHTML = !q ? "" : !p ? "Press Preview grid to build the quadtree and see its cells on the map." :
-    `<b>${fmt(p.cells, 0)}</b> cells instead of ${fmt(p.fine_cells, 0)} (${fmt(p.reduction, 2)}x fewer)<br>` +
-    Object.entries(p.by_size || {}).map(([k, v]) => `${esc(k)}: ${fmt(v, 0)}`).join(" · ") +
-    `<br><span class="small muted">Clear: finest cells; light to dark red: 2x, 4x, 8x.</span>`;
+    (p.cells != null ? `<b>${fmt(p.cells, 0)}</b> cells instead of ${fmt(p.fine_cells, 0)} (${fmt(p.reduction, 2)}x fewer)<br>` +
+    Object.entries(p.by_size || {}).map(([k, v]) => `${esc(k)}: ${fmt(v, 0)}`).join(" · ") : "Block map") +
+    hand + `<br><span class="small muted">Clear: finest cells; light to dark red: 2x, 4x, 8x.</span>`;
 }
 async function loadMesh() {
   S.meshImg = null;
@@ -175,6 +184,20 @@ async function loadMesh() {
 $("meshKind").onchange = () => { S.cur.cfg.mesh = $("meshKind").value; renderMesh(); change({ mesh: $("meshKind").value }, true); };
 $("meshTol").onchange = () => change({ mesh_tol: +$("meshTol").value }, true);
 $("meshShow").onchange = () => draw();
+$("meshEdit").onclick = () => setTool("blocks", "Click a tile to cycle its size: finest, 2x, 4x, 8x");
+function factorList(id) {
+  return $(id).value.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean).map(Number);
+}
+async function saveEnsemble() {
+  $("ensBox").hidden = !$("ensOn").checked;
+  if (!$("ensOn").checked) { change({ ensemble: null }, true); await flush(); return; }
+  if (!$("ensN").value.trim() && !$("ensQ").value.trim()) $("ensN").value = "0.8, 1, 1.2";
+  change({ ensemble: { on: true, nscale: factorList("ensN"), qscale: factorList("ensQ") } }, true);
+  await flush();
+}
+$("ensOn").onchange = saveEnsemble;
+$("ensN").onchange = saveEnsemble;
+$("ensQ").onchange = saveEnsemble;
 $("meshPreview").onclick = async () => {
   $("meshInfo").textContent = "Building the quadtree...";
   try { await flush(); S.cur = await api("POST", "study/" + S.cur.id + "/mesh", {}); await loadMesh(); renderMesh(); draw(); }
@@ -187,7 +210,8 @@ function refreshNotes() {
   document.querySelectorAll(".preset").forEach((p) => p.classList.toggle("on", p.dataset.k === c.preset));
   $("cellNote").innerHTML = S.cur.cell ? `The model runs <b>${esc(S.cur.solver)}</b> on <b>${fmt(S.cur.cell, 2)} m</b> ` + (c.mesh === "quadtree" ? "finest cells (quadtree)" : "cells") +
     (c.area ? ` over the drawn area (${fmt((c.area[2] - c.area[0]) * unitM() / 1000, 2)} x ${fmt((c.area[3] - c.area[1]) * unitM() / 1000, 2)} km).` : " over the whole DEM.") +
-    (S.cur.subgrid_r ? ` Sub-grid FV writes a fine DEM of <b>${fmt(S.cur.dem_cell, 2)} m</b> with factor <b>${S.cur.subgrid_r}</b>. Rain and losses do not run on subfv.` : "") : "";
+    (S.cur.subgrid_r ? ` ${S.cur.solver === "nit" ? "NIT" : "Sub-grid FV"} writes a fine DEM of <b>${fmt(S.cur.dem_cell, 2)} m</b> with factor <b>${S.cur.subgrid_r}</b>.` +
+      (S.cur.solver === "subfv" ? " Rain and losses do not run on subfv." : "") : "") : "";
 }
 const FT = 0.3048;
 function conv(v, units) {   // a metre-based value in the display units: [value, units]
@@ -600,12 +624,13 @@ function startPoll() {
   const tick = async () => {
     if (!S.cur || S.cur.id !== id) return stopPoll();
     let st; try { st = await api("GET", "study/" + id + "/run"); } catch (e) { return; }
-    const frac = st.sim_h ? Math.min(1, st.t_h / st.sim_h) : 0;
+    const frac = st.members_total ? Math.min(1, (st.members_done || 0) / st.members_total)
+      : st.sim_h ? Math.min(1, st.t_h / st.sim_h) : 0;
     $("barFill").style.width = (100 * frac).toFixed(1) + "%";
     const el = st.elapsed_s || 0;
     const left = frac > 0.02 ? el * (1 - frac) / frac : null;
     $("progText").textContent = ({ running: "Running", starting: "Starting", cancelling: "Cancelling", done: "Done", failed: "Failed", cancelled: "Cancelled" }[st.state] || st.state) +
-      (st.sim_h ? ` · ${fmt(st.t_h, 2)} of ${fmt(st.sim_h, 1)} h simulated` : "") +
+      (st.members_total ? ` · member ${st.members_done || 0} of ${st.members_total}` : st.sim_h ? ` · ${fmt(st.t_h, 2)} of ${fmt(st.sim_h, 1)} h simulated` : "") +
       ` · ${fmtDur(el)} so far` + (left != null && st.state === "running" ? ` · about ${fmtDur(left)} left` : "") +
       (st.error ? " · " + st.error : "");
     $("log").textContent = (st.log || []).join("\n");
@@ -635,7 +660,7 @@ async function loadResults() {
   await showLayer(S.layer);
   const m = r.mass;
   $("massBox").innerHTML = m ? `In: ${fmt(m.inflow_total_m3 + m.rain_total_m3, 0)} m3 · out at the edges: ${fmt(m.outflow_total_m3, 0)} m3 · volume error ${fmt(m.error_pct, 4)} %` +
-    (Math.abs(m.error_pct) > 1 ? ' <b style="color:var(--stop)">(over 1%: check the run)</b>' : "") : "";
+    (m.error_pct != null && (!isFinite(m.error_pct) || Math.abs(m.error_pct) > 1) ? ' <b style="color:var(--stop)">(over 1%: check the run)</b>' : "") : "";
   if (m) lineChart($("massChart"), [{ x: m.time_h, y: m.area_km2, label: "wet area km2" }], "hour", "wet km2", 140);
   $("gaugeCharts").innerHTML = "";
   if (r.gauges) for (const [name, s] of Object.entries(r.gauges.series)) {
@@ -810,6 +835,17 @@ cv.addEventListener("mouseup", async (e) => {
   }
   if (S.tool === "outlet") { setTool(null); findWatershed(w[0], w[1]); return; }
   if (S.tool === "line" && S.line) { lineClick(w); return; }
+  if (S.tool === "blocks") {
+    const b = c0().mesh_preview && c0().mesh_preview.bounds;
+    if (!b || !S.meshImg || !S.meshImg.naturalWidth) { fail(new Error("Preview the grid first")); return; }
+    const col = Math.floor((w[0] - b[0]) / ((b[2] - b[0]) / S.meshImg.naturalWidth));
+    const row = Math.floor((b[3] - w[1]) / ((b[3] - b[1]) / S.meshImg.naturalHeight));
+    try {
+      S.cur = await api("POST", "study/" + S.cur.id + "/blocks", { row, col });
+      await loadMesh(); renderMesh(); draw();
+    } catch (err) { fail(err); }
+    return;
+  }
   if (S.tool === "gauge") {
     const g = S.cur.cfg.gauges.concat([{ name: "gauge" + (S.cur.cfg.gauges.length + 1), x: w[0], y: w[1] }]);
     S.cur.cfg.gauges = g; change({ gauges: g }, true); renderGauges(); draw(); return;

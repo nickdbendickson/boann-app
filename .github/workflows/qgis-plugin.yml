@@ -13,6 +13,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: qgis-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   kernels:
     strategy:
@@ -21,7 +24,7 @@ jobs:
         os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -47,7 +50,7 @@ jobs:
     needs: kernels
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: kernels-*
@@ -58,11 +61,13 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends qgis python3-qgis g++ >/dev/null
       - name: Build the plugin zip
         # Up to Boann 11 the DG2 solver used a reconstruction that had to be rewritten
-        # clean-room; Boann 12.0.0 did that rewrite. Public builds (v* tags, or "public"
-        # ticked on a hand run) still leave DG2 out until that is signed off; pull-request
-        # builds keep it so it stays tested
+        # clean-room; Boann 12.0.0 did that rewrite. DG2 is left out until that is signed off
+        # of every build whose artifact can be downloaded: v* tags, "public" on a hand run, and
+        # every pull-request build (a fork PR's artifact is downloadable, so it must not carry
+        # the solver). DG2 solver code is still exercised by the unit tests (tests.yml); a
+        # DG2-included plugin can still be built by a hand run with "public" left unticked.
         env:
-          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true }}
+          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true || github.event_name == 'pull_request' }}
         run: python3 tools/build_qgis_plugin.py --out dist --prebuilt kernels/* $([ "$PUBLIC" = "true" ] && echo --no-dg2)
       - name: Test it in QGIS
         run: |

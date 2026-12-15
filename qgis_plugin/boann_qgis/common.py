@@ -63,8 +63,9 @@ def dem_file(layer, folder, extent=None, margin=0.05):
     else:
         ext = full
     px = layer.rasterUnitsPerPixelX()
+    py = layer.rasterUnitsPerPixelY() or px
     ncols = max(2, int(round(ext.width() / px)))
-    nrows = max(2, int(round(ext.height() / px)))
+    nrows = max(2, int(round(ext.height() / py)))
     if ncols * nrows > 150_000_000:
         raise StudyError("the area holds {:,} DEM cells; draw a smaller area".format(ncols * nrows))
     pipe = QgsRasterPipe()
@@ -79,8 +80,14 @@ def dem_file(layer, folder, extent=None, margin=0.05):
 
 
 def to_dem_crs(dem_crs, src_crs, x, y):
-    if src_crs == dem_crs or not src_crs.isValid():
+    if src_crs == dem_crs:
         return x, y
+    # One side has a CRS and the other does not: we cannot place the point. Refuse rather than
+    # silently treat the layer's coordinates as if they were already in the DEM's system, which
+    # would put structures and gauges in the wrong place with no warning.
+    if not src_crs.isValid() or not dem_crs.isValid():
+        raise StudyError("a layer has no coordinate system set; give the DEM and the input "
+                         "layers a CRS so their points can be placed on the DEM")
     t = QgsCoordinateTransform(src_crs, dem_crs, QgsProject.instance())
     p = t.transform(QgsPointXY(x, y))
     return p.x(), p.y()

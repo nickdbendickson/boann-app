@@ -138,7 +138,8 @@ class RunStudy(QgsProcessingAlgorithm):
         s.clear_results()
         case = s.write_model()
         feedback.pushInfo("Boann case: " + case)
-        run = engine.Run(case, s.engine_solver, summary.get("cells"))
+        run = engine.Run(case, s.engine_solver, summary.get("cells"),
+                         ensemble=s.cfg.get("ensemble"))
         shown = 0
         while run.state in ("starting", "running", "cancelling"):
             if feedback.isCanceled():

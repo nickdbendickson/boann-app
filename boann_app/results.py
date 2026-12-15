@@ -44,6 +44,15 @@ LAYERS = (
     ("run.inittm", "arrival", "Arrival time", "h", "arrival", 0.0),
     ("run.mxe", "wse", "Peak water surface", "m", "depth", None),
 )
+# boann ensemble writes these beside the case, under results/ensemble/. A share is 0 to 1.
+ENSEMBLE_LAYERS = (
+    ("ensemble_peak_depth_p50.tif", "ens_p50", "Ensemble median peak depth", "m", "depth"),
+    ("ensemble_peak_depth_p10.tif", "ens_p10", "Ensemble low (10th) peak depth", "m", "depth"),
+    ("ensemble_peak_depth_p90.tif", "ens_p90", "Ensemble high (90th) peak depth", "m", "depth"),
+    ("ensemble_peak_depth_max.tif", "ens_max", "Ensemble highest peak depth", "m", "depth"),
+    ("ensemble_prob_0.3m.tif", "ens_prob", "Share of runs reaching 0.3 m", "1", "depth"),
+    ("ensemble_hazard_max.tif", "ens_hmax", "Ensemble highest hazard class", "H1-H6", "depth"),
+)
 
 
 # Hazard classes H1-H6 from the combined hazard curves of Australian Rainfall and Runoff (2019),
@@ -163,13 +172,43 @@ def available(study):
                         "bounds": list(g.bounds),
                         "classes": [{"class": "H{}".format(c), "colour": "#%02x%02x%02x" % col,
                                      "meaning": t} for c, _d, _v, _p, col, t in HAZARD]})
+    edir = os.path.join(d, "ensemble")
+    for fname, key, title, units, ramp in ENSEMBLE_LAYERS:
+        p = os.path.join(edir, fname)
+        if not os.path.isfile(p):
+            continue
+        g = read_grid(edir, fname)
+        v = g.z
+        vals = v[np.isfinite(v)]
+        if key != "ens_prob":
+            vals = vals[vals >= 0.03] if vals.size else vals
+        if vals.size:
+            lo = 0.0
+            hi = float(np.nanpercentile(vals, 98))
+            mx = float(np.nanmax(vals))
+        else:
+            lo, hi, mx = 0.0, 1.0, 0.0
+        if key == "ens_prob":
+            lo, hi = 0.0, 1.0
+        out.append({"key": key, "title": title, "units": units, "ramp": ramp, "min": lo,
+                    "max": max(hi, lo + 1e-6), "peak": mx, "bounds": list(g.bounds)})
     return out
 
 
 def layer_png(study, key):
     meta = dict((k, (f, ramp, thr)) for f, k, _t, _u, ramp, thr in LAYERS)
+    ens = dict((k, (f, ramp)) for f, k, _t, _u, ramp in ENSEMBLE_LAYERS)
     if key == "hclass":
         return hazard_png(study)
+    if key in ens:
+        fname, ramp = ens[key]
+        edir = os.path.join(results_dir(study), "ensemble")
+        g = read_grid(edir, fname)
+        info = [m for m in available(study) if m["key"] == key][0]
+        v = g.z
+        if key != "ens_prob":
+            v = np.where(np.nan_to_num(v) >= 0.03, v, np.nan)
+        return raster.layer_png(v, ramp, info["min"], info["max"], threshold=None)
     if key not in meta:
         raise KeyError(key)
     fname, ramp, thr = meta[key]
@@ -198,7 +237,13 @@ def value_at(study, x, y):
             v = None if dry else read_grid(d, fname).value_at(x, y)
             out[key] = {"title": title, "units": units,
                         "value": None if v is None or not np.isfinite(v) or v < 0
-                        else round(v, 3)}
+                        else round(float(v), 3)}
+    edir = os.path.join(d, "ensemble")
+    for fname, key, title, units, _r in ENSEMBLE_LAYERS:
+        if os.path.isfile(os.path.join(edir, fname)):
+            v = read_grid(edir, fname).value_at(x, y)
+            out[key] = {"title": title, "units": units,
+                        "value": None if v is None or not np.isfinite(v) else round(float(v), 3)}
     if not dry and "speed" in out and out["speed"]["value"] is not None:
         dv = out.get("hazard", {}).get("value")
         c = int(hazard_classes(np.array([depth]), np.array([out["speed"]["value"]]),
@@ -217,8 +262,19 @@ def gauges(study):
     if len(rows) < 2:
         return None
     head = rows[0]
-    data = np.array([[float(x) if x not in ("", "nan") else np.nan for x in r]
-                     for r in rows[1:]])
+    ncol = len(head)
+
+    def _cell(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return np.nan                           # "", "nan" or anything unparseable
+
+    # pad/truncate each data row to the header width so a ragged or short row can't crash np.array
+    grid = [[_cell(x) for x in r[:ncol]] + [np.nan] * (ncol - len(r)) for r in rows[1:]]
+    data = np.array(grid, dtype=float)
+    if data.ndim != 2 or data.shape[1] < 1:
+        return None
     out = {"time_h": (data[:, 0] / 3600.0).round(4).tolist(), "series": {}}
     for i, h in enumerate(head[1:], 1):
         if h.endswith("_depth_m") or h.endswith("_speed_ms"):
@@ -237,20 +293,41 @@ def mass(study):
         rows = list(csv.DictReader(f))
     if not rows:
         return None
+    def _f(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    # keep only rows where the three time-series columns are all present and numeric; a renamed
+    # or truncated column then yields no points instead of a KeyError/ValueError
+    good = []
+    for r in rows:
+        t, a, v = _f(r.get("time_s")), _f(r.get("wet_area_m2")), _f(r.get("volume_m3"))
+        if t is not None and a is not None and v is not None:
+            good.append((t, a, v))
+    if not good:
+        return None
     last = rows[-1]
-    out = {"time_h": [float(r["time_s"]) / 3600.0 for r in rows],
-           "area_km2": [float(r["wet_area_m2"]) / 1e6 for r in rows],
-           "volume_m3": [float(r["volume_m3"]) for r in rows],
-           "inflow_total_m3": float(last.get("inflow_total_m3") or 0),
-           "outflow_total_m3": float(last.get("outflow_total_m3") or 0),
-           "rain_total_m3": float(last.get("rain_total_m3") or 0),
-           "error_pct": float(last.get("cumulative_error_pct") or 0)}
+    out = {"time_h": [t / 3600.0 for t, _a, _v in good],
+           "area_km2": [a / 1e6 for _t, a, _v in good],
+           "volume_m3": [v for _t, _a, v in good],
+           "inflow_total_m3": _f(last.get("inflow_total_m3")) or 0,
+           "outflow_total_m3": _f(last.get("outflow_total_m3")) or 0,
+           "rain_total_m3": _f(last.get("rain_total_m3")) or 0,
+           "error_pct": _f(last.get("cumulative_error_pct")) or 0}
     return out
 
 
 def record(study):
     p = os.path.join(results_dir(study), "run_run.json")
+    ens = os.path.join(results_dir(study), "ensemble", "ensemble.json")
     if not os.path.isfile(p):
+        if os.path.isfile(ens):
+            with open(ens, encoding="utf-8") as f:
+                r = json.load(f)
+            return {"solver": r.get("solver"), "members": len(r.get("members") or []),
+                    "ensemble": True}
         return None
     with open(p, encoding="utf-8") as f:
         r = json.load(f)
@@ -268,12 +345,21 @@ def files(study):
     if not os.path.isdir(d):
         return []
     out = []
+    names = []
     for n in os.listdir(d):
         p = os.path.join(d, n)
         if os.path.isfile(p) and not n.startswith("app_"):
-            ext = os.path.splitext(n)[1].lower()
-            out.append({"name": n, "bytes": os.path.getsize(p),
-                        "kind": "product" if ext in PRODUCT_EXT else "engine"})
+            names.append((n, p))
+    edir = os.path.join(d, "ensemble")
+    if os.path.isdir(edir):
+        for n in os.listdir(edir):
+            p = os.path.join(edir, n)
+            if os.path.isfile(p) and (n.endswith(".tif") or n == "ensemble.json"):
+                names.append((n, p))
+    for n, p in names:
+        ext = os.path.splitext(n)[1].lower()
+        out.append({"name": n, "bytes": os.path.getsize(p),
+                    "kind": "product" if ext in PRODUCT_EXT else "engine"})
     # the GeoTIFF / GeoJSON / CSV products first, then the engine's own grids and logs
     out.sort(key=lambda f: (f["kind"] != "product", f["name"]))
     return out

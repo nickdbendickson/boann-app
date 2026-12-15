@@ -60,12 +60,17 @@ def picture(study, key, max_side=900, base=True):
     res = results.results_dir(study)
     meta = [m for m in results.available(study) if m["key"] == key][0]
     classes = None
+    ens = dict((k, f) for f, k, _t, _u, _r in results.ENSEMBLE_LAYERS)
     if key == "hclass":
         g, classes = results._hazard(study)
+        depth = results.read_grid(res, "run.max").z
+    elif key in ens:
+        g = results.read_grid(os.path.join(res, "ensemble"), ens[key])
+        depth = g.z if key != "ens_prob" else np.where(np.isfinite(g.z), 1.0, np.nan)
     else:
         fname = dict((k, f) for f, k, _t, _u, _r, _th in results.LAYERS)[key]
         g = results.read_grid(res, fname)
-    depth = results.read_grid(res, "run.max").z
+        depth = results.read_grid(res, "run.max").z
     hs = _terrain_like(study, g)
     step = max(1, int(math.ceil(max(g.ny, g.nx) / float(max_side))))
     v = g.z[::step, ::step]
@@ -138,6 +143,14 @@ def _f(v, d=2, unit=""):
     return "{:,.{}f}{}".format(v, d, unit)
 
 
+def _mass_suspect(error_pct):
+    """A mass balance to flag: a volume error over 1%, or a non-finite one. NaN fails every
+    comparison, so `abs(nan) > 1` is False -- a broken balance must not read as acceptable."""
+    if not isinstance(error_pct, (int, float)):
+        return False
+    return not math.isfinite(error_pct) or abs(error_pct) > 1
+
+
 def _legend(p, x, y, w, meta):
     stops = raster.RAMPS[meta["ramp"]]
     n = 60
@@ -156,6 +169,8 @@ def _map_box(p, rgb, x, y, w, h, base=None):
     """rgb fitted in the box, centred, over the basemap PNG when there is one; returns the box
     it took."""
     rh, rw = rgb.shape[:2]
+    if rw <= 0 or rh <= 0:                      # a degenerate (0-dimension) result image
+        return x, y, 0, 0
     s = min(w / rw, h / rh)
     dw, dh = rw * s, rh * s
     ox, oy = x + (w - dw) / 2, y + (h - dh) / 2
@@ -171,7 +186,8 @@ def build(study, run_status=None):
     c = study.cfg
     dem = study.source_dem()
     layers = results.available(study)
-    if not any(m["key"] == "depth" for m in layers):
+    ensemble_only = not any(m["key"] == "depth" for m in layers)
+    if ensemble_only and not any(m["key"] == "ens_p50" for m in layers):
         raise ValueError("there are no results to report yet")
     mass = results.mass(study) or {}
     rec = results.record(study) or {}
@@ -194,13 +210,15 @@ def build(study, run_status=None):
     y -= 14
     area = c["area"] or list(dem.bounds)
     um = study.k
-    inflow_txt = "; ".join("{} peak {:,.0f} m3/s".format(q["name"], max(v for _t, v in q["series"]))
-                           for q in c["inflows"]) or "none"
+    inflow_txt = "; ".join(
+        "{} peak {:,.0f} m3/s".format(q["name"], max((v for _t, v in q["series"]), default=0.0))
+        for q in c["inflows"]) or "none"
     rain_txt = "none"
     if c["rain"]:
         s = c["rain"]
         tot = sum(0.5 * (s[i][1] + s[i + 1][1]) * (s[i + 1][0] - s[i][0]) for i in range(len(s) - 1))
-        rain_txt = "{:,.0f} mm in all, peak {:,.1f} mm/h".format(tot, max(v for _t, v in s))
+        rain_txt = "{:,.0f} mm in all, peak {:,.1f} mm/h".format(
+            tot, max((v for _t, v in s), default=0.0))
     items = [
         ("Terrain", "{} ({}, {:g} {} cells{})".format(
             os.path.basename(c["dem"]), "EPSG:{}".format(dem.epsg) if dem.epsg else "no CRS",
@@ -208,7 +226,7 @@ def build(study, run_status=None):
             if study.zk != 1.0 else "")),
         ("Model", "{} setting: {} solver, {:g} m cells, Manning's n {:g}, {:g} h{}".format(
             PRESETS[c["preset"]]["label"], study.solver, study.cell, c["roughness"], c["hours"],
-            "" if study.solver != "subfv" else ", sub-grid r {} on a {:g} m DEM".format(
+            "" if not study.subgrid_r else ", sub-grid r {} on a {:g} m DEM".format(
                 study.subgrid_r, study.dem_cell))),
         ("Area", "{:,.2f} x {:,.2f} km; water leaves at edges {}".format(
             (area[2] - area[0]) * um / 1000, (area[3] - area[1]) * um / 1000, c["edges"] or "none")),
@@ -241,6 +259,13 @@ def build(study, run_status=None):
                 parts.append("{:.1f} mm came back on average".format(
                     1000.0 * rl["mean_return_depth_m"]))
         items.append(("Losses", "; ".join(parts)))
+    e = c.get("ensemble")
+    if e and e.get("on"):
+        from .study import ensemble_count
+        items.append(("Ensemble", "{} runs; Manning's n factors {}; inflow factors {}".format(
+            ensemble_count(e),
+            ", ".join("{:g}".format(v) for v in e.get("nscale") or []) or "unchanged",
+            ", ".join("{:g}".format(v) for v in e.get("qscale") or []) or "unchanged")))
     if c.get("dem_source"):
         items.insert(1, ("Source", c["dem_source"]))
     if c.get("landcover"):
@@ -263,6 +288,8 @@ def build(study, run_status=None):
     for k, v in items:
         p.text(L, y, k, 8.5, True, MUTED)
         y = p.para(L + 62, y, v, R - L - 62, 8.5, color=INK, leading=1.25) - 1
+    if ensemble_only:
+        return _ensemble_pages(doc, p, study, y, L, R)
     # depth map
     y -= 6
     rgb, meta, _g, base = picture(study, "depth")
@@ -272,7 +299,8 @@ def build(study, run_status=None):
     _map_box(p, rgb, L, y - 16 - mh, R - L, mh, base)
     y = y - 16 - mh - 14
     p.text(L, y, "Red squares: inflows. Blue squares: gauges. " + (
-        "Basemap: {}.".format(basemap.SOURCES[c.get("report_basemap") or "topo"][1])
+        "Basemap: {}.".format((basemap.SOURCES.get(c.get("report_basemap") or "topo")
+                               or basemap.SOURCES["topo"])[1])
         if base is not None else "Shading: the terrain."), 7.5, color=MUTED)
     # numbers
     y -= 18
@@ -289,7 +317,7 @@ def build(study, run_status=None):
                 _f((mass.get("inflow_total_m3") or 0) + (mass.get("rain_total_m3") or 0), 0),
                 _f(mass.get("outflow_total_m3"), 0))),
             ("Volume error", _f(mass.get("error_pct"), 4, " %")
-             + ("  CHECK THE RUN" if abs(mass.get("error_pct") or 0) > 1 else "")),
+             + ("  CHECK THE RUN" if _mass_suspect(mass.get("error_pct")) else "")),
             ("Run", "{} on {}, {}".format(rec.get("solver", "?"), rec.get("device", "?"),
                                           _f(rec.get("wall_s"), 0, " s")))]
     for k, v in rows:
@@ -388,6 +416,26 @@ def build(study, run_status=None):
             y = h.para(L, y, "- " + str(n), R - L, 8.5, color=INK) - 1
     h.text(W / 2, 20, "Page 3 of 3", 7.5, color=MUTED, align="center")
     del run_status
+    return doc.bytes()
+
+
+def _ensemble_pages(doc, p, study, y, L, R):
+    """The spread, when the run was an ensemble and there is no single-run peak grid."""
+    if y < 360:
+        p = doc.page()
+        y = doc.size[1] - 48
+    y -= 6
+    rgb, meta, _g, base = picture(study, "ens_p50")
+    mh = 280
+    p.text(L, y, "Median peak depth", 11, True, INK)
+    _legend(p, R - 170, y - 2, 170, meta)
+    _map_box(p, rgb, L, y - 16 - mh, R - L, mh, base)
+    y = y - 16 - mh - 16
+    rec = results.record(study) or {}
+    p.para(L, y, "Ensemble of {} runs. This map is the median peak depth across them. The "
+           "files also hold the 10th and 90th percentile, the highest peak of any run, and "
+           "the share of runs whose peak depth reaches 0.3 m.".format(rec.get("members") or "?"),
+           R - L, 8.5, color=INK)
     return doc.bytes()
 
 

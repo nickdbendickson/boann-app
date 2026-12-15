@@ -22,6 +22,7 @@ from .version import APP_VERSION
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 FILE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+MAX_DEM_BYTES = 2 << 30          # 2 GiB: well above any 150M-cell DEM, caps a disk-fill upload
 
 
 class App(object):
@@ -110,7 +111,8 @@ class App(object):
             s.clear_results()
             case = s.write_model()
             self.runs[sid] = engine.Run(case, s.engine_solver, summary.get("cells"),
-                                        on_done=lambda: _finish(s))
+                                        on_done=lambda: _finish(s),
+                                        ensemble=s.cfg.get("ensemble"))
             return self.runs[sid].status()
 
 
@@ -215,10 +217,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": str(e)})
         except (StudyError, raster.RasterError, ValueError) as e:
             return self._send(400, {"error": str(e)})
-        except Exception as e:                  # report, keep serving
+        except Exception:                       # report, keep serving
             import traceback
-            traceback.print_exc()
-            return self._send(500, {"error": "{}: {}".format(type(e).__name__, e)})
+            traceback.print_exc()                # the detail (and any paths) goes to the terminal
+            return self._send(500, {"error": "something went wrong; see the terminal running "
+                                              "boann-app for the details"})
 
     def _static(self, rel):
         if not FILE.match(os.path.basename(rel)) or ".." in rel:
@@ -306,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
         if what == "mesh" and method == "POST":
             if not s.quadtree:
                 raise StudyError("set the grid to quadtree first")
+            with s.lock:
+                s.cfg["mesh_levels"] = None       # preview rebuilds from the ground
+                s.save()
             case = s.write_model()
             try:
                 st = engine.mesh_preview(case)
@@ -320,6 +326,19 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 s.cfg["mesh_preview"] = st
                 s.save()
+            return self._send(200, a.study_json(sid))
+        if what == "blocks" and method == "POST":
+            if not s.quadtree:
+                raise StudyError("set the grid to quadtree first")
+            b = self._body_json()
+            if b.get("clear"):
+                s.clear_blocks()
+            else:
+                try:
+                    row, col = int(b["row"]), int(b["col"])
+                except (KeyError, TypeError, ValueError):
+                    raise StudyError("give the tile's row and column")
+                s.edit_block(row, col)
             return self._send(200, a.study_json(sid))
         if what == "blocks.png":
             p = os.path.join(s.model, "results", "run_blocks.asc")
@@ -395,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
         if what == "file" and len(rest) == 2 and FILE.match(rest[1]):
             p = os.path.join(results.results_dir(s), rest[1])
             if not os.path.isfile(p):
+                p = os.path.join(results.results_dir(s), "ensemble", rest[1])
+            if not os.path.isfile(p):
                 raise LookupError("no such file")
             with open(p, "rb") as f:
                 body = f.read()
@@ -419,18 +440,19 @@ class Handler(BaseHTTPRequestHandler):
             fetch.dem_3dep(lon, lat, size_km, cell, target)
         except fetch.FetchError as e:
             raise StudyError(str(e))
-        old = dict(s.cfg)
-        s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
-                  "culverts": [], "bridges": [], "structures": [],
-                  "dem_source": "USGS 3DEP ({:g} m), {:.5f}, {:.5f}, {:g} km square, "
-                                "downloaded {}".format(cell, lat, lon, size_km,
-                                                       time.strftime("%Y-%m-%d"))})
-        try:
-            s.source_dem()
-        except (raster.RasterError, StudyError, OSError) as e:
-            s.cfg = old
-            raise StudyError(str(e))
-        s.save()
+        with s.lock:                                # one writer: don't race a field edit mid-swap
+            old = dict(s.cfg)
+            s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
+                      "culverts": [], "bridges": [], "structures": [],
+                      "dem_source": "USGS 3DEP ({:g} m), {:.5f}, {:.5f}, {:g} km square, "
+                                    "downloaded {}".format(cell, lat, lon, size_km,
+                                                           time.strftime("%Y-%m-%d"))})
+            try:
+                s.source_dem()
+            except (raster.RasterError, StudyError, OSError) as e:
+                s.cfg = old
+                raise StudyError(str(e))
+            s.save()
         return self._send(200, self.app.study_json(sid))
 
     def _watershed(self, s, sid, x, y):
@@ -471,6 +493,9 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(inputs, exist_ok=True)
             target = os.path.join(inputs, safe_name(stem, "dem") + ext)
             n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_DEM_BYTES:
+                raise StudyError("the DEM upload is too large ({:,} MB; the limit is {:,} MB); "
+                                 "clip the DEM first".format(n >> 20, MAX_DEM_BYTES >> 20))
             with open(target + ".part", "wb") as f:
                 left = n
                 while left > 0:
@@ -482,15 +507,16 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(target + ".part", target)
             if ext == ".prj":                       # a .prj beside an uploaded .asc
                 return self._send(200, a_json(self.app, sid))
-        old = dict(s.cfg)
-        s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
-                  "culverts": [], "bridges": [], "structures": [], "dem_source": None})
-        try:
-            s.source_dem()                          # read (and cache) it now: refuse a bad file
-        except (raster.RasterError, StudyError, OSError) as e:
-            s.cfg = old
-            raise StudyError(str(e))
-        s.save()
+        with s.lock:                                # one writer: don't race a field edit mid-swap
+            old = dict(s.cfg)
+            s.update({"dem": target, "area": None, "inflows": [], "gauges": [], "watershed": None,
+                      "culverts": [], "bridges": [], "structures": [], "dem_source": None})
+            try:
+                s.source_dem()                      # read (and cache) it now: refuse a bad file
+            except (raster.RasterError, StudyError, OSError) as e:
+                s.cfg = old
+                raise StudyError(str(e))
+            s.save()
         return self._send(200, self.app.study_json(sid))
 
 

@@ -49,7 +49,7 @@ def _get(url, params, timeout=120):
     full = url + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(full, headers=AGENT)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with basemap.safe_urlopen(req, timeout=timeout) as r:
             data = r.read(1 << 30)
             ctype = r.headers.get("Content-Type", "")
     except OSError as e:
@@ -191,7 +191,7 @@ def _get_wcs(x0, y0, x1, y1):
     url = NLCD_URL + "?" + urllib.parse.urlencode(q)
     req = urllib.request.Request(url, headers=AGENT)
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with basemap.safe_urlopen(req, timeout=180) as r:
             data = r.read(1 << 30)
     except OSError as e:
         raise FetchError("could not reach the land-cover service www.mrlc.gov ({}); check the "

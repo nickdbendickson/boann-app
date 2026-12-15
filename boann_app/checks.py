@@ -14,9 +14,9 @@ import numpy as np
 
 from . import raster
 from .study import (PRESETS, StudyError, BREAKLINE_SOLVERS, BRIDGE_SOLVERS, CULVERT_SOLVERS,
-                    LOSS_SOLVERS, QUADTREE_BRIDGE_SOLVERS, QUADTREE_SOLVERS,
+                    LOSS_SOLVERS, NIT_MAX_R, QUADTREE_BRIDGE_SOLVERS, QUADTREE_SOLVERS,
                     QUADTREE_STRUCTURE_SOLVERS, RAIN_SOLVERS, STRUCTURE_SOLVERS, SUBFV_MAX_R,
-                    solver_phrase)
+                    ensemble_count, solver_phrase)
 
 G = 9.81
 BYTES_PER_CELL = {"acc": 160, "fv": 220, "fv2": 300, "dg2": 520, "nit": 400, "subfv": 480}
@@ -132,10 +132,10 @@ def run_checks(study):
     nx, ny = int(w / cell + 1e-4), int(h / cell + 1e-4)
     cells = nx * ny
     file_cells = cells
-    if study.solver == "subfv":
+    if study.subgrid_r:
         # The written DEM is the fine grid (cell / r). The solver steps the coarse cells, and
         # that is what the run-time guess counts. The stop below uses the fine grid, which is
-        # what gets written and read.
+        # what gets written and read. subfv and NIT both do this.
         grid = study.dem_cell
         rsub = study.subgrid_r or 1
         nx, ny = int(w / grid + 1e-4), int(h / grid + 1e-4)
@@ -144,24 +144,26 @@ def run_checks(study):
         per = 200 + 16 * rsub * rsub
         mem = (file_cells * 8 + cells * per) / 1e6
         native = src.dx * k
+        cap = SUBFV_MAX_R if study.solver == "subfv" else NIT_MAX_R
+        word = "Sub-grid FV" if study.solver == "subfv" else "NIT"
         if abs(grid - native) > max(1e-4, 1e-6 * native):
-            out.append(("warn", "Sub-grid FV writes a {:.3g} m DEM (the source is {:.3g} m) "
+            out.append(("warn", "{} writes a {:.3g} m DEM (the source is {:.3g} m) "
                         "with factor {} so the solver cells stay {:g} m. The factor is a whole "
-                        "number from 1 to {}.".format(grid, native, rsub, cell, SUBFV_MAX_R)))
+                        "number from 1 to {}.".format(word, grid, native, rsub, cell, cap)))
     else:
         mem = cells * BYTES_PER_CELL.get(study.solver, 300) / 1e6
     summary["cells"] = cells
     summary["grid"] = [ny, nx]
     summary["cell"] = cell
     summary["memory_mb"] = round(mem)
-    shown = file_cells if study.solver == "subfv" else cells
+    shown = file_cells if study.subgrid_r else cells
     if shown > MAX_CELLS:
         out.append(("stop", "{:,} cells is more than this app runs ({:,}). Use larger cells or a "
                     "smaller study area.".format(shown, MAX_CELLS)))
     elif shown > BIG_CELLS:
         out.append(("warn", "{:,} cells is a big model (about {:,.0f} MB of memory).".format(
             shown, mem)))
-    elif study.solver == "subfv":
+    elif study.subgrid_r:
         out.append(("ok", "{:,} fine cells of {:g} m ({} x {}); the solver runs on about {:,} "
                     "cells of {:g} m (subgrid {}). About {:,.0f} MB of memory.".format(
                         file_cells, study.dem_cell, nx, ny, cells, cell, study.subgrid_r, mem)))
@@ -341,6 +343,10 @@ def run_checks(study):
                         "less than {:g} m; channels, breaklines, inflows and culverts stay at the "
                         "finest cell. The run-time guess below is for the uniform grid; use "
                         "Preview grid for the real cell count.".format(c["mesh_tol"])))
+            if c.get("mesh_levels"):
+                out.append(("ok", "The block map was edited by hand. Boann still refines "
+                            "inflows, channels, gauges and neighbours, so a tile you coarsen "
+                            "can come back fine."))
     if c.get("culverts") or c.get("bridges"):
         out.append(("ok", "{} culvert(s) and {} bridge(s); the road or rail fill stays in the "
                     "DEM, so water that tops it is modelled as overland flow.".format(
@@ -374,6 +380,13 @@ def run_checks(study):
     key = study.engine_solver                  # quadtree runs are timed apart (fvq, accq)
     rate = known_rate(key)
     est = cells * steps / (rate or GUESS_RATE.get(key, GUESS_RATE.get(study.solver, 20e6)))
+    nrun = ensemble_count(c.get("ensemble")) or 1
+    if nrun > 1:
+        e = c["ensemble"]
+        est *= nrun
+        out.append(("ok", "Ensemble: {} runs. Manning's n factors {}; inflow factors {}.".format(
+            nrun, ", ".join("{:g}".format(v) for v in e.get("nscale") or []) or "unchanged",
+            ", ".join("{:g}".format(v) for v in e.get("qscale") or []) or "unchanged")))
     summary["estimate_s"] = est
     out.append(("ok" if est < 4 * 3600 else "warn",
                 "Run time {}{}. Wet cells run faster than this guess; dry ones are skipped."
@@ -383,8 +396,8 @@ def run_checks(study):
     try:
         free = shutil.disk_usage(study.folder if os.path.isdir(study.folder)
                                  else os.path.dirname(study.folder)).free
-        # sub-grid FV writes its maps on the fine DEM; every other solver, on `cells`
-        need = (file_cells if study.solver == "subfv" else cells) * 4 * 40
+        # sub-grid solvers write their maps on the fine DEM; every other solver, on `cells`
+        need = (file_cells if study.subgrid_r else cells) * 4 * 40 * nrun
         if free < need:
             out.append(("stop", "Not enough disk space for the results ({:,.0f} MB free, about "
                         "{:,.0f} MB needed).".format(free / 1e6, need / 1e6)))

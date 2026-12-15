@@ -11,7 +11,7 @@ from qgis.PyQt.QtCore import QTimer, QUrl
 from qgis.PyQt.QtGui import QColor, QDesktopServices
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog,
                                  QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-                                 QMessageBox, QProgressBar, QPushButton, QScrollArea,
+                                 QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                                  QTextBrowser, QVBoxLayout, QWidget)
 
 from . import common
@@ -155,6 +155,17 @@ class BoannDock(QDockWidget):
         self.rainH = _spin(6, 0.01, 240, 1, 2, "h")
         f.addRow("Rain total", self.rainMm)
         f.addRow("Rain over", self.rainH)
+        self.ens = QCheckBox("Ensemble: several runs, then the spread")
+        self.ens.setToolTip("Every combination of the Manning's n factors and the inflow "
+                            "factors is one run (up to 24). The maps are the median peak "
+                            "depth and the share of runs reaching 0.3 m.")
+        self.ensN = QLineEdit()
+        self.ensN.setPlaceholderText("0.8, 1, 1.2")
+        self.ensQ = QLineEdit()
+        self.ensQ.setPlaceholderText("0.75, 1, 1.25")
+        f.addRow(self.ens)
+        f.addRow("n factors", self.ensN)
+        f.addRow("inflow factors", self.ensQ)
         lay.addWidget(g)
         # structures, gauges
         g = QGroupBox("Culverts, bridges, breaklines, weirs, gauges (layers)")
@@ -299,6 +310,10 @@ class BoannDock(QDockWidget):
         self.hours.setValue(c["hours"])
         self.rough.setValue(c["roughness"])
         self.lc.setChecked(bool(c.get("landcover")))
+        e = c.get("ensemble") or {}
+        self.ens.setChecked(bool(e.get("on")))
+        self.ensN.setText(", ".join("{:g}".format(v) for v in e.get("nscale") or []))
+        self.ensQ.setText(", ".join("{:g}".format(v) for v in e.get("qscale") or []))
         self.qt.setChecked(c.get("mesh") == "quadtree")
         j = self.qtTol.findData(c.get("mesh_tol", 0.10))
         self.qtTol.setCurrentIndex(max(j, 0))
@@ -548,7 +563,9 @@ class BoannDock(QDockWidget):
              "roughness": self.rough.value(), "landcover": self.lc.isChecked(),
              "area": self.study.cfg.get("area"), "watershed": self.outlet,
              "mesh": "quadtree" if self.qt.isChecked() else "uniform",
-             "mesh_tol": self.qtTol.currentData()}
+             "mesh_tol": self.qtTol.currentData(),
+             "ensemble": {"on": True, "nscale": self.ensN.text(), "qscale": self.ensQ.text()}
+             if self.ens.isChecked() else None}
         inflows = [q for q in self.study.cfg["inflows"] if q.get("kind") != "breach"]
         if self.breach_xy:
             b = {"peak": self.peak.value(), "tp": self.tp.value(),
@@ -604,7 +621,8 @@ class BoannDock(QDockWidget):
         self.study.clear_results()
         case = self.study.write_model()
         try:
-            self.run = engine.Run(case, self.study.engine_solver, summary.get("cells"))
+            self.run = engine.Run(case, self.study.engine_solver, summary.get("cells"),
+                                   ensemble=self.study.cfg.get("ensemble"))
         except Exception as e:
             self._say("<b style='color:#b3261e'>Boann could not start: {}</b>".format(e))
             return

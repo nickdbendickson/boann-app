@@ -13,6 +13,9 @@ on:
 
 permissions:
   contents: read
+concurrency:
+  group: release-lag-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
