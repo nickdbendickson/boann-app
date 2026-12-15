@@ -217,8 +217,19 @@ def gauges(study):
     if len(rows) < 2:
         return None
     head = rows[0]
-    data = np.array([[float(x) if x not in ("", "nan") else np.nan for x in r]
-                     for r in rows[1:]])
+    ncol = len(head)
+
+    def _cell(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return np.nan                           # "", "nan" or anything unparseable
+
+    # pad/truncate each data row to the header width so a ragged or short row can't crash np.array
+    grid = [[_cell(x) for x in r[:ncol]] + [np.nan] * (ncol - len(r)) for r in rows[1:]]
+    data = np.array(grid, dtype=float)
+    if data.ndim != 2 or data.shape[1] < 1:
+        return None
     out = {"time_h": (data[:, 0] / 3600.0).round(4).tolist(), "series": {}}
     for i, h in enumerate(head[1:], 1):
         if h.endswith("_depth_m") or h.endswith("_speed_ms"):
@@ -237,14 +248,29 @@ def mass(study):
         rows = list(csv.DictReader(f))
     if not rows:
         return None
+    def _f(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    # keep only rows where the three time-series columns are all present and numeric; a renamed
+    # or truncated column then yields no points instead of a KeyError/ValueError
+    good = []
+    for r in rows:
+        t, a, v = _f(r.get("time_s")), _f(r.get("wet_area_m2")), _f(r.get("volume_m3"))
+        if t is not None and a is not None and v is not None:
+            good.append((t, a, v))
+    if not good:
+        return None
     last = rows[-1]
-    out = {"time_h": [float(r["time_s"]) / 3600.0 for r in rows],
-           "area_km2": [float(r["wet_area_m2"]) / 1e6 for r in rows],
-           "volume_m3": [float(r["volume_m3"]) for r in rows],
-           "inflow_total_m3": float(last.get("inflow_total_m3") or 0),
-           "outflow_total_m3": float(last.get("outflow_total_m3") or 0),
-           "rain_total_m3": float(last.get("rain_total_m3") or 0),
-           "error_pct": float(last.get("cumulative_error_pct") or 0)}
+    out = {"time_h": [t / 3600.0 for t, _a, _v in good],
+           "area_km2": [a / 1e6 for _t, a, _v in good],
+           "volume_m3": [v for _t, _a, v in good],
+           "inflow_total_m3": _f(last.get("inflow_total_m3")) or 0,
+           "outflow_total_m3": _f(last.get("outflow_total_m3")) or 0,
+           "rain_total_m3": _f(last.get("rain_total_m3")) or 0,
+           "error_pct": _f(last.get("cumulative_error_pct")) or 0}
     return out
 
 

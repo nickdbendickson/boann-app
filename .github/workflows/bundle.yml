@@ -70,11 +70,13 @@ jobs:
       - name: Build
         shell: bash
         # Up to Boann 11 the DG2 solver used a reconstruction that had to be rewritten
-        # clean-room; Boann 12.0.0 did that rewrite. Public builds (v* tags, or "public"
-        # ticked on a hand run) still leave DG2 out until that is signed off; pull-request
-        # builds keep it so it stays tested
+        # clean-room; Boann 12.0.0 did that rewrite. DG2 is left out until that is signed off
+        # of every build whose artifact can be downloaded: v* tags, "public" on a hand run, and
+        # every pull-request build (a fork PR's artifact is downloadable, so it must not carry
+        # the solver). DG2 solver code is still exercised by the unit tests (tests.yml); a
+        # DG2-included bundle can still be built by a hand run with "public" left unticked.
         env:
-          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true }}
+          PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true || github.event_name == 'pull_request' }}
         run: python tools/build_bundle.py --out dist $([ "$PUBLIC" = "true" ] && echo --no-dg2)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

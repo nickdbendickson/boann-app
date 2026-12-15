@@ -635,7 +635,7 @@ async function loadResults() {
   await showLayer(S.layer);
   const m = r.mass;
   $("massBox").innerHTML = m ? `In: ${fmt(m.inflow_total_m3 + m.rain_total_m3, 0)} m3 · out at the edges: ${fmt(m.outflow_total_m3, 0)} m3 · volume error ${fmt(m.error_pct, 4)} %` +
-    (Math.abs(m.error_pct) > 1 ? ' <b style="color:var(--stop)">(over 1%: check the run)</b>' : "") : "";
+    (m.error_pct != null && (!isFinite(m.error_pct) || Math.abs(m.error_pct) > 1) ? ' <b style="color:var(--stop)">(over 1%: check the run)</b>' : "") : "";
   if (m) lineChart($("massChart"), [{ x: m.time_h, y: m.area_km2, label: "wet area km2" }], "hour", "wet km2", 140);
   $("gaugeCharts").innerHTML = "";
   if (r.gauges) for (const [name, s] of Object.entries(r.gauges.series)) {

@@ -123,6 +123,104 @@ class RasterTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
 
 
+class RasterRobustnessTests(unittest.TestCase):
+    """A malformed or hostile GeoTIFF must raise a clean RasterError (never hang, OOM, or crash
+    with a raw traceback), and the custom LZW/deflate decoders must stay bounded."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        g = raster.read_dem(os.path.join(DATA, "small.asc"))
+        g.epsg = 26914
+        out = os.path.join(self.tmp, "valid.tif")
+        raster.write_geotiff(out, g)
+        with open(out, "rb") as f:
+            self.valid = f.read()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _read(self, b):
+        import struct  # noqa: F401  (kept local, mirroring the other raster tests)
+        p = os.path.join(self.tmp, "bad.tif")
+        with open(p, "wb") as f:
+            f.write(bytes(b))
+        return raster.read_geotiff(p)
+
+    def _patch_tag(self, b, tag, value):
+        import struct
+        n = struct.unpack("<H", b[8:10])[0]
+        for i in range(n):
+            o = 10 + 12 * i
+            t, _typ, _cnt = struct.unpack("<HHI", b[o:o + 8])
+            if t == tag:
+                b[o + 8:o + 12] = struct.pack("<H", value).ljust(4, b"\0")
+                return
+        raise AssertionError("tag {} not in the fixture".format(tag))
+
+    def test_valid_fixture_reads(self):
+        self.assertEqual(self._read(self.valid).epsg, 26914)   # the fixture itself is fine
+
+    def test_truncated_file(self):
+        self.assertRaises(raster.RasterError, self._read, self.valid[:12])
+
+    def test_directory_offset_past_eof(self):
+        import struct
+        b = bytearray(self.valid)
+        b[4:8] = struct.pack("<I", len(b) + 10_000)            # IFD offset past the file
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_image_too_large(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 256, 60000)
+        self._patch_tag(b, 257, 60000)                         # 3.6e9 cells > max_cells
+        self.assertRaisesRegex(raster.RasterError, "too large", self._read, b)
+
+    def test_bad_bits_per_sample(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 258, 24)                            # 24-bit samples: rejected
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_bad_sample_format(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 339, 7)                             # unknown sample format
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_huge_samples_per_pixel(self):
+        b = bytearray(self.valid)
+        self._patch_tag(b, 277, 50000)                         # absurd band count
+        self.assertRaises(raster.RasterError, self._read, b)
+
+    def test_cut_short_deflate_strip_raises(self):
+        # a strip cut short (a part-downloaded DEM) used to read its missing cells as 0 m
+        import struct
+        b = bytearray(self.valid)
+        n = struct.unpack("<H", b[8:10])[0]
+        for i in range(n):
+            o = 10 + 12 * i
+            t, _typ, cnt = struct.unpack("<HHI", b[o:o + 8])
+            if t == 279:
+                self.assertEqual(cnt, 1, "the fixture should be one strip")
+                full = struct.unpack("<I", b[o + 8:o + 12])[0]
+                b[o + 8:o + 12] = struct.pack("<I", full // 2)
+                break
+        self.assertRaisesRegex(raster.RasterError, "truncated", self._read, b)
+
+    def test_lzw_output_is_bounded(self):
+        # a long run of zero bytes would decode without end; the limit must cap it
+        out = raster._lzw_decode(b"\x00" * 200_000, limit=512)
+        self.assertLessEqual(len(out), 512 + 8)
+
+    def test_lzw_bad_code_raises(self):
+        # a first 9-bit code of 300 (no prior entry) is invalid -> clean RasterError, not IndexError
+        self.assertRaises(raster.RasterError, raster._lzw_decode, bytes([0x96, 0x00, 0x00, 0x00]))
+
+    def test_deflate_output_is_bounded(self):
+        import zlib
+        bomb = zlib.compress(b"\x00" * 20_000_000)             # ~20 MB of zeros, tiny compressed
+        out = raster._inflate(bomb, 1000)
+        self.assertLessEqual(len(out), 1000)                   # inflate stops at the limit
+
+
 class PdfTests(unittest.TestCase):
     def test_png_and_alpha_images(self):
         """A basemap PNG goes into the PDF as is (PNG predictors) and a result with alpha gets
@@ -265,6 +363,32 @@ class StudyTests(unittest.TestCase):
         self.assertNotIn("\nr =", text)
         self.assertNotIn("works.geojson", text)
         self.assertIn('name = "acc"', text)
+
+    def test_study_name_control_chars_sanitized(self):
+        # L1: a name pasted with \r\n or a vertical tab must not leave a control char in the
+        # case.toml "# study:" comment (strict TOML parsers would then reject the app's own case).
+        s = self.study(name="Fargo\r\nFlood\x0b2024")
+        text = open(s.write_model()).read()
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x0b", text)
+        self.assertIn("# study: Fargo", text)
+
+    def test_toml_keeps_whole_numbers_integer(self):
+        # L2: a genuine int is written as a TOML integer, not 1.0; floats and bools unchanged.
+        from boann_app.study import _toml
+        self.assertEqual(_toml(1), "1")
+        self.assertEqual(_toml(np.int64(4)), "4")
+        self.assertEqual(_toml(True), "true")
+        self.assertEqual(_toml(1.0), "1.0")
+        self.assertEqual(_toml("x"), '"x"')
+
+    def test_malformed_feature_raises_studyerror(self):
+        # L4: a value of the wrong shape is a clean StudyError (HTTP 400), not a raw 500.
+        s = self.study()
+        self.assertRaises(StudyError, s.update, {"inflows": [{"x": 1, "y": 2}]})  # no series
+        self.assertRaises(StudyError, s.update,
+                          {"breaklines": [{"name": "b", "pts": [[1, 2], [3]]}]})  # short point
+        self.assertRaises(StudyError, s.update, {"gauges": "not a list"})
 
     def test_losses_settings_and_checks(self):
         s = self.study()
@@ -430,7 +554,7 @@ class StudyTests(unittest.TestCase):
         case = s.write_model()
         text = open(case).read()
         self.assertIn('name = "subfv"', text)
-        self.assertIn("r = 1.0", text)
+        self.assertIn("\nr = 1\n", text)                   # a whole number, not 1.0 (L2)
         sys.path.insert(0, engine.VENDOR)
         from boann.hydro.tomldeck import read_case
         lines, name, _backend, _notes = read_case(case)
@@ -447,7 +571,7 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(s2.subgrid_r, 5)
         self.assertAlmostEqual(s2.dem_cell, 2.0)
         text = open(s2.write_model()).read()
-        self.assertIn("r = 5.0", text)
+        self.assertIn("\nr = 5\n", text)                  # a whole number, not 5.0 (L2)
         g = raster.read_asc(os.path.join(s2.model, "dem.asc"))
         self.assertAlmostEqual(g.dx, 2.0, places=6)
         self.assertAlmostEqual(g.dx * s2.subgrid_r, s2.cell, places=6)
@@ -634,6 +758,32 @@ class StudyTests(unittest.TestCase):
         self.assertRaises(StudyError, s.update, {"nope": 1})
         self.assertRaises(StudyError, s.update, {"solver": "sgc"})
 
+    def test_duplicate_feature_names_refused(self):
+        """Two names that collapse to the same identifier (via safe_name) are refused, so a run
+        cannot silently bind the wrong inflow series or merge two gauges."""
+        s = Study(os.path.join(self.tmp, "dup"))
+        two = [{"name": "Main #1", "x": self.src[0], "y": self.src[1],
+                "series": breach_series(10, 0.25, 1.0)},
+               {"name": "Main (1)", "x": self.src[0] + 20, "y": self.src[1],
+                "series": breach_series(10, 0.25, 1.0)}]        # both -> "Main_1"
+        self.assertRaisesRegex(StudyError, "inflows", s.update, {"dem": self.dem, "inflows": two})
+        g = [{"name": "Gauge.A", "x": self.src[0], "y": self.src[1]},
+             {"name": "Gauge A", "x": self.src[0] + 20, "y": self.src[1]}]  # both -> "Gauge_A"
+        self.assertRaisesRegex(StudyError, "gauges", s.update, {"dem": self.dem, "gauges": g})
+        # distinct names still go through
+        ok = [{"name": "north", "x": self.src[0], "y": self.src[1]},
+              {"name": "south", "x": self.src[0] + 20, "y": self.src[1]}]
+        s.update({"dem": self.dem, "gauges": ok})
+        self.assertEqual([x["name"] for x in s.cfg["gauges"]], ["north", "south"])
+
+    def test_mass_suspect_flags_nonfinite(self):
+        """A non-finite volume error is flagged, not silently treated as acceptable."""
+        self.assertTrue(report._mass_suspect(float("nan")))
+        self.assertTrue(report._mass_suspect(float("inf")))
+        self.assertTrue(report._mass_suspect(2.5))
+        self.assertFalse(report._mass_suspect(0.5))
+        self.assertFalse(report._mass_suspect(None))
+
 
 class NoDg2Tests(unittest.TestCase):
     """A public build (tools/strip_dg2.py) has no DG2. Up to Boann 11 the DG2 solver used a
@@ -691,6 +841,21 @@ class NoDg2Tests(unittest.TestCase):
         self.assertEqual(rc, 0, se)
         self.assertNotIn("dg2", so)
         self.assertIn("fv2", so)
+
+    def test_strip_catches_a_new_dg2_file(self):
+        """If a future Boann adds a DG2 source file that DG2_FILES does not list, the strip must
+        fail loudly rather than ship DG2 in a public build."""
+        if not os.path.isdir(engine.VENDOR):
+            self.skipTest("no vendor/boann")
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+        import strip_dg2
+        root = os.path.join(self.tmp, "app", "vendor", "boann")
+        shutil.copytree(engine.VENDOR, root,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prebuilt"))
+        # a new DG2 engine file the hardcoded DG2_FILES list does not know about
+        with open(os.path.join(root, "boann", "hydro", "engine_dg2_rain.py"), "w") as f:
+            f.write("# DG2 rain module\n")
+        self.assertRaisesRegex(RuntimeError, "DG2 files remain", strip_dg2.strip, root)
 
 
 def boann_found():
@@ -1026,6 +1191,96 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
         self.assertEqual(self.req("GET", "/api/study/..%2Fetc")[0], 400)
 
+    def test_dem_upload_too_large_rejected(self):
+        # L7: an upload declaring more than the cap is refused up front, before any bytes are
+        # read, so a huge Content-Length can't fill the disk.
+        import socket
+        from boann_app import server
+        code, b, _ = self.req("POST", "/api/studies", {"name": "cap"})
+        sid = b["id"]
+        n = server.MAX_DEM_BYTES + 1
+        head = ("POST /api/study/{}/dem HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                "Cookie: boann_app_{}={}\r\nX-Filename: big.tif\r\n"
+                "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n").format(
+                    sid, self.port, self.port, self.app.token, n)
+        sk = socket.create_connection(("127.0.0.1", self.port), timeout=15)
+        sk.sendall(head.encode() + b"x")             # only one body byte, never the declared n
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sk.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        sk.close()
+        self.assertIn(b"400", resp.split(b"\r\n", 1)[0])
+
+
+class BundleTests(unittest.TestCase):
+    """The double-click bundle builder verifies the downloaded Python against a pinned SHA-256 and
+    unpacks the archive safely (no path traversal), while keeping its in-tree symlinks."""
+
+    def _bundle(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+        import build_bundle
+        return build_bundle
+
+    def test_sha256_matches_hashlib(self):
+        import hashlib
+        b = self._bundle()
+        p = os.path.join(tempfile.mkdtemp(), "f.bin")
+        payload = b"boann" * 1000
+        with open(p, "wb") as f:
+            f.write(payload)
+        self.assertEqual(b._sha256(p), hashlib.sha256(payload).hexdigest())
+
+    def test_pins_cover_every_platform(self):
+        b = self._bundle()
+        self.assertEqual(set(b.PBS_SHA256), set(b.TRIPLES))
+        self.assertTrue(all(len(v) == 64 and int(v, 16) >= 0 for v in b.PBS_SHA256.values()))
+
+    def test_safe_extract_keeps_in_tree_symlink(self):
+        import io
+        import tarfile
+        if not hasattr(tarfile, "data_filter"):
+            self.skipTest("this Python has no tar data filter (needs 3.12+ or a backport)")
+        b = self._bundle()
+        tmp = tempfile.mkdtemp()
+        tarp = os.path.join(tmp, "a.tar")
+        with tarfile.open(tarp, "w") as t:
+            data = b"hello"
+            ti = tarfile.TarInfo("python/real.txt")
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+            link = tarfile.TarInfo("python/link.txt")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "real.txt"           # relative, in the same folder: a safe symlink
+            t.addfile(link)
+        dest = os.path.join(tmp, "out")
+        os.makedirs(dest)
+        with tarfile.open(tarp) as t:
+            b._safe_extract(t, dest)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "python", "real.txt")))
+        self.assertTrue(os.path.lexists(os.path.join(dest, "python", "link.txt")))
+
+    def test_safe_extract_rejects_traversal(self):
+        import io
+        import tarfile
+        if not hasattr(tarfile, "data_filter"):
+            self.skipTest("this Python has no tar data filter (needs 3.12+ or a backport)")
+        b = self._bundle()
+        tmp = tempfile.mkdtemp()
+        tarp = os.path.join(tmp, "evil.tar")
+        with tarfile.open(tarp, "w") as t:
+            data = b"pwned"
+            ti = tarfile.TarInfo("../escape.txt")
+            ti.size = len(data)
+            t.addfile(ti, io.BytesIO(data))
+        dest = os.path.join(tmp, "out")
+        os.makedirs(dest)
+        with tarfile.open(tarp) as t:
+            self.assertRaises(Exception, b._safe_extract, t, dest)
+        self.assertFalse(os.path.exists(os.path.join(tmp, "escape.txt")))
+
 
 class CompilerProbeTests(unittest.TestCase):
     def test_find_compiler_skips_broken_cxx(self):
@@ -1049,12 +1304,80 @@ class CompilerProbeTests(unittest.TestCase):
                 sys.path.pop(0)
 
 
+class LowFindingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _results(self, mass_csv=None, points_csv=None):
+        s = Study(os.path.join(self.tmp, "s"))
+        rd = results.results_dir(s)
+        os.makedirs(rd, exist_ok=True)
+        if mass_csv is not None:
+            with open(os.path.join(rd, "run_mass.csv"), "w") as f:
+                f.write(mass_csv)
+        if points_csv is not None:
+            with open(os.path.join(rd, "run_points.csv"), "w") as f:
+                f.write(points_csv)
+        return s
+
+    def test_mass_drops_ragged_and_keeps_nonfinite_error(self):
+        # L5: a short/ragged row is skipped rather than raising; a non-finite error % survives
+        # (so the M4 "mass suspect" flag still fires on it).
+        s = self._results(mass_csv="time_s,wet_area_m2,volume_m3,cumulative_error_pct\n"
+                                   "0,10,100,0.1\n"
+                                   "3600,20\n"                 # ragged: dropped
+                                   "7200,30,300,nan\n")
+        m = results.mass(s)
+        self.assertEqual(len(m["time_h"]), 2)                 # the ragged row is gone
+        self.assertNotEqual(m["error_pct"], m["error_pct"])   # NaN preserved from the last row
+
+    def test_mass_renamed_column_returns_none(self):
+        # L5: a renamed time column yields no usable rows instead of a KeyError.
+        s = self._results(mass_csv="t,wet_area_m2,volume_m3\n0,10,100\n")
+        self.assertIsNone(results.mass(s))
+
+    def test_gauges_pads_ragged_rows(self):
+        # L5: a short gauge row is padded with NaN, not fed as a ragged array to numpy.
+        s = self._results(points_csv="time_s,g1_depth_m,g1_speed_ms\n"
+                                     "0,0.5,0.1\n"
+                                     "3600,0.6\n")             # missing the speed cell
+        g = results.gauges(s)
+        self.assertEqual(len(g["time_h"]), 2)
+        self.assertIn("g1", g["series"])
+        self.assertIsNone(g["series"]["g1"]["speed"][1])      # padded cell reads as None
+
+    def test_map_box_handles_zero_dimension_image(self):
+        # L6: a 0-dimension result image must not divide by zero.
+        from boann_app import pdf
+        p = pdf.Document().page()
+        self.assertEqual(report._map_box(p, np.zeros((0, 5, 3), np.uint8), 0, 0, 100, 80)[2:],
+                         (0, 0))
+        box = report._map_box(p, np.zeros((10, 20, 3), np.uint8), 0, 0, 100, 80)
+        self.assertTrue(box[2] > 0 and box[3] > 0)
+
+    def test_redirect_only_to_public_https(self):
+        # L9: redirects may go only to public HTTPS hosts, never a private/metadata IP, loopback
+        # or a scheme downgrade.
+        ok = basemap._redirect_ok
+        self.assertTrue(ok("https://elevation.nationalmap.gov/x"))
+        self.assertTrue(ok("https://8.8.8.8/x"))
+        for bad in ("http://elevation.nationalmap.gov/x",   # downgrade
+                    "https://169.254.169.254/latest/meta",  # cloud metadata
+                    "https://127.0.0.1/x", "https://10.0.0.5/x", "https://192.168.1.1/x",
+                    "file:///etc/passwd"):
+            self.assertFalse(ok(bad), bad)
+
+
 if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for case in (RasterTests, PdfTests, BasemapTests, StudyTests, NoDg2Tests, EngineTests,
-                 NetTests, ServerTests, CompilerProbeTests):
+    for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
+                 NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests,
+                 LowFindingsTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

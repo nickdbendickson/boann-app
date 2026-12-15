@@ -143,8 +143,23 @@ _TYPES = {1: ("B", 1), 2: ("s", 1), 3: ("H", 2), 4: ("I", 4), 5: ("II", 8), 6: (
           16: ("Q", 8), 17: ("q", 8), 18: ("Q", 8)}
 
 
-def _lzw_decode(data):
-    """TIFF LZW (MSB-first codes, early change)."""
+def _first(v, default):
+    """The first element of a tag's value list, or default for a missing/empty tag."""
+    return v[0] if isinstance(v, list) and v else default
+
+
+def _inflate(data, limit):
+    """zlib-inflate at most `limit` bytes (so a deflate bomb cannot exhaust memory)."""
+    try:
+        return zlib.decompressobj().decompress(bytes(data), limit)
+    except zlib.error as ex:
+        raise RasterError("corrupt deflate data in the GeoTIFF ({})".format(ex))
+
+
+def _lzw_decode(data, limit=None):
+    """TIFF LZW (MSB-first codes, early change). The string table is capped at 4096 entries
+    (12-bit codes) per the TIFF spec, and decoding stops once `limit` output bytes are produced,
+    so a crafted stream cannot grow the table or the output without bound."""
     out = bytearray()
     table = [bytes([i]) for i in range(256)] + [b"", b""]
     bitpos, nbits, prev = 0, 9, None
@@ -154,22 +169,30 @@ def _lzw_decode(data):
         chunk = int.from_bytes(data[byte:byte + 4].ljust(4, b"\0"), "big")
         code = (chunk >> (32 - nbits - (bitpos & 7))) & ((1 << nbits) - 1)
         bitpos += nbits
-        if code == 256:
+        if code == 256:                             # ClearCode: reset the table
             table = table[:258]
             nbits, prev = 9, None
             continue
-        if code == 257:
+        if code == 257:                             # EndOfInformation
             break
-        if prev is None:
+        if prev is None:                            # first code after a clear: must be a literal
+            if code >= len(table):
+                raise RasterError("corrupt LZW data in the GeoTIFF")
             entry = table[code]
         elif code < len(table):
             entry = table[code]
-            table.append(prev + entry[:1])
-        else:
+            if len(table) < 4096:
+                table.append(prev + entry[:1])
+        elif code == len(table):
             entry = prev + prev[:1]
-            table.append(entry)
+            if len(table) < 4096:
+                table.append(entry)
+        else:
+            raise RasterError("corrupt LZW data in the GeoTIFF")
         out += entry
         prev = entry
+        if limit is not None and len(out) >= limit:
+            break
         n = len(table)
         if n >= 511 and n < 1023:
             nbits = 10
@@ -191,14 +214,25 @@ def read_geotiff(path, max_cells=150_000_000):
         e = ">"
     else:
         raise RasterError("{}: not a TIFF file".format(path))
+    if len(buf) < 8:
+        raise RasterError("{}: the TIFF is truncated".format(os.path.basename(path)))
     magic = struct.unpack(e + "H", buf[2:4])[0]
     big = magic == 43
     if magic not in (42, 43):
         raise RasterError("{}: not a TIFF file".format(path))
+    hsize = 16 if big else 8
+    if len(buf) < hsize:
+        raise RasterError("{}: the TIFF is truncated".format(os.path.basename(path)))
     off = struct.unpack(e + "Q", buf[8:16])[0] if big else struct.unpack(e + "I", buf[4:8])[0]
-    n = struct.unpack(e + ("Q" if big else "H"), buf[off:off + (8 if big else 2)])[0]
-    p = off + (8 if big else 2)
+    nsize = 8 if big else 2
+    if off < hsize or off + nsize > len(buf):
+        raise RasterError("{}: the TIFF's directory offset is out of range".format(
+            os.path.basename(path)))
+    n = struct.unpack(e + ("Q" if big else "H"), buf[off:off + nsize])[0]
+    p = off + nsize
     esize = 20 if big else 12
+    if n <= 0 or p + n * esize > len(buf):
+        raise RasterError("{}: the TIFF directory is truncated".format(os.path.basename(path)))
     tags = {}
     for i in range(n):
         ent = buf[p + i * esize:p + (i + 1) * esize]
@@ -214,31 +248,52 @@ def read_geotiff(path, max_cells=150_000_000):
             continue
         fmt, size = _TYPES[typ]
         nbytes = size * cnt
+        if nbytes > len(buf):               # a count that runs past the file: ignore the tag
+            continue
         if nbytes > inline:
             o = struct.unpack(e + ("Q" if big else "I"), val[:8 if big else 4])[0]
             raw = buf[o:o + nbytes]
+            if len(raw) < nbytes:           # value offset past end of file: ignore the tag
+                continue
         else:
             raw = val[:nbytes]
         if typ == 2:
             tags[tag] = raw.rstrip(b"\0").decode("latin-1")
         else:
             tags[tag] = list(struct.unpack(e + fmt * cnt, raw))
-    width, height = tags[256][0], tags[257][0]
+
+    def _need_tag(tag, what):
+        v = tags.get(tag)
+        if not isinstance(v, list) or not v:
+            raise RasterError("{}: the TIFF has no {}".format(os.path.basename(path), what))
+        return v[0]
+
+    width = _need_tag(256, "image width")
+    height = _need_tag(257, "image height")
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        raise RasterError("{}: the TIFF has a bad image size ({} x {})".format(
+            os.path.basename(path), width, height))
     if width * height > max_cells:
         raise RasterError("{}: {:,} x {:,} cells is too large for the app; clip the DEM to the "
                           "study area first".format(os.path.basename(path), width, height))
-    spp = tags.get(277, [1])[0]
-    bps = tags.get(258, [32])[0]
-    fmt_code = tags.get(339, [1])[0]
-    comp = tags.get(259, [1])[0]
-    pred = tags.get(317, [1])[0]
-    planar = tags.get(284, [1])[0]
+    spp = _first(tags.get(277), 1)
+    bps = _first(tags.get(258), 32)
+    fmt_code = _first(tags.get(339), 1)
+    comp = _first(tags.get(259), 1)
+    pred = _first(tags.get(317), 1)
+    planar = _first(tags.get(284), 1)
     if comp not in (1, 5, 8, 32946):
         raise RasterError("{}: compression {} is not supported (use none, LZW or deflate)".format(
             path, comp))
     kind = {1: "u", 2: "i", 3: "f"}.get(fmt_code)
     if kind is None:
         raise RasterError("{}: sample format {} is not supported".format(path, fmt_code))
+    if not isinstance(bps, int) or bps not in (8, 16, 32, 64) or (kind == "f" and bps < 32):
+        raise RasterError("{}: {}-bit samples are not supported".format(
+            os.path.basename(path), bps))
+    if not isinstance(spp, int) or not (1 <= spp <= 16):
+        raise RasterError("{}: {} samples per pixel is not supported".format(
+            os.path.basename(path), spp))
     dtype = np.dtype("{}{}{}".format(e, kind, bps // 8))
     if spp != 1 and planar != 2:
         bands_inline = spp
@@ -246,31 +301,59 @@ def read_geotiff(path, max_cells=150_000_000):
         bands_inline = 1
     tiled = 322 in tags
     if tiled:
-        tw, th = tags[322][0], tags[323][0]
-        offs, counts = tags[324], tags[325]
+        tw = _first(tags.get(322), 0)
+        th = _first(tags.get(323), 0)
+        offs, counts = tags.get(324), tags.get(325)
     else:
-        tw, th = width, tags.get(278, [height])[0]
-        offs, counts = tags[273], tags[279]
+        tw = width
+        # RowsPerStrip may be set larger than the image (one strip for everything); clamp it
+        th = min(_first(tags.get(278), height), height)
+        offs, counts = tags.get(273), tags.get(279)
+    if not (isinstance(tw, int) and isinstance(th, int) and tw > 0 and th > 0):
+        raise RasterError("{}: the TIFF has a bad tile or strip size".format(
+            os.path.basename(path)))
+    if tw * th > max_cells:
+        raise RasterError("{}: a single {:,} x {:,} tile is too large for the app".format(
+            os.path.basename(path), tw, th))
+    across = (width + tw - 1) // tw
+    down = (height + th - 1) // th
+    ntiles = across * down if tiled else down
+    if not (isinstance(offs, list) and isinstance(counts, list)) or \
+            len(offs) < ntiles or len(counts) < ntiles:
+        raise RasterError("{}: the TIFF's strip or tile table is missing or too short".format(
+            os.path.basename(path)))
 
     def decode(i, rows, cols):
-        raw = buf[offs[i]:offs[i] + counts[i]]
-        if comp in (8, 32946):
-            raw = zlib.decompress(raw)
-        elif comp == 5:
-            raw = _lzw_decode(raw)
+        if rows * cols * bands_inline > max_cells:
+            raise RasterError("{}: a strip or tile is too large for the app".format(
+                os.path.basename(path)))
+        start, length = offs[i], counts[i]
+        if not isinstance(start, int) or not isinstance(length, int) or start < 0 or length < 0:
+            raise RasterError("{}: the TIFF has a bad strip or tile offset".format(
+                os.path.basename(path)))
+        raw = buf[start:start + length]
         need = rows * cols * bands_inline * dtype.itemsize
+        if comp in (8, 32946):
+            raw = _inflate(raw, need)
+        elif comp == 5:
+            raw = _lzw_decode(raw, need)
+        if len(raw) < need:
+            # a cut-short strip or tile: padding it would read the missing ground as 0 m
+            raise RasterError("{}: strip or tile {} is truncated ({:,} of {:,} bytes); the file "
+                              "is incomplete, download or copy it again".format(
+                                  os.path.basename(path), i, len(raw), need))
+        raw = bytes(raw[:need])
         if pred == 3:
             # floating-point predictor: each row holds the samples' bytes as planes, most
             # significant first, byte-differenced along the row
-            b = np.frombuffer(raw[:need], dtype=np.uint8).reshape(rows, -1)
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(rows, -1)
             b = np.cumsum(b, axis=1, dtype=np.uint8).reshape(
                 rows, dtype.itemsize, cols * bands_inline)
             a = np.ascontiguousarray(b.transpose(0, 2, 1)).view(
                 np.dtype(">f{}".format(dtype.itemsize)))
             a = a.reshape(rows, cols * bands_inline).astype(np.float64)
         else:
-            a = np.frombuffer(raw[:need].ljust(need, b"\0"), dtype=dtype).reshape(
-                rows, cols * bands_inline)
+            a = np.frombuffer(raw, dtype=dtype).reshape(rows, cols * bands_inline)
             if pred == 2:
                 a = np.cumsum(a.reshape(rows, cols, bands_inline), axis=1,
                               dtype=dtype).reshape(rows, -1)
@@ -279,8 +362,6 @@ def read_geotiff(path, max_cells=150_000_000):
 
     z = np.empty((height, width), dtype=np.float64)
     if tiled:
-        across = (width + tw - 1) // tw
-        down = (height + th - 1) // th
         for ty in range(down):
             for tx in range(across):
                 t = decode(ty * across + tx, th, tw)
@@ -288,7 +369,7 @@ def read_geotiff(path, max_cells=150_000_000):
                 r1, c1 = min(r0 + th, height), min(c0 + tw, width)
                 z[r0:r1, c0:c1] = t[:r1 - r0, :c1 - c0]
     else:
-        for s in range((height + th - 1) // th):
+        for s in range(down):
             r0 = s * th
             rows = min(th, height - r0)
             z[r0:r0 + rows] = decode(s, rows, width)
@@ -307,28 +388,34 @@ def read_geotiff(path, max_cells=150_000_000):
         sx, sy = m[0], -m[5]
         tp = [0.0, 0.0, 0.0, m[3], m[7], 0.0]
     elif 33922 in tags and 33550 in tags:
-        sx, sy = tags[33550][0], tags[33550][1]
-        tp = tags[33922]
+        ps, tp = tags[33550], tags[33922]
+        if not (isinstance(ps, list) and len(ps) >= 2 and isinstance(tp, list) and len(tp) >= 5):
+            raise RasterError("{}: the TIFF's georeferencing tags are malformed".format(
+                os.path.basename(path)))
+        sx, sy = ps[0], ps[1]
     else:
         raise RasterError("{}: the TIFF has no georeferencing (not a GeoTIFF)".format(path))
     pixel_is_point = False
     epsg, units, geo = None, None, False
     if 34735 in tags:
         keys = tags[34735]
-        for k in range(1, keys[3] + 1):
-            kid, loc, _cnt, v = keys[4 * k:4 * k + 4]
-            if loc != 0:
-                continue
-            if kid == 1025:
-                pixel_is_point = v == 2
-            elif kid == 1024:
-                geo = v == 2
-            elif kid == 3072 and 1024 <= v < 32767:
-                epsg = v
-            elif kid == 2048 and epsg is None and 1024 <= v < 32767 and geo:
-                epsg = v
-            elif kid == 3076:
-                units = {9001: "m", 9002: "ft", 9003: "ftUS"}.get(v, units)
+        count = keys[3] if isinstance(keys, list) and len(keys) >= 4 else 0
+        # a short or garbled key directory is ignored (epsg/units just stay unknown), not fatal
+        if isinstance(count, int) and 0 < count and len(keys) >= 4 * (count + 1):
+            for k in range(1, count + 1):
+                kid, loc, _cnt, v = keys[4 * k:4 * k + 4]
+                if loc != 0:
+                    continue
+                if kid == 1025:
+                    pixel_is_point = v == 2
+                elif kid == 1024:
+                    geo = v == 2
+                elif kid == 3072 and 1024 <= v < 32767:
+                    epsg = v
+                elif kid == 2048 and epsg is None and 1024 <= v < 32767 and geo:
+                    epsg = v
+                elif kid == 3076:
+                    units = {9001: "m", 9002: "ft", 9003: "ftUS"}.get(v, units)
     if geo:
         units = "deg"
     if abs(abs(sx) - abs(sy)) > 1e-6 * abs(sx):

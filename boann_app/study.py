@@ -137,6 +137,16 @@ def safe_name(s, fallback="p"):
     return s[:40] or fallback
 
 
+def _unique(name, seen, what):
+    """safe_name collapses punctuation and spaces to '_', so two different display names can map
+    to the same identifier. These identifiers key Boann's run.bci/run.bdy/points.csv, so a clash
+    would silently bind the wrong series or merge two gauges. Refuse it instead."""
+    if name in seen:
+        raise StudyError("two {} end up named {!r}; give them different names".format(what, name))
+    seen.add(name)
+    return name
+
+
 def breach_series(peak_cms, time_to_peak_h, duration_h, base_cms=0.0):
     """A simple breach outflow hydrograph: rises in a straight line to the peak, then falls on a
     curve to the base flow at the end. [[hour, m3/s], ...]."""
@@ -176,7 +186,17 @@ class Study(object):
 
     def update(self, changes):
         """Take the person's changes, checking each value's kind (not yet whether it makes
-        sense: that is checks.py)."""
+        sense: that is checks.py). A value of the wrong shape -- a missing key, a non-dict
+        feature, a point that is not a pair -- is reported as a StudyError (a clean 400), not
+        a raw KeyError/TypeError that would surface as a 500."""
+        try:
+            return self._update(changes)
+        except StudyError:
+            raise
+        except (KeyError, TypeError, IndexError, AttributeError) as e:
+            raise StudyError("a setting has the wrong shape ({})".format(e))
+
+    def _update(self, changes):
         c = dict(self.cfg)
         for k, v in (changes or {}).items():
             if k not in DEFAULTS:
@@ -209,11 +229,13 @@ class Study(object):
             c["area"] = a
         c["edges"] = "".join(e for e in "NSEW" if e in str(c["edges"] or "").upper())
         inflows = []
+        inflow_names = set()
         for i, q in enumerate(c["inflows"] or []):
             series = [[_number(t, "inflow hour"), _number(v, "inflow")] for t, v in q["series"]]
             if len(series) < 2:
                 raise StudyError("inflow {} needs at least two points".format(i + 1))
-            inflows.append({"name": safe_name(q.get("name"), "inflow{}".format(i + 1)),
+            inflows.append({"name": _unique(safe_name(q.get("name"), "inflow{}".format(i + 1)),
+                                            inflow_names, "inflows"),
                             "x": _number(q["x"], "x"), "y": _number(q["y"], "y"),
                             "series": series, "kind": q.get("kind", "hydrograph"),
                             "breach": q.get("breach")})
@@ -223,8 +245,10 @@ class Study(object):
         else:
             c["rain"] = None
         gauges = []
+        gauge_names = set()
         for i, g in enumerate(c["gauges"] or []):
-            gauges.append({"name": safe_name(g.get("name"), "g{}".format(i + 1)),
+            gauges.append({"name": _unique(safe_name(g.get("name"), "g{}".format(i + 1)),
+                                           gauge_names, "gauges"),
                            "x": _number(g["x"], "x"), "y": _number(g["y"], "y")})
         c["gauges"] = gauges
         c["landcover"] = bool(c["landcover"])
@@ -236,8 +260,10 @@ class Study(object):
             table[str(int(float(k)))] = n
         c["n_table"] = table
         culverts = []
+        culvert_names = set()
         for i, q in enumerate(c["culverts"] or []):
-            d = {"name": safe_name(q.get("name"), "culvert{}".format(i + 1))}
+            d = {"name": _unique(safe_name(q.get("name"), "culvert{}".format(i + 1)),
+                                 culvert_names, "culverts")}
             for k in ("x1", "y1", "x2", "y2"):
                 d[k] = _number(q.get(k), "culvert " + k)
             d["shape"] = str(q.get("shape") or "pipe").lower()
@@ -273,8 +299,10 @@ class Study(object):
         c["culverts"] = culverts
         c["losses"] = _losses(c.get("losses"))
         bridges = []
+        bridge_names = set()
         for i, q in enumerate(c["bridges"] or []):
-            d = {"name": safe_name(q.get("name"), "bridge{}".format(i + 1))}
+            d = {"name": _unique(safe_name(q.get("name"), "bridge{}".format(i + 1)),
+                                 bridge_names, "bridges")}
             for k in ("x1", "y1", "x2", "y2"):
                 d[k] = _number(q.get(k), "bridge " + k)
             for k in ("deck_top", "low_chord", "pier_width"):
@@ -290,8 +318,10 @@ class Study(object):
             bridges.append(d)
         c["bridges"] = bridges
         lines = []
+        breakline_names = set()
         for i, q in enumerate(c.get("breaklines") or []):
-            d = {"name": safe_name(q.get("name"), "breakline{}".format(i + 1))}
+            d = {"name": _unique(safe_name(q.get("name"), "breakline{}".format(i + 1)),
+                                 breakline_names, "breaklines")}
             pts = q.get("pts") or []
             if not isinstance(pts, list) or len(pts) < 2 or len(pts) > 5000:
                 raise StudyError("breakline {}: 2 to 5000 points".format(d["name"]))
@@ -911,7 +941,7 @@ class Study(object):
               "massint": max(30.0, min(900.0, sim_s / 300.0))}
         lines = ["# Boann case written by the Boann app on {}".format(
             time.strftime("%Y-%m-%d %H:%M")),
-            "# study: {}".format(self.cfg["name"].replace("\n", " ")),
+            "# study: {}".format(re.sub(r"[\x00-\x1f\x7f]", " ", self.cfg["name"])),
             "# preset: {}; run it again with: boann run case.toml".format(self.cfg["preset"]), ""]
         for title, table in (("domain", domain), ("time", tm), ("sources", sources),
                              ("output", output), ("solver", {"name": self.solver}),
@@ -1244,6 +1274,8 @@ def _number(v, what):
 def _toml(v):
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float, np.floating)):
+    if isinstance(v, (int, np.integer)):             # a whole number stays a TOML integer
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
         return repr(float(v))
     return json.dumps(str(v))
