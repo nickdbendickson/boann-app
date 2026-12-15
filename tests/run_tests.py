@@ -190,6 +190,21 @@ class RasterRobustnessTests(unittest.TestCase):
         self._patch_tag(b, 277, 50000)                         # absurd band count
         self.assertRaises(raster.RasterError, self._read, b)
 
+    def test_cut_short_deflate_strip_raises(self):
+        # a strip cut short (a part-downloaded DEM) used to read its missing cells as 0 m
+        import struct
+        b = bytearray(self.valid)
+        n = struct.unpack("<H", b[8:10])[0]
+        for i in range(n):
+            o = 10 + 12 * i
+            t, _typ, cnt = struct.unpack("<HHI", b[o:o + 8])
+            if t == 279:
+                self.assertEqual(cnt, 1, "the fixture should be one strip")
+                full = struct.unpack("<I", b[o + 8:o + 12])[0]
+                b[o + 8:o + 12] = struct.pack("<I", full // 2)
+                break
+        self.assertRaisesRegex(raster.RasterError, "truncated", self._read, b)
+
     def test_lzw_output_is_bounded(self):
         # a long run of zero bytes would decode without end; the limit must cap it
         out = raster._lzw_decode(b"\x00" * 200_000, limit=512)

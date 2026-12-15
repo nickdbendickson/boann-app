@@ -337,7 +337,12 @@ def read_geotiff(path, max_cells=150_000_000):
             raw = _inflate(raw, need)
         elif comp == 5:
             raw = _lzw_decode(raw, need)
-        raw = bytes(raw[:need]).ljust(need, b"\0")  # pad a short/truncated strip with zeros
+        if len(raw) < need:
+            # a cut-short strip or tile: padding it would read the missing ground as 0 m
+            raise RasterError("{}: strip or tile {} is truncated ({:,} of {:,} bytes); the file "
+                              "is incomplete, download or copy it again".format(
+                                  os.path.basename(path), i, len(raw), need))
+        raw = bytes(raw[:need])
         if pred == 3:
             # floating-point predictor: each row holds the samples' bytes as planes, most
             # significant first, byte-differenced along the row
