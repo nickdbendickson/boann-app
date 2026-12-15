@@ -186,7 +186,17 @@ class Study(object):
 
     def update(self, changes):
         """Take the person's changes, checking each value's kind (not yet whether it makes
-        sense: that is checks.py)."""
+        sense: that is checks.py). A value of the wrong shape -- a missing key, a non-dict
+        feature, a point that is not a pair -- is reported as a StudyError (a clean 400), not
+        a raw KeyError/TypeError that would surface as a 500."""
+        try:
+            return self._update(changes)
+        except StudyError:
+            raise
+        except (KeyError, TypeError, IndexError, AttributeError) as e:
+            raise StudyError("a setting has the wrong shape ({})".format(e))
+
+    def _update(self, changes):
         c = dict(self.cfg)
         for k, v in (changes or {}).items():
             if k not in DEFAULTS:
@@ -931,7 +941,7 @@ class Study(object):
               "massint": max(30.0, min(900.0, sim_s / 300.0))}
         lines = ["# Boann case written by the Boann app on {}".format(
             time.strftime("%Y-%m-%d %H:%M")),
-            "# study: {}".format(self.cfg["name"].replace("\n", " ")),
+            "# study: {}".format(re.sub(r"[\x00-\x1f\x7f]", " ", self.cfg["name"])),
             "# preset: {}; run it again with: boann run case.toml".format(self.cfg["preset"]), ""]
         for title, table in (("domain", domain), ("time", tm), ("sources", sources),
                              ("output", output), ("solver", {"name": self.solver}),
@@ -1264,6 +1274,8 @@ def _number(v, what):
 def _toml(v):
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float, np.floating)):
+    if isinstance(v, (int, np.integer)):             # a whole number stays a TOML integer
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
         return repr(float(v))
     return json.dumps(str(v))

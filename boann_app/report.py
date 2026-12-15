@@ -164,6 +164,8 @@ def _map_box(p, rgb, x, y, w, h, base=None):
     """rgb fitted in the box, centred, over the basemap PNG when there is one; returns the box
     it took."""
     rh, rw = rgb.shape[:2]
+    if rw <= 0 or rh <= 0:                      # a degenerate (0-dimension) result image
+        return x, y, 0, 0
     s = min(w / rw, h / rh)
     dw, dh = rw * s, rh * s
     ox, oy = x + (w - dw) / 2, y + (h - dh) / 2
@@ -202,13 +204,15 @@ def build(study, run_status=None):
     y -= 14
     area = c["area"] or list(dem.bounds)
     um = study.k
-    inflow_txt = "; ".join("{} peak {:,.0f} m3/s".format(q["name"], max(v for _t, v in q["series"]))
-                           for q in c["inflows"]) or "none"
+    inflow_txt = "; ".join(
+        "{} peak {:,.0f} m3/s".format(q["name"], max((v for _t, v in q["series"]), default=0.0))
+        for q in c["inflows"]) or "none"
     rain_txt = "none"
     if c["rain"]:
         s = c["rain"]
         tot = sum(0.5 * (s[i][1] + s[i + 1][1]) * (s[i + 1][0] - s[i][0]) for i in range(len(s) - 1))
-        rain_txt = "{:,.0f} mm in all, peak {:,.1f} mm/h".format(tot, max(v for _t, v in s))
+        rain_txt = "{:,.0f} mm in all, peak {:,.1f} mm/h".format(
+            tot, max((v for _t, v in s), default=0.0))
     items = [
         ("Terrain", "{} ({}, {:g} {} cells{})".format(
             os.path.basename(c["dem"]), "EPSG:{}".format(dem.epsg) if dem.epsg else "no CRS",
@@ -280,7 +284,8 @@ def build(study, run_status=None):
     _map_box(p, rgb, L, y - 16 - mh, R - L, mh, base)
     y = y - 16 - mh - 14
     p.text(L, y, "Red squares: inflows. Blue squares: gauges. " + (
-        "Basemap: {}.".format(basemap.SOURCES[c.get("report_basemap") or "topo"][1])
+        "Basemap: {}.".format((basemap.SOURCES.get(c.get("report_basemap") or "topo")
+                               or basemap.SOURCES["topo"])[1])
         if base is not None else "Shading: the terrain."), 7.5, color=MUTED)
     # numbers
     y -= 18

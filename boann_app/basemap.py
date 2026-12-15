@@ -11,15 +11,52 @@ any EPSG code works.
 Tiles are fetched by this computer (not the page), kept in ~/.boann-app/tiles, and reused
 offline.
 """
+import ipaddress
 import math
 import os
 import re
 import threading
+import urllib.parse
 import urllib.request
 
 import numpy as np
 
 from .version import APP_VERSION
+
+
+def _redirect_ok(url):
+    """A redirect target is allowed only when it is HTTPS and not an IP literal in a private,
+    loopback or link-local range (so a redirect can't be bent toward cloud metadata, localhost or
+    the LAN, nor downgraded to http:/file:/ftp:)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https":
+        return False
+    host = parts.hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_global   # an IP literal: only public addresses
+    except ValueError:
+        return True                                   # a name: resolved and TLS-verified on fetch
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _redirect_ok(newurl):
+            return None                               # refuse: the 3xx becomes the final response
+        return urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+
+
+_opener = None
+_opener_lock = threading.Lock()
+
+
+def safe_urlopen(req, timeout=None):
+    """urlopen that follows redirects only to public HTTPS hosts (see _redirect_ok)."""
+    global _opener
+    with _opener_lock:
+        if _opener is None:
+            _opener = urllib.request.build_opener(_SafeRedirect())
+    return _opener.open(req, timeout=timeout)
 
 SOURCES = {
     "topo": ("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/"
@@ -383,7 +420,7 @@ def export_image(source, bounds, width, height, epsg=None, wkt=None, timeout=60)
     else:
         req = urllib.request.Request(url, headers={"User-Agent": "boann-app/" + APP_VERSION})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with safe_urlopen(req, timeout=timeout) as r:
                 if r.status != 200:
                     return None
                 data = r.read(64 << 20)
@@ -418,7 +455,7 @@ def get_tile(source, z, x, y, timeout=12):
     req = urllib.request.Request(url, headers={"User-Agent": "boann-app/" + APP_VERSION})
     try:
         with _fetch_lock:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with safe_urlopen(req, timeout=timeout) as r:
                 if r.status != 200:
                     return None
                 data = r.read(4 << 20)

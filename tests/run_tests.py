@@ -364,6 +364,32 @@ class StudyTests(unittest.TestCase):
         self.assertNotIn("works.geojson", text)
         self.assertIn('name = "acc"', text)
 
+    def test_study_name_control_chars_sanitized(self):
+        # L1: a name pasted with \r\n or a vertical tab must not leave a control char in the
+        # case.toml "# study:" comment (strict TOML parsers would then reject the app's own case).
+        s = self.study(name="Fargo\r\nFlood\x0b2024")
+        text = open(s.write_model()).read()
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x0b", text)
+        self.assertIn("# study: Fargo", text)
+
+    def test_toml_keeps_whole_numbers_integer(self):
+        # L2: a genuine int is written as a TOML integer, not 1.0; floats and bools unchanged.
+        from boann_app.study import _toml
+        self.assertEqual(_toml(1), "1")
+        self.assertEqual(_toml(np.int64(4)), "4")
+        self.assertEqual(_toml(True), "true")
+        self.assertEqual(_toml(1.0), "1.0")
+        self.assertEqual(_toml("x"), '"x"')
+
+    def test_malformed_feature_raises_studyerror(self):
+        # L4: a value of the wrong shape is a clean StudyError (HTTP 400), not a raw 500.
+        s = self.study()
+        self.assertRaises(StudyError, s.update, {"inflows": [{"x": 1, "y": 2}]})  # no series
+        self.assertRaises(StudyError, s.update,
+                          {"breaklines": [{"name": "b", "pts": [[1, 2], [3]]}]})  # short point
+        self.assertRaises(StudyError, s.update, {"gauges": "not a list"})
+
     def test_losses_settings_and_checks(self):
         s = self.study()
         self.assertRaises(StudyError, s.update, {"losses": {"method": "horton"}})
@@ -528,7 +554,7 @@ class StudyTests(unittest.TestCase):
         case = s.write_model()
         text = open(case).read()
         self.assertIn('name = "subfv"', text)
-        self.assertIn("r = 1.0", text)
+        self.assertIn("\nr = 1\n", text)                   # a whole number, not 1.0 (L2)
         sys.path.insert(0, engine.VENDOR)
         from boann.hydro.tomldeck import read_case
         lines, name, _backend, _notes = read_case(case)
@@ -545,7 +571,7 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(s2.subgrid_r, 5)
         self.assertAlmostEqual(s2.dem_cell, 2.0)
         text = open(s2.write_model()).read()
-        self.assertIn("r = 5.0", text)
+        self.assertIn("\nr = 5\n", text)                  # a whole number, not 5.0 (L2)
         g = raster.read_asc(os.path.join(s2.model, "dem.asc"))
         self.assertAlmostEqual(g.dx, 2.0, places=6)
         self.assertAlmostEqual(g.dx * s2.subgrid_r, s2.cell, places=6)
@@ -1165,6 +1191,29 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(b.startswith(b"\x89PNG"))
         self.assertEqual(self.req("GET", "/api/study/..%2Fetc")[0], 400)
 
+    def test_dem_upload_too_large_rejected(self):
+        # L7: an upload declaring more than the cap is refused up front, before any bytes are
+        # read, so a huge Content-Length can't fill the disk.
+        import socket
+        from boann_app import server
+        code, b, _ = self.req("POST", "/api/studies", {"name": "cap"})
+        sid = b["id"]
+        n = server.MAX_DEM_BYTES + 1
+        head = ("POST /api/study/{}/dem HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+                "Cookie: boann_app_{}={}\r\nX-Filename: big.tif\r\n"
+                "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n").format(
+                    sid, self.port, self.port, self.app.token, n)
+        sk = socket.create_connection(("127.0.0.1", self.port), timeout=15)
+        sk.sendall(head.encode() + b"x")             # only one body byte, never the declared n
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = sk.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        sk.close()
+        self.assertIn(b"400", resp.split(b"\r\n", 1)[0])
+
 
 class BundleTests(unittest.TestCase):
     """The double-click bundle builder verifies the downloaded Python against a pinned SHA-256 and
@@ -1255,12 +1304,80 @@ class CompilerProbeTests(unittest.TestCase):
                 sys.path.pop(0)
 
 
+class LowFindingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _results(self, mass_csv=None, points_csv=None):
+        s = Study(os.path.join(self.tmp, "s"))
+        rd = results.results_dir(s)
+        os.makedirs(rd, exist_ok=True)
+        if mass_csv is not None:
+            with open(os.path.join(rd, "run_mass.csv"), "w") as f:
+                f.write(mass_csv)
+        if points_csv is not None:
+            with open(os.path.join(rd, "run_points.csv"), "w") as f:
+                f.write(points_csv)
+        return s
+
+    def test_mass_drops_ragged_and_keeps_nonfinite_error(self):
+        # L5: a short/ragged row is skipped rather than raising; a non-finite error % survives
+        # (so the M4 "mass suspect" flag still fires on it).
+        s = self._results(mass_csv="time_s,wet_area_m2,volume_m3,cumulative_error_pct\n"
+                                   "0,10,100,0.1\n"
+                                   "3600,20\n"                 # ragged: dropped
+                                   "7200,30,300,nan\n")
+        m = results.mass(s)
+        self.assertEqual(len(m["time_h"]), 2)                 # the ragged row is gone
+        self.assertNotEqual(m["error_pct"], m["error_pct"])   # NaN preserved from the last row
+
+    def test_mass_renamed_column_returns_none(self):
+        # L5: a renamed time column yields no usable rows instead of a KeyError.
+        s = self._results(mass_csv="t,wet_area_m2,volume_m3\n0,10,100\n")
+        self.assertIsNone(results.mass(s))
+
+    def test_gauges_pads_ragged_rows(self):
+        # L5: a short gauge row is padded with NaN, not fed as a ragged array to numpy.
+        s = self._results(points_csv="time_s,g1_depth_m,g1_speed_ms\n"
+                                     "0,0.5,0.1\n"
+                                     "3600,0.6\n")             # missing the speed cell
+        g = results.gauges(s)
+        self.assertEqual(len(g["time_h"]), 2)
+        self.assertIn("g1", g["series"])
+        self.assertIsNone(g["series"]["g1"]["speed"][1])      # padded cell reads as None
+
+    def test_map_box_handles_zero_dimension_image(self):
+        # L6: a 0-dimension result image must not divide by zero.
+        from boann_app import pdf
+        p = pdf.Document().page()
+        self.assertEqual(report._map_box(p, np.zeros((0, 5, 3), np.uint8), 0, 0, 100, 80)[2:],
+                         (0, 0))
+        box = report._map_box(p, np.zeros((10, 20, 3), np.uint8), 0, 0, 100, 80)
+        self.assertTrue(box[2] > 0 and box[3] > 0)
+
+    def test_redirect_only_to_public_https(self):
+        # L9: redirects may go only to public HTTPS hosts, never a private/metadata IP, loopback
+        # or a scheme downgrade.
+        ok = basemap._redirect_ok
+        self.assertTrue(ok("https://elevation.nationalmap.gov/x"))
+        self.assertTrue(ok("https://8.8.8.8/x"))
+        for bad in ("http://elevation.nationalmap.gov/x",   # downgrade
+                    "https://169.254.169.254/latest/meta",  # cloud metadata
+                    "https://127.0.0.1/x", "https://10.0.0.5/x", "https://192.168.1.1/x",
+                    "file:///etc/passwd"):
+            self.assertFalse(ok(bad), bad)
+
+
 if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
-                 NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests):
+                 NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests,
+                 LowFindingsTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)
