@@ -1470,13 +1470,56 @@ class LowFindingsTests(unittest.TestCase):
             self.assertFalse(ok(bad), bad)
 
 
+class EnsembleResultsTests(unittest.TestCase):
+    """The ensemble highest-hazard-class layer reads as discrete H1-H6 (not a continuous depth
+    ramp), and record() tolerates a bad or differently-shaped ensemble.json."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.s = Study(os.path.join(self.tmp, "s"))
+        self.edir = os.path.join(results.results_dir(self.s), "ensemble")
+        os.makedirs(self.edir, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_hmax(self):
+        z = np.array([[0.0, 1.0, 3.0], [6.0, 0.0, 2.0]])      # 0 dry, 1-6 = H1-H6
+        g = raster.Grid(z, 600000.0, 5200000.0, 10.0, 26914, "metre", False)
+        raster.write_geotiff(os.path.join(self.edir, "ensemble_hazard_max.tif"), g)
+
+    def test_ens_hmax_is_categorical_not_a_depth_ramp(self):
+        self._write_hmax()
+        meta = [m for m in results.available(self.s) if m["key"] == "ens_hmax"][0]
+        self.assertEqual(meta["ramp"], "classes")
+        self.assertEqual((meta["min"], meta["max"]), (1, 6))
+        self.assertEqual([c["class"] for c in meta["classes"]],
+                         ["H1", "H2", "H3", "H4", "H5", "H6"])
+        self.assertTrue(results.layer_png(self.s, "ens_hmax").startswith(b"\x89PNG"))
+        # the bottom-left cell is class 6; it reads as an H-class string, not 6.0
+        self.assertEqual(results.value_at(self.s, 600005.0, 5200005.0)["ens_hmax"]["value"], "H6")
+        # a class-0 (dry) cell has no hazard class
+        self.assertIsNone(results.value_at(self.s, 600015.0, 5200005.0)["ens_hmax"]["value"])
+
+    def test_record_tolerates_bad_or_int_members(self):
+        ejson = os.path.join(self.edir, "ensemble.json")
+        with open(ejson, "w") as f:
+            f.write("{ not valid json")
+        self.assertEqual(results.record(self.s), {"ensemble": True})       # no crash
+        with open(ejson, "w") as f:
+            json.dump({"solver": "acc", "members": 7}, f)                  # a count
+        self.assertEqual(results.record(self.s)["members"], 7)
+        with open(ejson, "w") as f:
+            json.dump({"solver": "acc", "members": [1, 2, 3]}, f)          # a list
+        self.assertEqual(results.record(self.s)["members"], 3)
+
+
 if __name__ == "__main__":
     filt = sys.argv[1] if len(sys.argv) > 1 else ""
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
                  NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests,
-                 LowFindingsTests):
+                 LowFindingsTests, EnsembleResultsTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

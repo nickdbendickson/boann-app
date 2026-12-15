@@ -51,7 +51,7 @@ ENSEMBLE_LAYERS = (
     ("ensemble_peak_depth_p90.tif", "ens_p90", "Ensemble high (90th) peak depth", "m", "depth"),
     ("ensemble_peak_depth_max.tif", "ens_max", "Ensemble highest peak depth", "m", "depth"),
     ("ensemble_prob_0.3m.tif", "ens_prob", "Share of runs reaching 0.3 m", "1", "depth"),
-    ("ensemble_hazard_max.tif", "ens_hmax", "Ensemble highest hazard class", "H1-H6", "depth"),
+    ("ensemble_hazard_max.tif", "ens_hmax", "Ensemble highest hazard class", "H1-H6", "classes"),
 )
 
 
@@ -102,6 +102,19 @@ def hazard_png(study):
     if r is None:
         raise KeyError("hclass")
     cls, _step = raster.decimate(r[1], 1600)
+    rgba = np.zeros(cls.shape + (4,), dtype=np.uint8)
+    for k, _d, _v, _p, col, _t in HAZARD:
+        rgba[cls == k] = col + (215,)
+    return raster.png_bytes(rgba)
+
+
+def ens_hazard_png(study):
+    """The ensemble's highest-hazard-class map, painted with the categorical ARR 2019 class
+    colours like the single-run hazard map, not a continuous depth ramp. The GeoTIFF holds the
+    class per cell (0 dry, 1-6 = H1-H6)."""
+    edir = os.path.join(results_dir(study), "ensemble")
+    g = read_grid(edir, "ensemble_hazard_max.tif")
+    cls, _step = raster.decimate(np.nan_to_num(g.z).round().astype(np.uint8), 1600)
     rgba = np.zeros(cls.shape + (4,), dtype=np.uint8)
     for k, _d, _v, _p, col, _t in HAZARD:
         rgba[cls == k] = col + (215,)
@@ -184,6 +197,14 @@ def available(study):
         if not os.path.isfile(p):
             continue
         g = read_grid(edir, fname)
+        if key == "ens_hmax":                       # a class grid (0 dry, 1-6), not a depth field
+            cls = np.nan_to_num(g.z)
+            out.append({"key": key, "title": title, "units": units, "ramp": "classes",
+                        "min": 1, "max": 6, "peak": float(cls.max()) if cls.size else 0.0,
+                        "bounds": list(g.bounds),
+                        "classes": [{"class": "H{}".format(c), "colour": "#%02x%02x%02x" % col,
+                                     "meaning": t} for c, _d, _v, _p, col, t in HAZARD]})
+            continue
         v = g.z
         vals = v[np.isfinite(v)]
         if key != "ens_prob":
@@ -206,6 +227,8 @@ def layer_png(study, key):
     ens = dict((k, (f, ramp)) for f, k, _t, _u, ramp in ENSEMBLE_LAYERS)
     if key == "hclass":
         return hazard_png(study)
+    if key == "ens_hmax":
+        return ens_hazard_png(study)
     if key in ens:
         fname, ramp = ens[key]
         edir = os.path.join(results_dir(study), "ensemble")
@@ -248,8 +271,13 @@ def value_at(study, x, y):
     for fname, key, title, units, _r in ENSEMBLE_LAYERS:
         if os.path.isfile(os.path.join(edir, fname)):
             v = read_grid(edir, fname).value_at(x, y)
-            out[key] = {"title": title, "units": units,
-                        "value": None if v is None or not np.isfinite(v) else round(float(v), 3)}
+            if key == "ens_hmax":                   # report the hazard class, not a bare number
+                c = 0 if v is None or not np.isfinite(v) else int(round(float(v)))
+                out[key] = {"title": title, "units": units,
+                            "value": "H{}".format(c) if 1 <= c <= 6 else None}
+            else:
+                out[key] = {"title": title, "units": units,
+                            "value": None if v is None or not np.isfinite(v) else round(float(v), 3)}
     if not dry and "speed" in out and out["speed"]["value"] is not None:
         dv = out.get("hazard", {}).get("value")
         c = int(hazard_classes(np.array([depth]), np.array([out["speed"]["value"]]),
@@ -342,10 +370,17 @@ def record(study):
     ens = os.path.join(results_dir(study), "ensemble", "ensemble.json")
     if not os.path.isfile(p):
         if os.path.isfile(ens):
-            with open(ens, encoding="utf-8") as f:
-                r = json.load(f)
-            return {"solver": r.get("solver"), "members": len(r.get("members") or []),
-                    "ensemble": True}
+            try:
+                with open(ens, encoding="utf-8") as f:
+                    r = json.load(f)
+            except (ValueError, OSError):           # truncated or unreadable: still an ensemble
+                return {"ensemble": True}
+            if not isinstance(r, dict):
+                return {"ensemble": True}
+            m = r.get("members")                    # a count (int) or the member list
+            n = (m if isinstance(m, int) and not isinstance(m, bool)
+                 else len(m) if isinstance(m, (list, tuple)) else None)
+            return {"solver": r.get("solver"), "members": n, "ensemble": True}
         return None
     with open(p, encoding="utf-8") as f:
         r = json.load(f)
