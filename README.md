@@ -53,9 +53,9 @@ GPU (Metal).
    | Final | `fv` (FV1, shock-capturing) | 4 m |
 
    Run length and Manning's n are on this step too. *Advanced* holds the cell size, the solver
-   (acc, fv, nit, subfv, fv2, dg2) and the edges water leaves by. **subfv** is sub-grid finite
-   volume: the app writes the DEM Boann reads as the fine grid and a `subgrid` factor from 1 to
-   8 so the solver cells match the cell size. Rain and losses do not run on subfv. Screen,
+   (acc, fv, nit, subfv, fv2, dg2) and the edges water leaves by. **subfv** and **nit** write the
+   DEM Boann reads as the fine grid and a `subgrid` factor (1 to 8 for subfv, 1 to 16 for nit)
+   so the solver cells match the cell size. Rain and losses do not run on subfv. Screen,
    Everyday and Final stay acc, acc and fv.
 
    **Grid**: *uniform* (every cell the same size) or *quadtree*: cells grow to 2, 4 or 8 times
@@ -65,6 +65,9 @@ GPU (Metal).
    Losses run on it too, except ponded water soaking in. Weirs, roads, gates and pumps need
    the uniform grid.
    *Preview grid* runs `boann mesh` and colours the bigger cells on the map with the cell count.
+   *Edit cells on the map* cycles a tile through the finest size, 2x, 4x and 8x. Preview grid
+   rebuilds from the ground and clears that edit. Boann still refines inflows, channels, gauges
+   and neighbours, and keeps cells that differ by at most one level.
 
    **Find watershed**: click the outlet on the stream and the app traces what drains to it
    (priority-flood on the DEM, thinned to a million cells), shows it on the map, and can fit the
@@ -101,10 +104,11 @@ GPU (Metal).
 5. **Gauges**: click points to get depth and speed over time.
 6. **Check and run**: the checks below run first, and the Run button stays off while anything
    is marked red. During the run you see progress, time left, the wet area as it grows, the log
-   and a Cancel button.
+   and a Cancel button. **Ensemble** (optional) runs every combination of Manning's n factors
+   and inflow factors, up to 24 runs, then maps the spread.
 7. **Results**: peak depth, peak speed, depth x velocity, **hazard class** (H1-H6 from
    Australian Rainfall and Runoff 2019, using peak depth, speed and depth x speed; also written
-   as `run_hazard_class.tif`), arrival time and peak water surface on the map, in metres or feet. Click the map to read the values at a point. You also get the volume check,
+   as `run_hazard_class.tif`), arrival time and peak water surface on the map, in metres or feet. Click the map to read the values at a point. An ensemble instead shows the median, low and high peak depth, the highest peak and the share of runs reaching 0.3 m. You also get the volume check,
    gauge charts, the run record, every output file (GeoTIFF, GeoJSON, CSV) to download, and a
    **three-page PDF report**: inputs, peak-depth, arrival and hazard-class maps, results,
    gauges, wet area over time, hazard areas, the notes the app made (inverts taken from the DEM
@@ -188,8 +192,10 @@ publish the bundles under an open licence before then.
 run `tools/strip_dg2.py` on the build's copy of Boann (never on `vendor/boann`): the DG2 engine,
 its Metal and C++ kernels and any prebuilt DG2 library are removed, Boann's package import of
 DG2 is made optional, and `NO_DG2.txt` says why. The app sees DG2 is missing, drops it from the
-solver list and refuses it in a study. Builds from a `v*` tag, and hand runs with "public"
-ticked, use `--no-dg2`; pull-request builds keep DG2 so it stays tested.
+solver list and refuses it in a study. Builds from a `v*` tag, hand runs with "public"
+ticked, and every pull-request build use `--no-dg2` (a fork pull request's artifact can be
+downloaded, so it must not carry DG2). The unit tests still run the DG2 solver. A hand run
+with "public" left unticked can still build a bundle that includes it.
 
 **Downloads.** Only the area's coordinates go to the USGS 3DEP and MRLC services (both public
 US government data), and only when you press Download, Find classes or Run with land cover on.
@@ -197,7 +203,7 @@ US government data), and only when you press Download, Find classes or Run with 
 ## The bundles
 
 `.github/workflows/bundle.yml` builds four bundles: Windows x64, Mac Apple silicon, Mac Intel
-and Linux x64. Each one holds
+and Linux x64. A `v*` tag also attaches those zips to a GitHub Release. Each one holds
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone) CPython 3.12,
 numpy, the app, and Boann with its CPU kernels prebuilt (OpenMP plus a one-core fallback). On
 Windows the kernels are built with MinGW `-static`. On a Mac, Metal does the work and the CPU
@@ -252,8 +258,12 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 ## Not yet (planned)
 
-- Editing the quadtree block map by hand. Ponded water soaking in (run-on) does not run on the quadtree. NIT still uses Boann's default sub-grid factor on the model DEM; the app writes a fine DEM and a factor only for subfv.
-- An ensembles UI and a signed Windows installer.
+- Ponded water soaking in (run-on) on the quadtree. Boann's quadtree acc and fv solvers still
+  refuse it: a coarse cell holds one water level, so the app stops that combination. Use the
+  uniform grid for run-on.
+- A signed Windows installer. The Windows bundle is unsigned, and SmartScreen asks once.
+- A sign-off of the DG2 work since the clean-room check at Boann 13.1.0. Public builds leave
+  DG2 out until then. Mac signing needs the six `MACOS_*` Actions secrets listed above.
 
 ## License
 

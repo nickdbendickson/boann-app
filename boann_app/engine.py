@@ -170,12 +170,17 @@ def info():
 
 
 PROGRESS = re.compile(r"t = ([0-9.]+) h of ([0-9.]+) h")
+MEMBER = re.compile(r"member (\d+)/(\d+)")
 
 
 class Run(object):
-    """One Boann run in a child process: its log, progress and outcome."""
+    """One Boann run in a child process: its log, progress and outcome.
 
-    def __init__(self, case, solver, cells, on_done=None):
+    ensemble is the study's ensemble setting ({on, nscale, qscale}) or None. When it asks for
+    more than one run, Boann's `ensemble` command runs every combination and writes the spread
+    under results/ensemble/."""
+
+    def __init__(self, case, solver, cells, on_done=None, ensemble=None):
         self.case = case
         self.folder = os.path.dirname(case)
         self.solver = solver
@@ -183,6 +188,8 @@ class Run(object):
         self.log = []
         self.t_h = 0.0
         self.sim_h = None
+        self.members_done = None
+        self.members_total = None
         self.state = "starting"
         self.started = time.time()
         self.ended = None
@@ -192,12 +199,20 @@ class Run(object):
         stats_json = os.path.join(self.folder, "results", "app_stats.json")
         os.makedirs(os.path.dirname(stats_json), exist_ok=True)
         self.stats_json = stats_json
+        from .study import ensemble_vary
+        vary = ensemble_vary(ensemble)
+        if vary:
+            cmd = boann_cmd("ensemble", case, "--out",
+                            os.path.join(self.folder, "results", "ensemble"))
+            for key, vals in vary:
+                cmd += ["--vary", "{}={}".format(key, ",".join("{:g}".format(v) for v in vals))]
+        else:
+            cmd = boann_cmd("run", case, "--progress", "--stats-json", stats_json)
         kw = {}
         if os.name == "nt":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(
-            boann_cmd("run", case, "--progress", "--stats-json", stats_json),
-            cwd=self.folder, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cmd, cwd=self.folder, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         self.state = "running"
         self._t = threading.Thread(target=self._read, daemon=True)
@@ -211,6 +226,10 @@ class Run(object):
                 if m:
                     self.t_h, self.sim_h = float(m.group(1)), float(m.group(2))
                     continue
+                m = MEMBER.search(line)
+                if m:
+                    self.members_done = int(m.group(1))
+                    self.members_total = int(m.group(2))
                 self.log.append(line)
                 if len(self.log) > 400:
                     del self.log[:100]
@@ -254,6 +273,7 @@ class Run(object):
     def status(self):
         mass = read_mass_tail(os.path.join(self.folder, "results", "run.mass"))
         return {"state": self.state, "t_h": self.t_h, "sim_h": self.sim_h,
+                "members_done": self.members_done, "members_total": self.members_total,
                 "elapsed_s": (self.ended or time.time()) - self.started,
                 "log": self.log[-40:], "error": self.error, "mass": mass,
                 "stats": _small(self.stats)}

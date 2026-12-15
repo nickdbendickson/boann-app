@@ -28,6 +28,11 @@ study.json
     [[lift m, m3/s], ...]. A road may name a culvert (culvert),
     mesh ("uniform", or "quadtree": bigger cells where the ground is flat; fv and acc), mesh_tol
     (m: a bigger cell is used where the ground under it varies less than this),
+    mesh_levels (None, or the hand-edited block map {dx, xll, yll, sizes}: cell size in metres
+    per tile, written as mesh_levels.asc and run as [mesh] levels; not sent by the page, the
+    blocks API writes it, and a change to the grid clears it),
+    ensemble (None, or {on, nscale, qscale}: several runs, every combination of the Manning's n
+    factors and the inflow factors, mapped as a spread),
     losses (None = all rain runs off; Boann 11.2.0 / 13.3.0) {method (scs | greenampt | none),
     cn, cn_landcover (true = curve numbers from NLCD land cover and the soil group hsg A-D),
     texture (Green-Ampt: one of TEXTURES), saturation (0-1, the soil's wetness at the start),
@@ -74,7 +79,7 @@ DEFAULTS = {"name": "New study", "dem": None, "area": None, "preset": "everyday"
             "rain": None, "gauges": [], "z_units": "auto", "landcover": False, "n_table": {},
             "watershed": None, "culverts": [], "bridges": [], "dem_source": None,
             "breaklines": [], "structures": [], "mesh": "uniform", "mesh_tol": 0.10,
-            "mesh_preview": None, "report_basemap": "topo", "losses": None}
+            "mesh_preview": None, "report_basemap": "topo", "losses": None, "ensemble": None}
 # a change to any of these makes the last grid preview stale
 MESH_INPUTS = ("dem", "area", "preset", "cell", "mesh", "mesh_tol", "breaklines", "inflows",
                "culverts", "bridges", "gauges", "z_units")
@@ -114,9 +119,11 @@ QUADTREE_STRUCTURE_SOLVERS = ()
 # engine_subfv.MAX_R: the kernel's per-cell scratch is r*r and stops above 8.
 # (tomldeck allows 1..16 because NIT does; this app never writes that for subfv.)
 SUBFV_MAX_R = 8
-# engine_nit.DEFAULT_R. The app does not write a subgrid factor for NIT, so Boann coarsens
-# the model DEM by this. Culverts, pumps and lines are placed on those coarse cells.
-NIT_SUBGRID_R = 4
+# engine_nit.MAX_R. Boann's own default is 4, which would coarsen the model DEM again; the app
+# writes the factor (1 to 16) so the solver cells are the cell size asked for.
+NIT_MAX_R = 16
+ENSEMBLE_MAX = 24                            # combinations, so one click cannot start a hundred runs
+BLOCK_RATIOS = (1, 2, 4, 8)                  # tile cell size over the finest, as the quadtree builds
 MESH_TOLS = (0.10, 0.25, 0.50)               # the choices the app offers (m)
 
 
@@ -135,6 +142,80 @@ class StudyError(ValueError):
 def safe_name(s, fallback="p"):
     s = re.sub(r"[^A-Za-z0-9_-]+", "_", str(s or "")).strip("_")
     return s[:40] or fallback
+
+
+def _factors(v, label):
+    """A list of positive factors from a list or a '0.8, 1, 1.2' string. Empty means 'do not vary'."""
+    if v in (None, "", []):
+        return []
+    if isinstance(v, str):
+        parts = [p for p in re.split(r"[,;\s]+", v.strip()) if p]
+    elif isinstance(v, (list, tuple)):
+        parts = list(v)
+    else:
+        raise StudyError("{} should be a list of numbers".format(label))
+    if len(parts) > 8:
+        raise StudyError("{}: at most 8 values".format(label))
+    out = []
+    for p in parts:
+        n = _number(p, label)
+        if not n > 0:
+            raise StudyError("{} must be above 0".format(label))
+        out.append(round(float(n), 6))
+    return out
+
+
+def _ensemble(v):
+    """None, or {on, nscale, qscale}. At least one factor list has two or more values, and the
+    combinations stay within ENSEMBLE_MAX."""
+    if not v:
+        return None
+    if not isinstance(v, dict):
+        raise StudyError("bad ensemble")
+    if not v.get("on"):
+        return None
+    nscale = _factors(v.get("nscale"), "Manning's n factors")
+    qscale = _factors(v.get("qscale"), "inflow factors")
+    n = ensemble_count({"on": True, "nscale": nscale, "qscale": qscale})
+    if n < 2:
+        raise StudyError("an ensemble needs at least two Manning's n factors or two inflow factors")
+    if n > ENSEMBLE_MAX:
+        raise StudyError("an ensemble of {} runs is more than {}; use fewer factors".format(
+            n, ENSEMBLE_MAX))
+    return {"on": True, "nscale": nscale, "qscale": qscale}
+
+
+def ensemble_vary(ensemble):
+    """[(key, [values])] for `boann ensemble --vary`, only lists with two or more values."""
+    if not ensemble or not ensemble.get("on"):
+        return []
+    out = []
+    for key in ("nscale", "qscale"):
+        vals = list(ensemble.get(key) or [])
+        if len(vals) >= 2:
+            out.append((key, vals))
+    return out
+
+
+def ensemble_count(ensemble):
+    vary = ensemble_vary(ensemble)
+    if not vary:
+        return 0
+    n = 1
+    for _key, vals in vary:
+        n *= len(vals)
+    return n
+
+
+def _levels_grid(stored):
+    if not isinstance(stored, dict) or not stored.get("sizes"):
+        raise StudyError("the saved block map is empty")
+    try:
+        z = np.array([[np.nan if v is None else float(v) for v in row] for row in stored["sizes"]],
+                     dtype=np.float64)
+        return raster.Grid(z, float(stored["xll"]), float(stored["yll"]), float(stored["dx"]))
+    except (TypeError, ValueError, KeyError) as e:
+        raise StudyError("the saved block map cannot be read ({})".format(e))
 
 
 def _unique(name, seen, what):
@@ -203,6 +284,7 @@ class Study(object):
                 raise StudyError("unknown setting {!r}".format(k))
             if k in MESH_INPUTS and v != c.get(k):
                 c["mesh_preview"] = None
+                c["mesh_levels"] = None          # a hand-edited block map was for the old grid
             c[k] = v
         if c["preset"] not in PRESETS:
             raise StudyError("preset must be one of {}".format(", ".join(PRESETS)))
@@ -344,6 +426,7 @@ class Study(object):
         c["name"] = str(c["name"] or "Study")[:120]
         if c["z_units"] not in ("auto", "m", "ft"):
             raise StudyError("height units must be auto, m or ft")
+        c["ensemble"] = _ensemble(c.get("ensemble"))
         self.cfg = c
 
     @property
@@ -373,14 +456,14 @@ class Study(object):
 
     @property
     def subgrid_r(self):
-        """Sub-grid factor written for subfv, or None for every other solver.
+        """Sub-grid factor written for subfv and nit, or None for every other solver.
 
-        The deck DEM is the fine grid and `subgrid r` (1 to 8) makes each solver cell r by r
-        fine cells. r is the whole number that puts the solver cells on `cell`, and is written
-        explicitly so Boann does not apply its default of 4. NIT is left as it is: the app
-        still writes NIT the model DEM with no factor, and Boann's own default applies."""
-        if self.solver != "subfv":
+        The deck DEM is the fine grid and `subgrid r` makes each solver cell r by r fine
+        cells. r is the whole number that puts the solver cells on `cell`, written even when
+        it is 1 so Boann does not apply its default of 4. subfv stops above 8; NIT allows 16."""
+        if self.solver not in ("subfv", "nit"):
             return None
+        cap = SUBFV_MAX_R if self.solver == "subfv" else NIT_MAX_R
         if not self.cfg.get("dem"):
             return 1
         fine = self.area_dem().dx * self.k
@@ -388,11 +471,11 @@ class Study(object):
         if fine <= 0:
             return 1
         r = int(want / fine + 0.5)
-        return min(SUBFV_MAX_R, max(1, r))
+        return min(cap, max(1, r))
 
     @property
     def dem_cell(self):
-        """Cell size (m) of the DEM written for Boann. Sub-grid FV writes a fine DEM of
+        """Cell size (m) of the DEM written for Boann. Sub-grid FV and NIT write a fine DEM of
         cell / r; every other solver writes the solver cell."""
         r = self.subgrid_r
         if not r:
@@ -403,10 +486,8 @@ class Study(object):
     def placement_r(self):
         """How many written-DEM cells Boann groups into one solver cell when it places
         culverts, pumps and lines. None for solvers that place them on the written DEM."""
-        if self.solver == "subfv":
+        if self.solver in ("subfv", "nit"):
             return self.subgrid_r or 1
-        if self.solver == "nit":
-            return NIT_SUBGRID_R
         return None
 
     def _placed(self):
@@ -535,8 +616,8 @@ class Study(object):
 
     def model_dem_native(self):
         """The model's cells in the DEM's own units (before a feet DEM is put in metres).
-        Sub-grid FV resamples to the fine cell (solver cell / r); anything else, to the
-        solver cell, as before."""
+        Sub-grid FV and NIT resample to the fine cell (solver cell / r); anything else, to the
+        solver cell."""
         return raster.resample(self.area_dem(), self.dem_cell / self.k)
 
     def model_dem(self):
@@ -834,7 +915,8 @@ class Study(object):
         for name in ("dem.asc", "run.bci", "run.bdy", "storm.rain", "points.csv", "case.toml",
                      "n.asc", "culverts.txt", "bridges.txt", "app_notes.json", "melt.rain",
                      "lc.asc", "hsg.asc", "cn.asc", "tex.asc", "ga_ks.asc", "ga_psi.asc",
-                     "ga_dtheta.asc", "breaklines.geojson", "crest_dem.asc", "works.geojson"):
+                     "ga_dtheta.asc", "breaklines.geojson", "crest_dem.asc", "works.geojson",
+                     "mesh_levels.asc"):
             p = os.path.join(self.model, name)
             if os.path.exists(p):
                 os.remove(p)
@@ -886,9 +968,9 @@ class Study(object):
             output["pointfile"] = "points.csv"
             output["sampleint"] = max(30.0, min(600.0, sim_s / 500.0))
         domain = {"dem": "dem.asc", "roughness": self.cfg["roughness"]}
-        if self.solver == "subfv":
+        if self.solver in ("subfv", "nit"):
             # [domain] r is the deck word "subgrid" (tomldeck). Written even when it is 1, so
-            # subfv does not fall back to its default of 4 and coarsen the grid again.
+            # the solver does not fall back to its default of 4 and coarsen the grid again.
             domain["r"] = int(self.subgrid_r or 1)
         notes = []
         if self.cfg.get("landcover"):
@@ -923,13 +1005,20 @@ class Study(object):
         if self.quadtree:
             mesh = {"kind": "quadtree", "tol": self.cfg["mesh_tol"], "refine_channels": True,
                     "block_map": "results/run_blocks"}
-            notes.append("quadtree grid: cells up to {:g} m where the ground varies less than "
-                         "{:g} m; channels, breaklines, inflows and culverts kept at {:g} m"
-                         .format(8 * g.dx, self.cfg["mesh_tol"], g.dx))
+            edited = self.write_block_edit()
+            if edited:
+                mesh["levels"] = edited
+                notes.append("quadtree block map edited by hand ({}); Boann still keeps inflows, "
+                             "channels, gauges and the 2:1 rule at the fine cell".format(edited))
+            else:
+                notes.append("quadtree grid: cells up to {:g} m where the ground varies less than "
+                             "{:g} m; channels, breaklines, inflows and culverts kept at {:g} m"
+                             .format(8 * g.dx, self.cfg["mesh_tol"], g.dx))
         losses_table = self._write_losses(g, notes)
-        if self.solver == "subfv":
-            notes.append("sub-grid FV: fine DEM {:g} m, solver cells {:g} m (subgrid {})".format(
-                g.dx, self.cell, int(self.subgrid_r or 1)))
+        if self.subgrid_r:
+            word = "sub-grid FV" if self.solver == "subfv" else "NIT"
+            notes.append("{}: fine DEM {:g} m, solver cells {:g} m (subgrid {})".format(
+                word, g.dx, self.cell, int(self.subgrid_r)))
         with open(os.path.join(self.model, "app_notes.json"), "w", encoding="utf-8") as f:
             json.dump(notes, f, indent=1)
         if g.epsg and k == 1.0:
@@ -965,6 +1054,77 @@ class Study(object):
             f.write("\n".join(lines))
         return case
 
+    def write_block_edit(self):
+        """model/mesh_levels.asc from a hand-edited block map, or None when the rules build it."""
+        stored = self.cfg.get("mesh_levels")
+        if not stored:
+            return None
+        g = _levels_grid(stored)
+        raster.write_asc(os.path.join(self.model, "mesh_levels.asc"), g)
+        return "mesh_levels.asc"
+
+    def edit_block(self, row, col):
+        """Cycle one tile of the block map: finest, 2x, 4x, 8x, then finest again."""
+        g = self._block_grid()
+        row, col = int(row), int(col)
+        if row < 0 or col < 0 or row >= g.ny or col >= g.nx:
+            raise StudyError("that tile is outside the block map")
+        if not np.isfinite(g.z[row, col]):
+            raise StudyError("that tile has no cell size")
+        stored = self.cfg.get("mesh_levels") or {}
+        fin = g.z[np.isfinite(g.z)]
+        # the finest size is fixed when the map is first edited: later clicks must still be
+        # able to return a tile to it after every tile has been coarsened
+        finest = float(stored["finest"]) if stored.get("finest") else (
+            float(fin.min()) if fin.size else 0.0)
+        if finest <= 0:
+            raise StudyError("the block map has no cell size")
+        ratio = int(round(float(g.z[row, col]) / finest))
+        nxt = BLOCK_RATIOS[(BLOCK_RATIOS.index(ratio) + 1) % len(BLOCK_RATIOS)] \
+            if ratio in BLOCK_RATIOS else BLOCK_RATIOS[0]
+        g.z[row, col] = finest * nxt
+        self._store_blocks(g, finest)
+        return {"row": row, "col": col, "cell_m": float(g.z[row, col]), "finest_m": finest}
+
+    def clear_blocks(self):
+        """Drop a hand edit. The next Preview grid rebuilds the map from the ground."""
+        self.cfg["mesh_levels"] = None
+        prev = self.cfg.get("mesh_preview")
+        if isinstance(prev, dict):
+            prev["hand"] = False
+            prev.pop("hand_counts", None)
+        self.save()
+
+    def _block_grid(self):
+        stored = self.cfg.get("mesh_levels")
+        if stored:
+            return _levels_grid(stored)
+        p = os.path.join(self.model, "results", "run_blocks.asc")
+        if not os.path.isfile(p):
+            raise StudyError("preview the quadtree first, then click a tile")
+        return raster.read_asc(p)
+
+    def _store_blocks(self, g, finest):
+        sizes = []
+        for i in range(g.ny):
+            sizes.append([None if not np.isfinite(v) else round(float(v), 3) for v in g.z[i]])
+        self.cfg["mesh_levels"] = {"dx": g.dx, "xll": g.xll, "yll": g.yll,
+                                   "finest": round(float(finest), 3), "sizes": sizes}
+        prev = self.cfg.get("mesh_preview")
+        if not isinstance(prev, dict):
+            prev = {}
+            self.cfg["mesh_preview"] = prev
+        prev["hand"] = True
+        counts = {}
+        for v in g.z[np.isfinite(g.z)]:
+            key = "{:g} m".format(float(v))
+            counts[key] = counts.get(key, 0) + 1
+        prev["hand_counts"] = counts
+        p = os.path.join(self.model, "results", "run_blocks.asc")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        raster.write_asc(p, g)
+        self.save()
+
     def reframe_results(self):
         """After a run of a feet DEM: every output's coordinates back on the DEM's grid (values
         stay metres). Writes results/app_reframed.json so it is done once."""
@@ -979,11 +1139,19 @@ class Study(object):
         if k == 1.0 or os.path.exists(mark):
             return
         done = []
+        files = []
         for n in sorted(os.listdir(res)):
             q = os.path.join(res, n)
-            if not os.path.isfile(q) or n.startswith("app_"):
-                continue
-            low = n.lower()
+            if os.path.isfile(q) and not n.startswith("app_"):
+                files.append((n, q))
+        ens = os.path.join(res, "ensemble")
+        if os.path.isdir(ens):
+            for n in sorted(os.listdir(ens)):
+                q = os.path.join(ens, n)
+                if os.path.isfile(q) and n.lower().endswith((".tif", ".tiff", ".asc", ".geojson")):
+                    files.append(("ensemble/" + n, q))
+        for n, q in files:
+            low = os.path.basename(n).lower()
             if low.endswith((".tif", ".tiff")):
                 raster.patch_geotiff_frame(q, k)
                 if frame.get("epsg"):                    # the DEM's crs on the feet grid

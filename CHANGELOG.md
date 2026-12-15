@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
+
+- NIT writes a fine DEM and a sub-grid factor, the same way sub-grid FV does, so the solver
+  cells are the cell size asked for. Boann's own default of 4 is no longer left to coarsen
+  the grid a second time. The factor is 1 to 16 (sub-grid FV stays 1 to 8).
+- Ensembles: on Check and run (and in the QGIS dock), Manning's n factors and inflow factors
+  run as every combination, up to 24. The maps are the median, 10th and 90th percentile peak
+  depth, the highest peak, and the share of runs reaching 0.3 m.
+- The quadtree block map can be edited on the map: click a tile to cycle finest, 2x, 4x, 8x.
+  Preview grid rebuilds from the ground. Boann still refines inflows, channels, gauges and
+  neighbours, and keeps the 2:1 rule.
+- A `v*` tag build attaches the four bundles to a GitHub Release. The tests workflow cancels
+  a run that a newer push replaces, lints with ruff on Linux, walks the page in headless
+  Chromium, and checks the USGS downloads on a weekly schedule.
+- Security hardening from the audit (GeoTIFF reader, bundle download checks, DG2 strip
+  self-check, upload cap, and the low findings), and the proprietary / GPL-3.0 license
+  notices. Pull-request bundle and plugin artifacts leave DG2 out; the unit tests still run it.
+- actions/checkout is pinned at v7.0.1.
 
 - BOANN.lock re-pinned to boann 334e553: the boann repo's history was rewritten
   (commit authors scrubbed), so every commit hash changed. The vendored files are the

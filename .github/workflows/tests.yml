@@ -3,10 +3,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Monday: the USGS 3DEP, NLCD and basemap checks, which the push runs skip
+    - cron: "17 7 * * 1"
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tests:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -19,9 +27,38 @@ jobs:
             python: "3.9"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: pip install numpy
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: |
+          pip install ruff==0.9.10
+          ruff check boann_app tests tools qgis_plugin
       - run: python tests/run_tests.py
+  ui:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install numpy playwright
+      - run: playwright install --with-deps chromium
+      - run: python tests/ui_test.py
+  net:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - name: Downloads and basemap
+        run: BOANN_APP_NET=1 python tests/run_tests.py
+        env:
+          BOANN_APP_NET: "1"

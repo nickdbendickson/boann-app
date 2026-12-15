@@ -111,7 +111,8 @@ class App(object):
             s.clear_results()
             case = s.write_model()
             self.runs[sid] = engine.Run(case, s.engine_solver, summary.get("cells"),
-                                        on_done=lambda: _finish(s))
+                                        on_done=lambda: _finish(s),
+                                        ensemble=s.cfg.get("ensemble"))
             return self.runs[sid].status()
 
 
@@ -308,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
         if what == "mesh" and method == "POST":
             if not s.quadtree:
                 raise StudyError("set the grid to quadtree first")
+            with s.lock:
+                s.cfg["mesh_levels"] = None       # preview rebuilds from the ground
+                s.save()
             case = s.write_model()
             try:
                 st = engine.mesh_preview(case)
@@ -322,6 +326,19 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 s.cfg["mesh_preview"] = st
                 s.save()
+            return self._send(200, a.study_json(sid))
+        if what == "blocks" and method == "POST":
+            if not s.quadtree:
+                raise StudyError("set the grid to quadtree first")
+            b = self._body_json()
+            if b.get("clear"):
+                s.clear_blocks()
+            else:
+                try:
+                    row, col = int(b["row"]), int(b["col"])
+                except (KeyError, TypeError, ValueError):
+                    raise StudyError("give the tile's row and column")
+                s.edit_block(row, col)
             return self._send(200, a.study_json(sid))
         if what == "blocks.png":
             p = os.path.join(s.model, "results", "run_blocks.asc")
@@ -396,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, results.value_at(s, float(q["x"]), float(q["y"])))
         if what == "file" and len(rest) == 2 and FILE.match(rest[1]):
             p = os.path.join(results.results_dir(s), rest[1])
+            if not os.path.isfile(p):
+                p = os.path.join(results.results_dir(s), "ensemble", rest[1])
             if not os.path.isfile(p):
                 raise LookupError("no such file")
             with open(p, "rb") as f:

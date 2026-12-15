@@ -112,7 +112,8 @@
             </div>
             <div id="meshBox" hidden>
               <p class="muted small">The quadtree runs acc and fv, including culverts, bridges and breaklines. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid. Weirs, roads, gates and pumps need the uniform grid. Losses run on the quadtree too, except ponded water soaking in.</p>
-              <div class="row"><button id="meshPreview" class="small">Preview grid</button><label class="inline small"><input type="checkbox" id="meshShow" checked> Show on the map</label></div>
+              <div class="row"><button id="meshPreview" class="small">Preview grid</button><button id="meshEdit" class="small">Edit cells on the map</button><label class="inline small"><input type="checkbox" id="meshShow" checked> Show on the map</label></div>
+              <p id="meshEditNote" class="muted small" hidden>Click a tile to cycle its size: finest, then 2x, 4x and 8x. Preview grid rebuilds the map from the ground and clears the edit. Boann still refines inflows, channels, gauges and neighbours when it runs.</p>
               <div id="meshInfo" class="info"></div>
             </div>
             <details>
@@ -232,6 +233,15 @@
           <!-- run -->
           <div class="step" data-step="run">
             <h3>Check and run</h3>
+            <h4>Ensemble</h4>
+            <label class="inline"><input type="checkbox" id="ensOn"> Run several times and map the spread</label>
+            <div id="ensBox" hidden>
+              <div class="grid2">
+                <label>Manning's n factors<input id="ensN" placeholder="0.8, 1, 1.2"></label>
+                <label>Inflow factors<input id="ensQ" placeholder="0.75, 1, 1.25"></label>
+              </div>
+              <p class="muted small">Each combination is one run, up to 24. The maps are the median peak depth, the 10th and 90th percentile, and the share of runs reaching 0.3 m. A single run's gauges and volume check are not produced.</p>
+            </div>
             <button id="recheck">Check again</button>
             <ul id="findings" class="findings"></ul>
             <div class="row"><button id="runBtn" class="primary">Run</button><button id="cancelBtn" hidden>Cancel</button><a id="caseLink" class="small" target="_blank">View the Boann case file</a></div>

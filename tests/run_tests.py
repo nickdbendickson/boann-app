@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from boann_app import basemap, checks, engine, fetch, raster, report, results, watershed  # noqa: E402
-from boann_app.study import Study, StudyError, breach_series, rain_depth_m  # noqa: E402
+from boann_app.study import Study, StudyError, breach_series, ensemble_count, rain_depth_m  # noqa: E402
 
 DATA = os.path.join(HERE, "data")
 
@@ -591,6 +591,56 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(any(lv == "warn" and "factor" in t for lv, t in f), f)
         self.assertFalse(checks.blocking(f), f)
 
+    def test_nit_writes_fine_dem_and_factor(self):
+        """NIT writes [domain] r too, so Boann does not apply its default of 4 on top of the
+        cell size. On a 1 m DEM a 10 m solver cell is factor 10 (NIT allows 16; subfv caps at 8)."""
+        s = self.study(solver="nit")
+        self.assertEqual(s.subgrid_r, 1)
+        text = open(s.write_model()).read()
+        self.assertIn("\nr = 1\n", text)
+        notes = json.load(open(os.path.join(s.model, "app_notes.json")))
+        self.assertTrue(any(n.startswith("NIT:") for n in notes), notes)
+        z = np.full((30, 30), 100.0)
+        p = os.path.join(self.tmp, "nit1.asc")
+        raster.write_asc(p, raster.Grid(z, 500000.0, 5000000.0, 1.0, 26914, "m", False))
+        s3 = Study(os.path.join(self.tmp, "nitcap"))
+        s3.update({"dem": p, "hours": 1.0, "solver": "nit", "cell": 10.0,
+                   "inflows": [{"name": "q", "x": 500010.0, "y": 5000010.0,
+                                "series": [[0, 1], [1, 1]]}]})
+        self.assertEqual(s3.subgrid_r, 10)
+        self.assertAlmostEqual(s3.dem_cell, 1.0)
+        self.assertIn("\nr = 10\n", open(s3.write_model()).read())
+
+    def test_ensemble_factors(self):
+        s = self.study()
+        s.update({"ensemble": {"on": True, "nscale": [0.8, 1, 1.2], "qscale": "0.75, 1"}})
+        self.assertEqual(s.cfg["ensemble"]["qscale"], [0.75, 1.0])
+        self.assertEqual(ensemble_count(s.cfg["ensemble"]), 6)
+        f, summary = checks.run_checks(s)
+        self.assertTrue(any("Ensemble: 6 runs" in t for _lv, t in f), f)
+        self.assertGreater(summary["estimate_s"], 0)
+        self.assertRaises(StudyError, s.update, {"ensemble": {"on": True, "nscale": [1]}})
+        self.assertEqual(s.cfg["ensemble"]["nscale"], [0.8, 1, 1.2])
+
+    def test_block_edit_cycles_and_is_written(self):
+        s = self.study(mesh="quadtree")
+        os.makedirs(os.path.join(s.model, "results"))
+        z = np.array([[4.0, 8.0], [16.0, 32.0]])
+        raster.write_asc(os.path.join(s.model, "results", "run_blocks.asc"),
+                         raster.Grid(z, 0.0, 0.0, 64.0))
+        s.edit_block(0, 0)                                  # 4 -> 8
+        self.assertEqual(s.cfg["mesh_levels"]["sizes"][0][0], 8.0)
+        s.edit_block(1, 1)                                  # 32 -> 4 (back to finest)
+        self.assertEqual(s.cfg["mesh_levels"]["sizes"][1][1], 4.0)
+        self.assertTrue(s.cfg["mesh_preview"]["hand"])
+        text = open(s.write_model()).read()
+        self.assertIn('levels = "mesh_levels.asc"', text)
+        g = raster.read_asc(os.path.join(s.model, "mesh_levels.asc"))
+        self.assertEqual(float(g.z[1, 1]), 4.0)
+        s.update({"mesh_tol": 0.25})
+        self.assertIsNone(s.cfg.get("mesh_levels"))
+        self.assertNotIn("levels =", open(s.write_model()).read())
+
     def test_subgrid_drops_a_crossing_inside_one_solver_cell(self):
         """Sub-grid FV and NIT place culverts, pumps and lines on the coarse grid. A crossing
         that only sits inside the study but shares one solver cell is stopped before the run."""
@@ -676,11 +726,12 @@ class StudyTests(unittest.TestCase):
         cut.z = cut.z[:, :30]
         raster.write_asc(live_path, cut)
         self.assertLess(live.placement_grid()[3], wide)
-        # NIT's default factor is 4 on the 4 m valley, so a 2 m culvert shares a solver cell
+        # NIT writes r so the solver cells are the 4 m asked for (not Boann's default of 4
+        # on top of that). A 1 m culvert still shares one of those cells.
         x0, y0 = self.src
         s = self.study(solver="nit", culverts=[{
             "name": "short", "x1": x0 + 100, "y1": y0,
-            "x2": x0 + 102, "y2": y0, "shape": "pipe", "rise": 1.0}])
+            "x2": x0 + 101, "y2": y0, "shape": "pipe", "rise": 1.0}])
         stop = checks.blocking(checks.run_checks(s)[0])
         self.assertTrue(any("leaves it out" in t and "NIT" in t for t in stop), stop)
 
@@ -901,6 +952,39 @@ class EngineTests(unittest.TestCase):
             pdf = report.build(s)
             self.assertTrue(pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF"))
             self.assertIn(b"/Count 3", pdf)
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ensemble_maps_the_spread(self):
+        """Two Manning's n factors: boann ensemble writes the median depth and the 0.3 m share."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, src = valley(tmp, ny=36, nx=48, dx=10.0)
+            s = Study(os.path.join(tmp, "s"))
+            s.update({"dem": dem, "hours": 0.15, "preset": "screen",
+                      "ensemble": {"on": True, "nscale": [0.8, 1.2]},
+                      "inflows": [{"name": "breach", "x": src[0], "y": src[1],
+                                   "series": breach_series(30, 0.05, 0.15)}]})
+            f, summary = checks.run_checks(s)
+            self.assertFalse(checks.blocking(f), f)
+            run = engine.Run(s.write_model(), s.solver, summary["cells"],
+                             ensemble=s.cfg["ensemble"])
+            t0 = time.time()
+            while run.state in ("starting", "running") and time.time() - t0 < 300:
+                time.sleep(0.5)
+            st = run.status()
+            self.assertEqual(st["state"], "done", (st.get("error"), st["log"][-20:]))
+            keys = [m["key"] for m in results.available(s)]
+            self.assertIn("ens_p50", keys)
+            self.assertIn("ens_prob", keys)
+            self.assertTrue(results.layer_png(s, "ens_p50").startswith(b"\x89PNG"))
+            self.assertEqual(results.record(s).get("members"), 2)
+            pdf = report.build(s)
+            self.assertTrue(pdf.startswith(b"%PDF-1.4"))
         finally:
             if old is not None:
                 os.environ["HOME"] = old
