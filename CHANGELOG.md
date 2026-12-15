@@ -18,6 +18,10 @@
   self-check, upload cap, and the low findings), and the proprietary / GPL-3.0 license
   notices. Pull-request bundle and plugin artifacts leave DG2 out; the unit tests still run it.
 - actions/checkout is pinned at v7.0.1.
+- Ensemble and block-map fixes from review: a one-value factor is still applied, the block-map
+  colours keep the original finest cell, tile edits do not race a settings save, the ensemble
+  progress bar does not finish when the last member starts, and the QGIS dock loads the
+  ensemble maps. An unreadable volume-error cell is flagged instead of shown as 0%.
 - `docs/remaining-signoff.md`: run-on on the quadtree, the DG2 sign-off, Mac signing, and a
   signed Windows installer. What each one is, how to run what works today, and what a person
   still has to provide. No certificates are in the repository.

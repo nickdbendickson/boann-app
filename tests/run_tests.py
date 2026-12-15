@@ -19,7 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from boann_app import basemap, checks, engine, fetch, raster, report, results, watershed  # noqa: E402
-from boann_app.study import Study, StudyError, breach_series, ensemble_count, rain_depth_m  # noqa: E402
+from boann_app.study import (Study, StudyError, breach_series, ensemble_count,  # noqa: E402
+                              ensemble_vary, rain_depth_m)
 
 DATA = os.path.join(HERE, "data")
 
@@ -616,6 +617,10 @@ class StudyTests(unittest.TestCase):
         s.update({"ensemble": {"on": True, "nscale": [0.8, 1, 1.2], "qscale": "0.75, 1"}})
         self.assertEqual(s.cfg["ensemble"]["qscale"], [0.75, 1.0])
         self.assertEqual(ensemble_count(s.cfg["ensemble"]), 6)
+        # one Manning's n factor is still applied; it must not be dropped and read as 1
+        one = {"on": True, "nscale": [0.8], "qscale": [0.75, 1.0]}
+        self.assertEqual(ensemble_vary(one), [("nscale", [0.8]), ("qscale", [0.75, 1.0])])
+        self.assertEqual(ensemble_count(one), 2)
         f, summary = checks.run_checks(s)
         self.assertTrue(any("Ensemble: 6 runs" in t for _lv, t in f), f)
         self.assertGreater(summary["estimate_s"], 0)
@@ -637,6 +642,11 @@ class StudyTests(unittest.TestCase):
         self.assertIn('levels = "mesh_levels.asc"', text)
         g = raster.read_asc(os.path.join(s.model, "mesh_levels.asc"))
         self.assertEqual(float(g.z[1, 1]), 4.0)
+        # colours use the original finest cell, not the smallest size still on the map
+        from boann_app.server import _blocks_rgba
+        coarse = np.full((2, 2), 16.0)
+        rgba = _blocks_rgba(coarse, finest=4.0)
+        self.assertEqual(tuple(rgba[0, 0]), (239, 101, 72, 160))   # 16/4 = 4x, not "finest"
         s.update({"mesh_tol": 0.25})
         self.assertIsNone(s.cfg.get("mesh_levels"))
         self.assertNotIn("levels =", open(s.write_model()).read())
@@ -1417,6 +1427,11 @@ class LowFindingsTests(unittest.TestCase):
         m = results.mass(s)
         self.assertEqual(len(m["time_h"]), 2)                 # the ragged row is gone
         self.assertNotEqual(m["error_pct"], m["error_pct"])   # NaN preserved from the last row
+        # an unreadable error cell is NaN too, not a perfect 0% balance
+        bad = self._results(mass_csv="time_s,wet_area_m2,volume_m3,cumulative_error_pct\n"
+                                     "0,10,100,0.1\n"
+                                     "3600,20,200,n/a\n")
+        self.assertNotEqual(results.mass(bad)["error_pct"], results.mass(bad)["error_pct"])
 
     def test_mass_renamed_column_returns_none(self):
         # L5: a renamed time column yields no usable rows instead of a KeyError.

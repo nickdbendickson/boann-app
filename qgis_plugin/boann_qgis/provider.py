@@ -145,7 +145,11 @@ class RunStudy(QgsProcessingAlgorithm):
             if feedback.isCanceled():
                 run.cancel()
                 break
-            if run.sim_h:
+            if run.members_total:
+                started = run.members_done or 0
+                finished = started if run.state == "done" else max(0, started - 1)
+                feedback.setProgress(100.0 * finished / float(run.members_total))
+            elif run.sim_h:
                 feedback.setProgress(100.0 * run.t_h / run.sim_h)
             for line in run.log[shown:]:
                 feedback.pushConsoleInfo(line)

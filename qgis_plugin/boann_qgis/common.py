@@ -294,9 +294,13 @@ def load_results(study, project=None):
         root.removeChildNode(old)
     group = root.insertGroup(0, name)
     meta = {m["key"]: m for m in results.available(study)}
-    want = [("run_arrival_time.tif", "Arrival time (h)", "arrival", "arrival"),
-            ("run_peak_speed.tif", "Peak speed (m/s)", "speed", "speed"),
-            ("run_peak_depth.tif", "Peak depth (m)", "depth", "depth")]
+    want = [("run_arrival_time.tif", "Arrival time (h)", "arrival", "arrival", d),
+            ("run_peak_speed.tif", "Peak speed (m/s)", "speed", "speed", d),
+            ("run_peak_depth.tif", "Peak depth (m)", "depth", "depth", d),
+            ("ensemble_peak_depth_p50.tif", "Ensemble median peak depth (m)", "ens_p50", "depth",
+             os.path.join(d, "ensemble")),
+            ("ensemble_prob_0.3m.tif", "Share of runs reaching 0.3 m", "ens_prob", "depth",
+             os.path.join(d, "ensemble"))]
     hz = os.path.join(d, "run_hazard_class.tif")
     if os.path.isfile(hz):
         lyr = QgsRasterLayer(hz, "Hazard class (ARR 2019)")
@@ -308,15 +312,16 @@ def load_results(study, project=None):
             project.addMapLayer(lyr, False)
             group.addLayer(lyr)
             group.findLayer(lyr.id()).setItemVisibilityChecked(False)
-    for fname, title, key, ramp in want:
-        p = os.path.join(d, fname)
+    for fname, title, key, ramp, folder in want:
+        p = os.path.join(folder, fname)
         if not os.path.isfile(p) or key not in meta:
             continue
         lyr = QgsRasterLayer(p, title)
         if not lyr.isValid():
             continue
         m = meta[key]
-        _pseudo(lyr, ramp, m["min"], m["max"], clip_below=0.03 if key == "depth" else None)
+        _pseudo(lyr, ramp, m["min"], m["max"],
+                clip_below=0.03 if key in ("depth", "ens_p50") else None)
         project.addMapLayer(lyr, False)
         group.addLayer(lyr)
         if key != "depth":

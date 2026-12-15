@@ -55,8 +55,7 @@ class App(object):
                         cfg = json.load(f)
                 except (OSError, ValueError):
                     continue
-                has = os.path.isfile(os.path.join(self.workspace, n, "model", "results",
-                                                  "run.max"))
+                has = results.has_results(os.path.join(self.workspace, n, "model", "results"))
                 out.append({"id": n, "name": cfg.get("name", n), "results": has,
                             "modified": os.path.getmtime(p)})
         out.sort(key=lambda s: -s["modified"])
@@ -344,8 +343,9 @@ class Handler(BaseHTTPRequestHandler):
             p = os.path.join(s.model, "results", "run_blocks.asc")
             if not os.path.isfile(p):
                 raise LookupError("no grid preview yet")
-            return self._send(200, raster.png_bytes(_blocks_rgba(raster.read_asc(p).z)),
-                              "image/png")
+            stored = s.cfg.get("mesh_levels") or {}
+            return self._send(200, raster.png_bytes(_blocks_rgba(
+                raster.read_asc(p).z, stored.get("finest"))), "image/png")
         if what == "landcover" and method == "POST":
             classes = s.landcover_classes()
             vals, counts = _unique(classes)
@@ -534,11 +534,20 @@ BLOCK_COLOURS = ((1, (0, 0, 0, 0)), (2, (253, 212, 158, 150)), (4, (239, 101, 72
                  (8, (127, 0, 0, 170)))
 
 
-def _blocks_rgba(z):
-    """The block map (cell size per tile) as colours: finest clear, 2x / 4x / 8x warmer."""
+def _blocks_rgba(z, finest=None):
+    """The block map (cell size per tile) as colours: finest clear, 2x / 4x / 8x warmer.
+
+    finest is the original fine cell, kept on a hand edit. The smallest size still on the
+    map is wrong once every tile has been coarsened: those tiles would all draw as finest.
+    """
     import numpy as np
     fin = z[np.isfinite(z)]
-    finest = float(fin.min()) if fin.size else 1.0
+    if finest in (None, ""):
+        finest = float(fin.min()) if fin.size else 1.0
+    else:
+        finest = float(finest)
+    if not finest > 0:
+        finest = float(fin.min()) if fin.size else 1.0
     rgba = np.zeros(z.shape + (4,), dtype=np.uint8)
     ratio = np.where(np.isfinite(z), np.round(z / finest), 0)
     for r, col in BLOCK_COLOURS:

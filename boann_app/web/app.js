@@ -624,13 +624,19 @@ function startPoll() {
   const tick = async () => {
     if (!S.cur || S.cur.id !== id) return stopPoll();
     let st; try { st = await api("GET", "study/" + id + "/run"); } catch (e) { return; }
-    const frac = st.members_total ? Math.min(1, (st.members_done || 0) / st.members_total)
+    // Boann prints "member k/N" before member k runs, so k/N is 100% while the last member
+    // is still going. Count a member finished only once the next one has been announced.
+    const started = st.members_done || 0;
+    const finished = st.members_total
+      ? (st.state === "done" || st.state === "failed" || st.state === "cancelled" ? started : Math.max(0, started - 1))
+      : 0;
+    const frac = st.members_total ? Math.min(1, finished / st.members_total)
       : st.sim_h ? Math.min(1, st.t_h / st.sim_h) : 0;
     $("barFill").style.width = (100 * frac).toFixed(1) + "%";
     const el = st.elapsed_s || 0;
     const left = frac > 0.02 ? el * (1 - frac) / frac : null;
     $("progText").textContent = ({ running: "Running", starting: "Starting", cancelling: "Cancelling", done: "Done", failed: "Failed", cancelled: "Cancelled" }[st.state] || st.state) +
-      (st.members_total ? ` · member ${st.members_done || 0} of ${st.members_total}` : st.sim_h ? ` · ${fmt(st.t_h, 2)} of ${fmt(st.sim_h, 1)} h simulated` : "") +
+      (st.members_total ? ` · member ${started} of ${st.members_total}` : st.sim_h ? ` · ${fmt(st.t_h, 2)} of ${fmt(st.sim_h, 1)} h simulated` : "") +
       ` · ${fmtDur(el)} so far` + (left != null && st.state === "running" ? ` · about ${fmtDur(left)} left` : "") +
       (st.error ? " · " + st.error : "");
     $("log").textContent = (st.log || []).join("\n");
