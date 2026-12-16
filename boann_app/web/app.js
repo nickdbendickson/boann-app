@@ -700,7 +700,7 @@ async function showLayer(key) {
   if (l.classes) {
     $("legend").innerHTML = `<b>${esc(l.title)}</b><div class="classes">` + l.classes.map((c) =>
       `<div><span class="sw" style="background:${c.colour}"></span><b>${c.class}</b> ${esc(c.meaning)}</div>`).join("") +
-      `</div><div class="small muted">From peak depth, speed and depth x speed. Not a dam hazard classification. Also saved as run_hazard_class.tif.</div>`;
+      `</div><div class="small muted">From peak depth, speed and depth x speed. Not a dam hazard classification. ${key === "ens_hmax" ? "The highest class any ensemble run reached at each cell; saved as ensemble/ensemble_hazard_max.tif." : "Also saved as run_hazard_class.tif."}</div>`;
   } else {
     const [pk, u] = conv(l.peak, l.units), [lo] = conv(l.min, l.units), [hi] = conv(l.max, l.units);
     $("legend").innerHTML = `<b>${esc(l.title)}</b> (${esc(u)}) · highest ${fmt(pk, 2)}

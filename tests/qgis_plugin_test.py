@@ -48,6 +48,11 @@ try:
     dem_path, src = valley(tmp)
     dem = QgsRasterLayer(dem_path, "valley")
     check(dem.isValid(), "the valley DEM loads")
+    # valley() writes a terse WKT1 .prj that newer PROJ builds refuse to read into a CRS
+    # ("missing CONVERSION node"), leaving the layer with no CRS; give it its real one (the
+    # vector inputs below are already EPSG:26914) so the tools can place points on the DEM.
+    dem.setCrs(QgsCoordinateReferenceSystem("EPSG:26914"))
+    check(dem.crs().isValid(), "the valley DEM has a CRS")
     QgsProject.instance().addMapLayer(dem)
     cul = QgsVectorLayer("LineString?crs=EPSG:26914&field=name:string&field=shape:string"
                          "&field=rise:double&field=barrels:integer", "culverts", "memory")
