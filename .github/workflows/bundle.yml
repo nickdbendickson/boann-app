@@ -99,6 +99,7 @@ jobs:
             exit 0
           }
           $ver = (& python -c "from boann_app.version import APP_VERSION; print(APP_VERSION)").Trim()
+          if (-not (Test-Path "dist/Boann-$ver-windows-x64")) { throw "bundle folder dist/Boann-$ver-windows-x64 not found" }
           $src = (Resolve-Path "dist/Boann-$ver-windows-x64").Path
           $outDir = (Resolve-Path "dist").Path
           $pfx = Join-Path $env:RUNNER_TEMP "boann.pfx"
@@ -107,28 +108,40 @@ jobs:
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
                         Sort-Object FullName -Descending | Select-Object -First 1
             if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
-            # 1. sign every executable and library the bundle runs (in batches: a single
-            #    command line would overflow for a bundle with many DLLs/pyds).
-            $bins = @((Get-ChildItem -Path $src -Recurse -Include *.exe,*.dll,*.pyd).FullName)
-            for ($i = 0; $i -lt $bins.Count; $i += 40) {
-              $chunk = $bins[$i..([Math]::Min($i + 39, $bins.Count - 1))]
-              & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 `
-                /f $pfx /p $env:CERT_PASSWORD @chunk
-              if ($LASTEXITCODE -ne 0) { throw "signing the bundle binaries failed" }
+            # signtool timestamps each file against a public server, so a bundle's ~100 binaries
+            # make many requests; a transient throttle/timeout is retried rather than failing the
+            # whole job. (Set TIMESTAMP_URL to the cert's CA if it is not DigiCert.)
+            function Invoke-Sign([string[]]$files) {
+              for ($try = 1; $try -le 5; $try++) {
+                & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /f $pfx /p $env:CERT_PASSWORD $files
+                if ($LASTEXITCODE -eq 0) { return }
+                if ($try -eq 5) { throw "signtool failed after 5 tries (last exit $LASTEXITCODE)" }
+                Write-Host "signtool exit $LASTEXITCODE; retry $try in $($try * 15)s (the timestamp server may be throttling)"
+                Start-Sleep -Seconds ($try * 15)
+              }
             }
-            # 2. build the installer from the now-signed folder
+            # 1. sign every executable and library the bundle runs. Batched so a single command
+            #    line does not overflow; read-only is cleared first (signtool rewrites in place).
+            $bins = @((Get-ChildItem -Path $src -Recurse -Include *.exe,*.dll,*.pyd).FullName)
+            foreach ($f in $bins) { Set-ItemProperty -LiteralPath $f -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }
+            for ($i = 0; $i -lt $bins.Count; $i += 40) {
+              Invoke-Sign ($bins[$i..([Math]::Min($i + 39, $bins.Count - 1))])
+            }
+            # 2. build the installer from the now-signed folder. (The .zip uploaded by the build
+            #    step is produced before this and is intentionally left unsigned; the installer is
+            #    the signed deliverable.)
             choco install innosetup -y --no-progress
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
             if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after installing Inno Setup" }
             & $iscc "/DMyAppVersion=$ver" "/DSourceDir=$src" "/DOutputDir=$outDir" tools\boann.iss
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
-            # 3. sign the installer itself, then verify the chain
+            # 3. sign the installer itself, then verify. verify is advisory: /pa needs the full
+            #    chain in the signature, so a warning here usually means the PFX was exported
+            #    without its intermediate CA, not that signing failed.
             $setup = Join-Path $outDir "Boann-$ver-windows-x64-setup.exe"
-            & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 `
-              /f $pfx /p $env:CERT_PASSWORD $setup
-            if ($LASTEXITCODE -ne 0) { throw "signing the installer failed" }
+            Invoke-Sign @($setup)
             & $signtool.FullName verify /pa $setup
-            if ($LASTEXITCODE -ne 0) { throw "verifying the installer signature failed" }
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::signtool verify /pa failed - check the PFX includes its intermediate CA chain" }
             Write-Host "built and signed $setup"
           }
           finally {

@@ -52,8 +52,10 @@ OutputDir={#OutputDir}
 OutputBaseFilename=Boann-{#MyAppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; "x64" is accepted by every Inno Setup 6.x (x64compatible needs >= 6.3); this bundle is
+; x64 and does not target ARM64 emulation, so plain x64 is correct here.
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
 ; Per-user install: no admin prompt, installs under %LOCALAPPDATA%\Programs\Boann.
 PrivilegesRequired=lowest
 WizardStyle=modern
