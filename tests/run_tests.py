@@ -48,8 +48,18 @@ def valley(folder, ny=150, nx=240, dx=4.0, feet=False):
             fh.write('PROJCS["NAD83 / North Dakota South (ftUS)",GEOGCS["NAD83"],'
                      'UNIT["US survey foot",0.304800609601219],AUTHORITY["EPSG","2266"]]')
         else:
-            fh.write('PROJCS["NAD83 / UTM zone 14N",GEOGCS["NAD83"],UNIT["metre",1],'
-                     'AUTHORITY["EPSG","26914"]]')
+            # a complete WKT1 (as gdalsrsinfo -o wkt1 EPSG:26914 writes it): newer GDAL/PROJ (the
+            # QGIS on ubuntu-latest) rejects a PROJCS with no PROJECTION ("missing CONVERSION
+            # node") and the layer then has no CRS
+            fh.write('PROJCS["NAD83 / UTM zone 14N",GEOGCS["NAD83",DATUM["North_American_Datum_1983",'
+                     'SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],'
+                     'AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+                     'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+                     'AUTHORITY["EPSG","4269"]],PROJECTION["Transverse_Mercator"],'
+                     'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-99],'
+                     'PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
+                     'PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],'
+                     'AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","26914"]]')
     return p, src
 
 
