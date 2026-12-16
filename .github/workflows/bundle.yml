@@ -81,12 +81,66 @@ jobs:
         env:
           PUBLIC: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.public == true || github.event_name == 'pull_request' }}
         run: python tools/build_bundle.py --out dist $([ "$PUBLIC" = "true" ] && echo --no-dg2)
+      - name: Signed Windows installer (when the repo has the secret)
+        # Builds a signed, double-click installer (tools/boann.iss) from the folder the build
+        # step produced, in place of the hand-unpacked zip. Runs only on Windows and only when
+        # the repo has WINDOWS_CERT_PFX; without it this is a no-op and the zip is the artifact,
+        # exactly as before (so pull-request builds, which have no secret, are unchanged).
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          # Override in repo settings if the certificate's CA is not DigiCert.
+          TIMESTAMP_URL: http://timestamp.digicert.com
+        run: |
+          if (-not $env:CERT_PFX) {
+            Write-Host "No WINDOWS_CERT_PFX secret: the Windows zip is left unsigned and no installer is built."
+            exit 0
+          }
+          $ver = (& python -c "from boann_app.version import APP_VERSION; print(APP_VERSION)").Trim()
+          $src = (Resolve-Path "dist/Boann-$ver-windows-x64").Path
+          $outDir = (Resolve-Path "dist").Path
+          $pfx = Join-Path $env:RUNNER_TEMP "boann.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX))
+          try {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+                        Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+            # 1. sign every executable and library the bundle runs (in batches: a single
+            #    command line would overflow for a bundle with many DLLs/pyds).
+            $bins = @((Get-ChildItem -Path $src -Recurse -Include *.exe,*.dll,*.pyd).FullName)
+            for ($i = 0; $i -lt $bins.Count; $i += 40) {
+              $chunk = $bins[$i..([Math]::Min($i + 39, $bins.Count - 1))]
+              & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 `
+                /f $pfx /p $env:CERT_PASSWORD @chunk
+              if ($LASTEXITCODE -ne 0) { throw "signing the bundle binaries failed" }
+            }
+            # 2. build the installer from the now-signed folder
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after installing Inno Setup" }
+            & $iscc "/DMyAppVersion=$ver" "/DSourceDir=$src" "/DOutputDir=$outDir" tools\boann.iss
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+            # 3. sign the installer itself, then verify the chain
+            $setup = Join-Path $outDir "Boann-$ver-windows-x64-setup.exe"
+            & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 `
+              /f $pfx /p $env:CERT_PASSWORD $setup
+            if ($LASTEXITCODE -ne 0) { throw "signing the installer failed" }
+            & $signtool.FullName verify /pa $setup
+            if ($LASTEXITCODE -ne 0) { throw "verifying the installer signature failed" }
+            Write-Host "built and signed $setup"
+          }
+          finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: boann-app-${{ matrix.os }}
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*-setup.exe
             !dist/python-*.tar.gz
           retention-days: 30
   release:
@@ -105,7 +159,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          files=(dist/*/*.zip dist/*/*.tar.gz)
+          files=(dist/*/*.zip dist/*/*.tar.gz dist/*/*-setup.exe)
           if [ ${#files[@]} -eq 0 ]; then
             echo "no bundle archives were built" >&2
             exit 1
@@ -114,7 +168,7 @@ jobs:
 
 Mac bundles are signed and notarized when this repository has the MACOS_* Actions secrets. Without them, open Boann.app the first time with right-click, then Open.
 
-A tag build leaves the DG2 solver out. The Windows bundle is not signed: SmartScreen asks once."
+A tag build leaves the DG2 solver out. The Windows download is a zip; when this repository has the WINDOWS_CERT_PFX secret it also gets a signed installer (Boann-*-setup.exe). Without it the zip is unsigned and SmartScreen asks once."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           else

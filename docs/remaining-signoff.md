@@ -232,7 +232,9 @@ A signed installer is two separate jobs:
 2. Wrap the folder in an installer (Install, Uninstall, a Start menu shortcut) instead of
    a zip the person unpacks.
 
-Neither is in the repository. There is no `.iss`, no WiX project, and no certificate.
+The installer script and the signing step are now in the repository — `tools/boann.iss`
+(Inno Setup) and the "Signed Windows installer" step in `.github/workflows/bundle.yml`.
+Only the certificate is missing, and it must not be committed. See "What is needed" below.
 
 ### How to run the unsigned bundle today
 
@@ -270,13 +272,26 @@ and sign the setup `.exe` with the same command. The timestamp server is what ke
 signature valid after the certificate expires. Use your CA's timestamp URL if it is not
 DigiCert.
 
-Store `Boann.pfx` and its password as GitHub Actions secrets (`WINDOWS_CERT_PFX` base64,
-`WINDOWS_CERT_PASSWORD`) the same way as the Mac `.p12`. The bundle workflow does not
-read those names yet. Adding a sign step belongs next to the Mac "Signing certificate"
-step in `.github/workflows/bundle.yml`, on `windows-latest` only, after
-`python tools/build_bundle.py` and before `actions/upload-artifact`.
+Store `Boann.pfx` and its password as GitHub Actions secrets (`WINDOWS_CERT_PFX`, the
+`.pfx` base64-encoded, and `WINDOWS_CERT_PASSWORD`) the same way as the Mac `.p12`. The
+bundle workflow now reads those names: the step "Signed Windows installer" on
+`windows-latest` (after the build, before `actions/upload-artifact`) decodes the `.pfx`,
+signs every `.exe` / `.dll` / `.pyd` in the bundle with `signtool`, builds the installer
+from `tools/boann.iss` with Inno Setup, signs the setup `.exe`, and uploads it; the
+`release` job attaches it to the tagged Release. When the secret is absent — today, and on
+every pull request — the step is a no-op and the zip stays the only artifact, so nothing
+changes until the certificate is added.
 
-Until that step exists, signing is a manual run of `signtool` on a Windows machine that
-holds the `.pfx`. The file the signer needs from this repository is the zip the bundle
-workflow already uploads (`boann-app-windows-latest`). No installer script is shipped,
-because there is no certificate here to test it against.
+What is left to a person: enrol for the certificate, create the two secrets, and run a tag
+or a hand build to produce the first signed installer. Set `AppPublisher` in `boann.iss`
+(or pass `/DAppPublisher="Legal Name"`) to the certificate's legal name for SmartScreen
+reputation, and set `TIMESTAMP_URL` on the workflow step if the CA is not DigiCert. The
+certificate is not in this repository and must not be committed. `tools/boann.iss` can also
+be run by hand to build an unsigned installer:
+
+```
+iscc /DMyAppVersion=0.7.0 /DSourceDir=dist\Boann-0.7.0-windows-x64 /DOutputDir=dist tools\boann.iss
+```
+
+It has not been built on a Windows runner yet (no certificate here to exercise the signed
+path), so the first tag or hand build with the secrets set is also its first real run.
