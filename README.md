@@ -260,9 +260,6 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 How to run each of these, and what it needs, is in [docs/remaining-signoff.md](docs/remaining-signoff.md).
 
-- Ponded water soaking in (run-on) on the quadtree. Boann's quadtree acc and fv solvers still
-  refuse it: a coarse cell holds one water level, so the app stops that combination. Use the
-  uniform grid for run-on.
 - A signed Windows installer. The Windows bundle is unsigned, and SmartScreen asks once.
 - A sign-off of the DG2 work since the clean-room check at Boann 13.1.0. Public builds leave
   DG2 out until then. Mac signing needs the six `MACOS_*` Actions secrets listed above.

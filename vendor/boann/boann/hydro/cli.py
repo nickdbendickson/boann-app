@@ -13,6 +13,7 @@
 import argparse
 import importlib
 import json
+import math
 import os
 import re
 import sys
@@ -49,7 +50,7 @@ _KEYS = {k: k for k, _m, _d, _w in SOLVERS}
 for _k, _m, _d, _words in SOLVERS:
     for _w in _words:
         _KEYS[_w] = _k
-COMMANDS = ("run", "convert", "ensemble", "prep", "losses", "downscale", "init", "mesh", "check", "solvers", "version")
+COMMANDS = ("run", "convert", "ensemble", "prep", "losses", "downscale", "score", "init", "mesh", "check", "solvers", "version")
 OUTPUTS = ((".max", "maximum depth (Depth)"), (".maxVc", "maximum velocity (Velocity)"),
            (".maxDV", "maximum depth x velocity, m2/s, at the same step "
             "(total water depth, not above the arrival depth)"),
@@ -75,20 +76,48 @@ SGC_RETIRED_MSG = ("the sgc (sub-grid channels) solver was retired in Boann 8.8.
                    "subli), which keeps a coarse cell's fine terrain, or "
                    "with acc / fv on a cell fine enough to resolve the channel.")
 
+# Optional external solver: not shipped here. Decks that need one (for example a site-specific
+# binary) set DAMSAFETY_EXTERNAL_SOLVER to an importable module that exports run_par, then pass
+# --solver external. See docs/EMBEDDING.md.
+EXTERNAL_WORDS = ("external", "plugin", "optional")
+EXTERNAL_OPTIONAL_MSG = (
+    "the external solver is optional and is not shipped in this package. Set "
+    "DAMSAFETY_EXTERNAL_SOLVER to an importable module that exports run_par, or use a built-in "
+    "solver: " + ", ".join(k for k, _m, _d, _w in SOLVERS))
+
 
 def solver_key(word):
     w = str(word or "").strip().lower()
     if w in SGC_WORDS:
         raise CliError(SGC_RETIRED_MSG)
+    if w in EXTERNAL_WORDS:
+        return "external"
     k = _KEYS.get(w)
     if not k:
-        raise CliError("unknown solver {!r}; one of: {}".format(
+        raise CliError("unknown solver {!r}; one of: {} (optional: external)".format(
             word, ", ".join(k for k, _m, _d, _w in SOLVERS)))
     return k
 
 
 def solver_module(key):
-    mod = dict((k, m) for k, m, _d, _w in SOLVERS)[solver_key(key)]
+    key = solver_key(key)
+    if key == "external":
+        mod_name = (os.environ.get("DAMSAFETY_EXTERNAL_SOLVER") or "").strip()
+        if not mod_name:
+            raise CliError(EXTERNAL_OPTIONAL_MSG)
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as e:
+            raise CliError("DAMSAFETY_EXTERNAL_SOLVER={!r} could not be imported ({})".format(
+                mod_name, e))
+        # Boann 14.12.1: a plugin that exports no run_par would otherwise fail deep in cli.run with
+        # an uncaught AttributeError (not in main()'s handled tuple). Refuse it here, loudly, with
+        # the same contract the optional-solver message states.
+        if not callable(getattr(mod, "run_par", None)):
+            raise CliError("DAMSAFETY_EXTERNAL_SOLVER={!r} exports no callable run_par; an external "
+                           "solver module must define run_par(par_path, **kw)".format(mod_name))
+        return mod
+    mod = dict((k, m) for k, m, _d, _w in SOLVERS)[key]
     try:
         return importlib.import_module("." + mod, __package__)
     except ImportError as e:
@@ -105,6 +134,45 @@ def solver_versions():
             continue
         out[k] = (m.NAME, m.VERSION)
     return out
+
+
+# The engine result grids/logs an external run is checked against and watched for staleness.
+EXTERNAL_RESULT_EXTS = (".max", ".mass", ".maxVc", ".maxDV", ".inittm", ".maxtm", ".mxe", ".bed")
+
+
+def _finite_number(v):
+    """True only if v is a real, finite number (not None, NaN, inf, or a non-numeric value)."""
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def _external_grid_warnings(path):
+    """Divergence/validity warnings for an external plugin's peak-depth grid. Read in this helper
+    so the (possibly very large) grid arrays are released when it returns, before post_run reads
+    the grid again -- holding them across post_run would roughly double peak memory on a big grid.
+    Non-finite/negative values are counted only OUTSIDE the grid's declared nodata cells, so an
+    ordinary nodata border never reads as a divergence (when nodata is itself NaN the two cannot be
+    told apart, so only +/-inf in real cells is caught, as before)."""
+    import numpy as _np
+    from . import outputs
+    try:
+        a, _xll, _yll, _dx, nd = outputs.read_grid_raw(path)
+    except (OSError, ValueError, KeyError) as e:
+        return ["Boann could not read the external solver's peak-depth grid to check it "
+                "({}): the result is not confirmed".format(e)]
+    nodata = _np.isnan(a) if (nd is None or not _finite_number(nd)) else (a == nd)
+    real = a[~nodata]
+    n_bad = int(real.size - int(_np.isfinite(real).sum()))
+    if n_bad:
+        return ["the external solver's peak-depth grid holds {} non-finite value(s) outside its "
+                "nodata cells (the run diverged): the result is not usable".format(n_bad)]
+    finite = real[_np.isfinite(real)]
+    if finite.size and float(finite.min()) < 0.0:
+        return ["the external solver's peak-depth grid holds negative depths (min {:.3g} m): the "
+                "result is not physical".format(float(finite.min()))]
+    return []
 
 
 def deckio_par(par_path):
@@ -188,6 +256,15 @@ def profile_lines(stats):
     return lines
 
 
+def _shown(path):
+    """A result path as the run summary prints it: relative to the current folder, or whole when it
+    is on another drive (Windows: os.path.relpath raises ValueError across drives)."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return os.path.abspath(path)
+
+
 def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet=False,
         stats_json=None, out=print, profile=False, products=None, command=None,
         restart_from=None):
@@ -223,7 +300,9 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     if key == "dg2" and limiter is not None:
         kw["limiter"] = limiter
     if not quiet:
-        out("Boann {} - {} {}".format(BOANN_VERSION, mod.NAME, mod.VERSION))
+        # getattr defaults: a validated external plugin is guaranteed run_par but not NAME/VERSION
+        out("Boann {} - {} {}".format(BOANN_VERSION, getattr(mod, "NAME", key),
+                                       getattr(mod, "VERSION", "?")))
     from . import outputs
     try:
         outputs.products_wanted(deckio_par(par_path), products)    # a bad outputs word stops here
@@ -307,6 +386,17 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         if key not in ("acc", "fv", "fv2", "dg2", "nit"):
             raise CliError("--restart works with acc, fv, fv2, dg2 and nit, not {}".format(key))
         restart.RESUME = os.path.abspath(restart_from)
+    # Boann 14.13.2: snapshot the external result files BEFORE the plugin runs, so a leftover from
+    # an earlier run in a reused results folder is not mistaken for this run's output (see below).
+    ext_before = {}
+    if key == "external":
+        _root = result_root(par_path)
+        for _ext in EXTERNAL_RESULT_EXTS:
+            try:
+                _s = os.stat(_root + _ext)
+                ext_before[_ext] = (_s.st_mtime_ns, _s.st_size)
+            except OSError:
+                pass
     try:
         stats = mod.run_par(par_path, **kw)
     except restart.RestartError as e:
@@ -319,6 +409,9 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
                 os.environ.pop(backends.PROFILE_ENV, None)
             else:
                 os.environ[backends.PROFILE_ENV] = was
+    # whether the plugin's own return was empty (None or {}), captured before Boann merges the
+    # reservoir summary and its own bookkeeping keys in, which would otherwise mask it (#1)
+    external_empty = (key == "external") and not stats
     stats = dict(stats or {})
     if res_summary:
         reservoir.write_table(res_summary["reservoir_csv"], res_table)
@@ -329,6 +422,72 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     stats["solver"] = key
     stats["z_units"] = z_units
     stats["xy_units"] = xy_units
+    if key == "external":
+        # Boann 14.12.1 / 14.13.2: the external solver is not one of Boann's engines, so Boann
+        # cannot vouch for its result the way a built-in run's mass log and clip accounting do.
+        # Record loudly in run.json (manifest_warnings surfaces external_unverified) every way the
+        # result cannot be confirmed -- the plugin returned nothing, left stale files from an
+        # earlier run, reported no (or a non-finite) mass balance, wrote no peak-depth grid for the
+        # products asked, or wrote one holding non-finite/negative depths -- so an external run can
+        # never quietly understate (or fabricate) the hazard. These are warnings, not stops, so the
+        # plugin's outputs and run.json are still written for review, as a built-in diverged run is.
+        unverified = []
+        root = result_root(par_path)
+
+        def _fresh(ext):
+            # True only if this run actually wrote (or rewrote) root+ext: a file whose (mtime, size)
+            # is unchanged since before the plugin ran is a leftover, not this run's output.
+            try:
+                s = os.stat(root + ext)
+            except OSError:
+                return False
+            return ext_before.get(ext) != (s.st_mtime_ns, s.st_size)
+
+        if external_empty:
+            unverified.append("the external solver returned no run statistics: Boann has no mass "
+                              "balance, timing or grid accounting to confirm the result")
+
+        stale = [ext for ext in EXTERNAL_RESULT_EXTS
+                 if os.path.isfile(root + ext) and not _fresh(ext)]
+        if stale:
+            unverified.append("the results folder holds output file(s) this run did not write "
+                              "({}): they are left over from an earlier run and are not this "
+                              "result -- clear the folder before a run, or have the plugin "
+                              "overwrite its outputs".format(", ".join(sorted(stale))))
+
+        # Mass balance: a non-finite reported error is divergence; an empty or stale .mass log is
+        # no accounting at all; a finite mass_error_m3 or a freshly written .mass with samples is.
+        me = stats.get("mass_error_m3")
+        me_finite = me is not None and _finite_number(me)
+        if me is not None and not me_finite:
+            unverified.append("the external solver reported a non-finite mass balance "
+                              "(mass_error_m3={!r}): the run diverged, the result is not usable"
+                              .format(me))
+        mass_samples = 0
+        if _fresh(".mass"):
+            try:
+                mass_samples = len(outputs.read_mass(root + ".mass"))
+            except (OSError, ValueError):
+                mass_samples = 0
+        if not (me_finite or mass_samples > 0):
+            unverified.append("the external solver reported no mass balance: Boann cannot confirm "
+                              "the result conserves water (return a finite mass_error_m3 in "
+                              "run_par's stats, or write a .mass log with samples beside the grids)")
+
+        if _fresh(".max"):
+            unverified.extend(_external_grid_warnings(root + ".max"))
+        else:
+            want = outputs.products_wanted(deckio_par(par_path), products)
+            need = want & {"tif", "geojson"}
+            if need:
+                unverified.append("the external solver wrote no peak-depth grid, but peak-depth "
+                                  "product(s) ({}) were requested: there is nothing to map"
+                                  .format(", ".join(sorted(need))))
+        if unverified:
+            # Recorded in stats so post_run surfaces them through manifest_warnings and prints them
+            # once (and only when not quiet); do not print them here too (would double them, and
+            # would speak under --quiet, whose contract is errors only).
+            stats["external_unverified"] = list(unverified)
     if stats_json:
         with open(stats_json, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, default=str)
@@ -341,11 +500,11 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         root = result_root(par_path)
         for ext, what in OUTPUTS:
             if os.path.isfile(root + ext):
-                out("  {:<40s} {}".format(os.path.relpath(root + ext), what))
+                out("  {:<40s} {}".format(_shown(root + ext), what))
         for e in manifest.get("outputs", ()):
             p = e["path"]
             if not any(p == root + ext for ext, _w in OUTPUTS):
-                out("  {}".format(os.path.relpath(p)))
+                out("  {}".format(_shown(p)))
         if "mass_error_m3" in stats:
             out("wall {:.1f} s; volume error {:.3g} m3".format(float(stats.get("wall_s") or 0.0),
                                                               float(stats["mass_error_m3"])))
@@ -419,6 +578,8 @@ def _parser():
                    "cover and soils (boann losses -h)", add_help=False)
     sub.add_parser("downscale", help="lay a coarse flood surface over a fine DEM: fine depth "
                    "map (boann downscale -h)", add_help=False)
+    sub.add_parser("score", help="score a peak-depth map against a reference map, points or "
+                   "building footprints: CSI, F1, MCC (boann score -h)", add_help=False)
     i = sub.add_parser("init", help="write a commented starting .toml case with the "
                        "recommended settings (presets: everyday, final, screen)")
     i.add_argument("toml", nargs="?", default="case.toml", help="the case to write "
@@ -475,6 +636,9 @@ def main(argv=None):
     if rest and rest[0] == "downscale":             # 13.5.0: its own parser (downscale.py)
         from . import downscale
         return downscale.main(rest[1:])
+    if rest and rest[0] == "score":                 # 14.13.0: its own parser (score.py)
+        from . import score
+        return score.main(rest[1:])
     args = _parser().parse_args(rest)
     if args.cmd in (None, "version"):
         print("boann " + BOANN_VERSION)
@@ -486,6 +650,8 @@ def main(argv=None):
         for k, _m, desc, words in SOLVERS:
             print("{:<6s} {}{}\n       Runner words: {}".format(
                 k, desc, "" if k in have else " [not in this copy]", ", ".join(words)))
+        print("external  optional (not shipped); set DAMSAFETY_EXTERNAL_SOLVER to an importable "
+              "run_par module\n       words: {}".format(", ".join(EXTERNAL_WORDS)))
         return 0
     if args.cmd == "check":
         from . import available

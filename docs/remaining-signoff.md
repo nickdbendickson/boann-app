@@ -6,60 +6,40 @@ a `.p12`, a `.p8`, or a password.
 
 The files named below are already in the repository.
 
-## 1. Ponded water soaking in on the quadtree
+## 1. Ponded water soaking in on the quadtree — done (Boann 14.14.0)
 
 ### What it is
 
 "Run-on" is Green-Ampt infiltration of water that is already standing on the ground, not
 only of rain as it falls. In the app it is Water, Losses, Green-Ampt, "Ponded water soaks
-in too". The case writes `runon = true`.
+in too". The case writes `runon = true`. It already ran on a uniform grid (acc, fv, fv2,
+dg2, nit); the quadtree acc and fv solvers used to refuse it.
 
-On a uniform grid this already runs, on acc, fv, fv2, dg2 and nit. On the quadtree
-(Area and accuracy, Grid, quadtree) the acc and fv solvers refuse it. A coarse quadtree
-cell stores one water level over many fine cells, and those fine cells would each soak in
-at their own rate. Boann stops rather than pretend they are the same.
+### What shipped
 
-The refusal is in the vendored engine, which the app does not patch:
+Boann 14.14.0 runs run-on on the quadtree. Each fine cell under a coarse leaf soaks at its
+own standing depth and soil (the leaf's one level is poured over its fine beds, lowest
+first), then the volume lost comes back off the one leaf level. The engine work is in
+`vendor/boann/boann/hydro/engine_accq.py` and `engine_fvq.py` (`take_water`, the `loss_end`
+run-on block, and `refuse` no longer stopping on `lo.runon`).
 
-- `vendor/boann/boann/hydro/engine_accq.py`, `refuse` (`lo.runon`)
-- `vendor/boann/boann/hydro/engine_fvq.py`, `refuse` (`lo.runon`)
+The app side of this change:
 
-The app repeats that stop before the run, in `boann_app/checks.py` (the message
-"Ponded water soaking in (run-on) does not run on the quadtree").
+- Re-vendored the engine: `python tools/vendor_boann.py` → `BOANN.lock` now reads
+  `boann 14.14.0 c6b3199`.
+- Dropped the pre-run stop in `boann_app/checks.py` that refused run-on on the quadtree.
+- The study/feature-matrix tests now assert the quadtree run-on combination is allowed.
 
-### How to run it today
+### Known behaviour (a sub-grid closure, not a defect)
 
-Use the uniform grid. That is the run Boann will accept.
-
-1. Open the study. On Area and accuracy, set Grid to uniform.
-2. On Water, turn Losses on. Method: Green-Ampt. Pick a soil texture and a starting wetness.
-3. Tick "Ponded water soaks in too".
-4. Check, then Run.
-
-The same study on the quadtree is stopped by the check, with the red item above. Turning
-run-on off lets the quadtree run; rain losses, frozen ground, snowmelt and return flow
-still run on quadtree acc and fv.
-
-From a case file the same split is:
-
-```
-boann run model/case.toml
-```
-
-with `[mesh] kind = "uniform"` when `[losses]` has `runon = true`. The quadtree engines
-print the refusal and exit if both are set.
-
-### What is needed to allow it on the quadtree
-
-A change in the Boann repository, then a new vendored copy (`python tools/vendor_boann.py`
-and `BOANN.lock`). The app check can be dropped only after `engine_accq.refuse` and
-`engine_fvq.refuse` no longer raise on `runon`.
-
-The engine work is to soak each fine cell under a coarse leaf at that fine cell's own
-depth and soil, then put the volume lost back onto the one coarse level. Until that
-exists, do not remove the stop in `checks.py`: the run would fail inside Boann anyway.
-
-No extra file is required from this repository. The two `refuse` functions are the spec.
+On a mesh of fine cells only, the quadtree reproduces the uniform engine (the depth field
+bit-for-bit, the summed totals to within float rounding). On coarse leaves it soaks
+somewhat less than the uniform grid: a leaf holds one level, and pouring that level over
+its fine beds concentrates the water into the low beds, so a concave `min(depth, room)`
+soaks less than the uniform grid would with every fine cell at its own depth. That is the
+cost of one level per leaf (the same approximation the quadtree already makes for flow,
+the rain factor and return flow), not a mass error — the mass check closes. Localising
+run-on to a fine sub-mesh is the lever to shrink the gap if a study needs it.
 
 ## 2. DG2 sign-off
 

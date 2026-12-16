@@ -254,6 +254,29 @@ def resolve_units(par):
     return z_str, xy_str
 
 
+def enforce_si(par, par_dir):
+    """Refuse a case Boann cannot solve in SI: a coordinate system in feet or degrees, or grid
+    units declared in feet. This is the guard ``boann run`` applies before a run (cli.run); calling
+    it from every engine's ``run_par`` makes the SI basis intrinsic to the engine rather than
+    CLI-only, so a library embedder or a ``python -m boann.hydro.engine_* case.par`` run gets the
+    same stop instead of a silently wrong answer (a feet grid read as metres inflates depths
+    ~3.28x). A case with no coordinate system and metre (or undeclared) grid units passes untouched.
+    Raises EngineError. Boann 14.11.4."""
+    from . import crs_units, outputs           # lazy: avoid an import cycle with deckio
+    crs = outputs.case_crs(par, par_dir)        # ValueError on a malformed crs/.prj is a stop
+    trouble = crs_units.unit_problem(crs)
+    if trouble:
+        raise EngineError(crs_units.stop_message(
+            trouble, crs.source, crs=crs, key=par.get("crs") not in (None, True, ""),
+            declared=declared_feet(par)))
+    # the feet/unknown z_units or xy_units stop; the "assumed metres" advisory it also raises is
+    # left to the run's stats path (outputs.post_run records it in run.json), so running this on
+    # every engine entry does not double-warn the CLI (which resolves units for stats itself)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resolve_units(par)
+
+
 def read_par(path):
     """{keyword: value or True} from a .par deck file."""
     par = {}
@@ -265,6 +288,21 @@ def read_par(path):
             p = line.split(None, 1)
             par[p[0].lower()] = p[1].strip() if len(p) > 1 else True
     return par
+
+
+def _check_series(name, ts, vals):
+    """Reject a time series whose times go backwards or that holds a non-finite number, as
+    bc9.Series does for the other solvers (Boann audit M1: NIT read its .bdy / .rain series
+    through deckio, which skipped these checks, so a mistyped or NaN hydrograph ran silently
+    wrong where every other solver refused it). Raises ValueError (deckio._load turns it into an
+    EngineError that names the file)."""
+    ts = np.asarray(ts, dtype=float)
+    vals = np.asarray(vals, dtype=float)
+    if ts.size and np.any(np.diff(ts) < 0.0):
+        raise ValueError("series '{}': its times go backwards".format(name))
+    if not (np.all(np.isfinite(ts)) and np.all(np.isfinite(vals))):
+        raise ValueError("series '{}': it holds a value that is not a number".format(name))
+    return ts, vals
 
 
 def read_bdy(path):
@@ -290,7 +328,7 @@ def read_bdy(path):
             i += 1
         if not vals:
             raise ValueError("series '{}' has no values".format(name))
-        out[name] = (np.asarray(ts), np.asarray(vals))
+        out[name] = _check_series(name, ts, vals)
     return out
 
 
@@ -318,10 +356,11 @@ def read_rain(path):
         ts.append(float(t) * scale)
     if len(vals) < n or not vals:
         raise ValueError("the rainfall file has {} of the {} values it announces".format(len(vals), n))
-    rate = np.asarray(vals) / (1000.0 * 3600.0)        # mm/hr -> m/s
+    ts, rate = _check_series("rainfall", ts, vals)
+    rate = rate / (1000.0 * 3600.0)                    # mm/hr -> m/s
     if (rate < 0).any():
         raise ValueError("negative rainfall rates (evaporation) are not supported")
-    return np.asarray(ts), rate
+    return ts, rate
 
 
 def read_bci(path):

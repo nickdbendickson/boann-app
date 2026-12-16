@@ -555,6 +555,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
         if log:
             log(msg)
     d = Deck(par_path)
+    dio.enforce_si(d.par, d.wd)                          # SI gate: not CLI-only (L1)
     for n in d.notes:
         say(n)
     for n in roughness.note_lines(d):
@@ -605,6 +606,9 @@ def _run(d, bk, progress, cancel, say):
     def apply_bed(t):
         z = eng.grid("z")
         zz = np.array(z, np.float64)
+        if d.breach.waiting():                   # 14.13.0 level trigger
+            wr, wc = d.breach.watch_rows, d.breach.watch_cols
+            d.breach.check(t, h_now()[wr, wc], zz[wr, wc])
         n = d.breach.apply(zz, t)
         if n:
             z[...] = zz
@@ -715,67 +719,74 @@ def _run(d, bk, progress, cancel, say):
             "losses": {"state": lo.state(), "plan": loss_plan} if lo is not None else None},
             tracker=trk)
 
-    while t < d.sim_time - 1e-9 * d.sim_time:
-        if cancel is not None and cancel():
-            raise Cancelled("cancelled")
-        while ei < len(events) and events[ei] <= t + 1e-9 * max(1.0, t):
-            ei += 1
-        t_end = float(events[ei]) if ei < len(events) else d.sim_time
-        if lo is not None and t >= loss_plan["t_next"] - 1e-9 * max(1.0, t):
-            loss_end()
-            # a new loss interval (or a resumed run): each cell's share of its rain
-            t_next = min(lo.next_time(t), d.sim_time)
-            f = lo.plan(t, t_next)
-            if eng.loss:
-                eng.set_rain_factor(f)
-            loss_plan.update(t_next=t_next, sumf=float(np.sum(f[d.valid], dtype=np.float64)))
-        # a front moves at most one cell a step, so a window grown by the batch's step count
-        # (+2) holds every cell the batch can wet; the batch's steps are capped to that count
-        # steps to the batch's end or the next mass row, whichever is first (a step past either
-        # is a wasted launch on a GPU); a short guess only costs another batch
-        smax = float(bk.arrays["st"][ab.S_SMAX])
-        stop = min(t_end, next_mass) if next_mass > t else t_end
-        est = (stop - t) / min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 1.0
-        nst = int(min(BATCH_STEPS, math.ceil(est) + 2))
-        if not eng.set_window(nst + 2):
-            # nothing wet and nothing that can wet: jump to the next event
-            t_new, landed, bt = t_end, True, dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0,
-                                                  steps=0, mindt=0.0, lastdt=0.0, qin=0.0,
-                                                  qout=0.0)
-        else:
-            t_new, landed, bt = eng.batch(t, t_end, next_mass, nst)
-        for k in ("vin", "vout", "clip"):
-            tot[k] += bt[k]
-        if lo is not None and eng.loss:
-            # the kernels added bt["rain"] (m) x each cell's factor: net = depth x sum of factors
-            _g, _n, mel = lo.commit(bt["rain"])
-            tot["rain"] += bt["rain"] * dx2 * loss_plan["sumf"]
-            tot["rain_gross"] += bt["rain"] * dx2 * lo.sumw
-            tot["loss"] += bt["rain"] * dx2 * (lo.sumw - loss_plan["sumf"])
-            tot["melt"] += mel * dx2
-        else:
-            tot["rain"] += bt["rain"] * dx2 * nvalid
-        tot["steps"] += bt["steps"]
-        if bt["steps"]:
-            mindt_int[0] = min(mindt_int[0], bt["mindt"])
-            lastdt, qin, qout = bt["lastdt"], bt["qin"], bt["qout"]
-        t = t_new
-        if landed:
-            key = round(t, 9)
-            if d.breach is not None and key in bed_times:
-                apply_bed(t)
-            if key in snap_k and not d.depthoff:
-                dio._write_asc(_wd_name(root, snap_k[key]), np.where(d.valid, h_now(), NODATA),
-                               d.xll, d.yll, d.dx)
-        while t >= next_mass - 1e-9 * max(1.0, next_mass):
-            write_row(t, qin, qout, lastdt)
-            next_mass += d.massint
-        if trk is not None and trk.due(t):
-            track(t)
-        if ck is not None and ck.interval > 0 and ck.due(t) and t < d.sim_time - 1e-9 * d.sim_time:
-            checkpoint(t)
-        if progress:
-            progress(t, d.sim_time)
+    try:        # M3: abort the tracker's NetCDF if the loop is cancelled or fails
+        while t < d.sim_time - 1e-9 * d.sim_time:
+            if cancel is not None and cancel():
+                raise Cancelled("cancelled")
+            while ei < len(events) and events[ei] <= t + 1e-9 * max(1.0, t):
+                ei += 1
+            t_end = float(events[ei]) if ei < len(events) else d.sim_time
+            if lo is not None and t >= loss_plan["t_next"] - 1e-9 * max(1.0, t):
+                loss_end()
+                # a new loss interval (or a resumed run): each cell's share of its rain
+                t_next = min(lo.next_time(t), d.sim_time)
+                f = lo.plan(t, t_next)
+                if eng.loss:
+                    eng.set_rain_factor(f)
+                loss_plan.update(t_next=t_next, sumf=float(np.sum(f[d.valid], dtype=np.float64)))
+            # a front moves at most one cell a step, so a window grown by the batch's step count
+            # (+2) holds every cell the batch can wet; the batch's steps are capped to that count
+            # steps to the batch's end or the next mass row, whichever is first (a step past either
+            # is a wasted launch on a GPU); a short guess only costs another batch
+            smax = float(bk.arrays["st"][ab.S_SMAX])
+            stop = min(t_end, next_mass) if next_mass > t else t_end
+            est = (stop - t) / min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 1.0
+            nst = int(min(BATCH_STEPS, math.ceil(est) + 2))
+            if not eng.set_window(nst + 2):
+                # nothing wet and nothing that can wet: jump to the next event
+                t_new, landed, bt = t_end, True, dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0,
+                                                      steps=0, mindt=0.0, lastdt=0.0, qin=0.0,
+                                                      qout=0.0)
+            else:
+                t_new, landed, bt = eng.batch(t, t_end, next_mass, nst)
+            for k in ("vin", "vout", "clip"):
+                tot[k] += bt[k]
+            if lo is not None and eng.loss:
+                # the kernels added bt["rain"] (m) x each cell's factor: net = depth x sum of factors
+                _g, _n, mel = lo.commit(bt["rain"])
+                tot["rain"] += bt["rain"] * dx2 * loss_plan["sumf"]
+                tot["rain_gross"] += bt["rain"] * dx2 * lo.sumw
+                tot["loss"] += bt["rain"] * dx2 * (lo.sumw - loss_plan["sumf"])
+                tot["melt"] += mel * dx2
+            else:
+                tot["rain"] += bt["rain"] * dx2 * nvalid
+            tot["steps"] += bt["steps"]
+            if bt["steps"]:
+                mindt_int[0] = min(mindt_int[0], bt["mindt"])
+                lastdt, qin, qout = bt["lastdt"], bt["qin"], bt["qout"]
+            t = t_new
+            if landed:
+                key = round(t, 9)
+                if d.breach is not None and key in bed_times:
+                    apply_bed(t)
+                if key in snap_k and not d.depthoff:
+                    dio._write_asc(_wd_name(root, snap_k[key]), np.where(d.valid, h_now(), NODATA),
+                                   d.xll, d.yll, d.dx)
+            while t >= next_mass - 1e-9 * max(1.0, next_mass):
+                write_row(t, qin, qout, lastdt)
+                next_mass += d.massint
+            if trk is not None and trk.due(t):
+                track(t)
+            if ck is not None and ck.interval > 0 and ck.due(t) and t < d.sim_time - 1e-9 * d.sim_time:
+                checkpoint(t)
+            if progress:
+                progress(t, d.sim_time)
+    except BaseException:
+        # any failure or a cancel: the NetCDF frame file is not a finished product, so drop
+        # its handle and remove it rather than leave one that looks complete.
+        if trk is not None:
+            trk.abort()
+        raise
     if lo is not None:
         loss_end()
     # results
@@ -871,6 +882,11 @@ def _run(d, bk, progress, cancel, say):
             "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
+    if d.breach is not None and d.breach.trigger is not None:     # 14.13.0
+        stats["breach_trigger"] = d.breach.stats()
+        tt = stats["breach_trigger"]["triggered_at_s"]
+        say("breach trigger: " + ("started the breach at {:g} s".format(tt) if tt is not None
+            else "never met; the breach was not cut"))
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if trk is not None:
         stats.update(trk.finish(root))

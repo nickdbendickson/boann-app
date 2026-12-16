@@ -100,7 +100,7 @@ BRIDGE_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv", "nit")
 BREAKLINE_SOLVERS = ("acc", "fv", "fv2", "dg2", "subfv")
 # Rainfall, and the losses that ride on it (SCS, Green-Ampt, snowmelt, return flow):
 # acc, fv, fv2 (14.10), dg2 (14.8), nit. Sub-grid FV still refuses rainfall (and snowmelt,
-# which the deck reader turns into rainfall). Quadtree acc/fv run losses except run-on.
+# which the deck reader turns into rainfall). Quadtree acc/fv run losses, run-on included (14.14).
 LOSS_SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 RAIN_SOLVERS = ("acc", "fv", "fv2", "dg2", "nit")
 # Weirs, roads, gates, pumps (structurefile): the same uniform solvers as culverts.

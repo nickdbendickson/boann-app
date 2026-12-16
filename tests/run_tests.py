@@ -444,14 +444,14 @@ class StudyTests(unittest.TestCase):
                       "losses": {"method": "none", "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
             self.assertFalse(any("nothing puts water" in t for t in checks.blocking(f)), f)
-            # quadtree acc/fv run losses; run-on is still refused
+            # quadtree acc/fv run losses, run-on included (Boann 14.14.0)
             s.update({"mesh": "quadtree"})
             f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "greenampt", "runon": True,
                                  "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
-            self.assertTrue(any("run-on" in t for t in checks.blocking(f)), f)
+            self.assertFalse(checks.blocking(f), f)
         finally:
             engine.losses_level = old
 
@@ -538,8 +538,8 @@ class StudyTests(unittest.TestCase):
             "subfv", rain=rain, inflows=[], losses=losses)))
         self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=losses))
         self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=losses))
-        self.assertTrue(any("run-on" in t for t in stops(
-            "acc", mesh="quadtree", rain=rain, inflows=[], losses=runon)))
+        self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=runon))
+        self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=runon))
         self.assertFalse(stops("fv2", rain=rain, inflows=[], losses=runon))
         road = {"name": "rd", "kind": "road", "pts": [[x0 + 200, y0 - 30], [x0 + 200, y0 + 30]],
                 "culvert": "missing"}

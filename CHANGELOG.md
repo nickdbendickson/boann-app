@@ -2,6 +2,19 @@
 
 ## 0.7.0
 
+- Ponded water soaking in (run-on) now runs on the quadtree acc and fv solvers, so the app no
+  longer stops that combination. `boann_app/checks.py` drops the pre-run refusal, and the study
+  and feature-matrix tests assert it is allowed; `docs/remaining-signoff.md` item 1 is done. On a
+  mesh of fine cells only the quadtree matches the uniform engine (depth field bit-for-bit); on
+  coarse leaves it soaks somewhat less, a one-level-per-leaf sub-grid closure, not a mass error.
+- Boann 14.14.0 (boann repo c6b3199), was 14.11.3. 14.14.0: run-on on the quadtree acc (accq)
+  and fv1 (fvq) engines -- each fine cell soaks at its own pour depth and the volume comes back
+  off the one leaf level; the mass check stays exact and `runon_m3` is reported; off by default,
+  so a deck without `runon` runs bit-for-bit as before. 14.13.0: `boann score` (new `score.py`)
+  scores a peak-depth map against a reference flood map (hit rate, CSI, F1, MCC, bias); no run
+  changes. 14.12.0: standalone-package completion (ensemble drop-fraction refusal, optional
+  external solver, embedder contract, release smoke, prebuilt HASHES writer). 14.13.1-14.13.3:
+  smaller culvert and packaging fixes; no earlier result moves.
 - NIT writes a fine DEM and a sub-grid factor, the same way sub-grid FV does, so the solver
   cells are the cell size asked for. Boann's own default of 4 is no longer left to coarsen
   the grid a second time. The factor is 1 to 16 (sub-grid FV stays 1 to 8).
