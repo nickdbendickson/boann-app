@@ -67,9 +67,14 @@ No extra file is required from this repository. The two `refuse` functions are t
 
 DG2 is Boann's discontinuous Galerkin solver (`solver` `dg2` in Advanced). Up to Boann 11
 its reconstruction had to be rewritten clean-room. Boann 12.0.0 did that rewrite. The copy
-in this app was checked at Boann 13.1.0. Since then DG2 has gained rainfall, structures,
-culverts, bridges and breaklines (Boann 14.11.1 and later, see `CHANGELOG.md`). That later
-work has not been through the same check.
+in this app was checked at Boann 13.1.0, at DG2 engine version 0.4.0. Since then DG2 has
+gained, in order: FREE-edge reconstruction (Boann 14.0.0), culverts and bridges (14.4.0),
+breaklines (14.5.0), Wu eddy viscosity and depth-varying n with ice (14.6.0, both off by
+default), rainfall (14.8.0), and weirs, roads, gates and pumps (14.9.0) — see `CHANGELOG.md`
+and the engine's own version log in `engine_dg2.py`. The FREE-edge change moves existing
+results at FREE edges; the rest are new-input-only. That later work has not been through the
+same check. `docs/dg2-signoff-technical-record.md` is a technical characterization of exactly
+what changed since 13.1.0, prepared to support (not replace) the sign-off below.
 
 Until someone signs that off, public builds leave DG2 out. A public build is a `v*` tag,
 a hand run of the bundle workflow with "public" ticked, and every pull-request build.
@@ -124,9 +129,19 @@ that a newly added DG2 file would fail the strip.
 A person who did not write the post-13.1.0 DG2 changes reads the three files above
 against the 12.0.0 clean-room rewrite and records, in the repository:
 
-- that the rainfall, structures, culverts, bridges and breaklines added since 13.1.0
-  are the same clean-room code, or
+- that the features added since 13.1.0 — FREE edges, culverts, bridges, breaklines, Wu eddy
+  viscosity, depth-varying n with ice, rainfall, and weirs/roads/gates/pumps — are the same
+  clean-room code, or
 - what was rewritten and where.
+
+`docs/dg2-signoff-technical-record.md` sets this out per feature and leaves a concrete
+checklist for the signer: eight routines annotated in-code as byte-for-byte ports of the FV1
+kernels, to diff against `kernels_fv.metal` and confirm the `test_metalflood` /
+`test_boann_structure` guards (`mf_zfind`, `mf_crest`, `mf_crest_cap`, `mf_villemonte`,
+`mf_series_ro`, `mf_structure`, `mf_bridge_cap`, `mf_pump`); three own-DG2-code items to
+review for provenance directly (Wu eddy viscosity — the highest risk, citing Collecutt, Gao
+& Syme 2020; depth-varying n/ice; and the culvert modal f-scaling); and the FREE-edge
+reconstruction, which needs a numerical-equivalence review because it moves existing results.
 
 After that record is in `CHANGELOG.md` and the README section "Public builds leave DG2
 out" is updated, remove `--no-dg2` from tag builds in `bundle.yml` and `qgis-plugin.yml`
