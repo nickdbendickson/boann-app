@@ -64,6 +64,10 @@ def picture(study, key, max_side=900, base=True):
     if key == "hclass":
         g, classes = results._hazard(study)
         depth = results.read_grid(res, "run.max").z
+    elif key == "ens_hmax":                         # a class grid: paint categorical, like hclass
+        g = results.read_grid(os.path.join(res, "ensemble"), ens[key])
+        classes = np.nan_to_num(g.z).round().astype(int)
+        depth = g.z
     elif key in ens:
         g = results.read_grid(os.path.join(res, "ensemble"), ens[key])
         depth = g.z if key != "ens_prob" else np.where(np.isfinite(g.z), 1.0, np.nan)
