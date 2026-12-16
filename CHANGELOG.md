@@ -2,6 +2,7 @@
 
 ## 0.7.0
 
+- Fix the QGIS integration test's synthetic DEM projection so GDAL recognizes its CRS.
 - NIT writes a fine DEM and a sub-grid factor, the same way sub-grid FV does, so the solver
   cells are the cell size asked for. Boann's own default of 4 is no longer left to coarsen
   the grid a second time. The factor is 1 to 16 (sub-grid FV stays 1 to 8).

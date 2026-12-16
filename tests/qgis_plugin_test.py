@@ -48,6 +48,7 @@ try:
     dem_path, src = valley(tmp)
     dem = QgsRasterLayer(dem_path, "valley")
     check(dem.isValid(), "the valley DEM loads")
+    check(dem.crs().authid() == "EPSG:26914", "the valley DEM has its UTM CRS")
     QgsProject.instance().addMapLayer(dem)
     cul = QgsVectorLayer("LineString?crs=EPSG:26914&field=name:string&field=shape:string"
                          "&field=rise:double&field=barrels:integer", "culverts", "memory")
