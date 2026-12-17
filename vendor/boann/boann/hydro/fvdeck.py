@@ -17,6 +17,7 @@ import os
 import numpy as np
 
 from . import bc9
+from . import breach_trigger as btr
 from . import breakline as brk
 from . import bridge as br
 from . import culvert as cv
@@ -421,6 +422,16 @@ class TerrainBreach:
         self._pool_t = None
         self._pool_v = None
         self._dvin = 0.0
+        # 14.13.0: optional level-and-duration start (breach_trigger.py). While it waits, the
+        # bed is not touched and next_u walks the check grid start_s + k * update_s.
+        try:
+            self.trigger = btr.LevelTrigger.from_spec(spec)
+        except btr.TriggerError as e:
+            raise EngineError(str(e))
+        if self.trigger is not None:
+            self.next_u = self.start_s
+            wr, wc = btr.watch_cells(self.rows, self.cols, deck.valid)
+            self.watch = wr * nx + wc
 
     @classmethod
     def read(cls, deck, path):
@@ -505,9 +516,42 @@ class TerrainBreach:
         self._k += 1
         self.next_u = self.times[self._k] if self._k < len(self.times) else None
 
+    def _waiting(self):
+        return self.trigger is not None and self.trigger.fired_at is None
+
+    def finish(self, eng, t):
+        """At the end of the run: a level trigger still waiting gets its check at t (sim_time),
+        as the ACC engines' last bed update does, so one first met there is recorded (and cut,
+        with no time left to flow). Nothing for a breach without a trigger or one already
+        started, so those runs keep their bits."""
+        if self._waiting():
+            self.catch_up(eng, t)
+
+    def _level(self, eng):
+        """Highest water surface (datum) on the wet watch cells now (the bed is still z0)."""
+        get = getattr(eng, "breach_depth", None)
+        h = get(self.watch) if get is not None else eng.h2().ravel()[self.watch]
+        z = np.asarray(eng.a["z"][self.watch], np.float64) + eng.zref
+        return btr.surface(h, z)
+
+    def _check(self, eng, t):
+        """Walk the check grid up to t; on the first check that meets the rule the breach
+        starts there and forms as a fixed start_s breach from that time."""
+        while self._waiting() and t >= self.next_u - 1e-6:
+            tc = self.next_u
+            if self.trigger.observe(tc, self._level(eng)):
+                self.start_s = tc
+                self.times = self._times()
+                self._k = 0
+                self.next_u = self.times[0]
+                return
+            self.next_u = tc + self.update_s
+
     def catch_up(self, eng, t):
         applied = False
-        while self.next_u is not None and t >= self.next_u - 1e-6:
+        if self._waiting():
+            self._check(eng, t)
+        while not self._waiting() and self.next_u is not None and t >= self.next_u - 1e-6:
             self.apply(eng)
             applied = True
         # A row at the model time of each bed update, and then at least every update_s while
@@ -572,6 +616,9 @@ class TerrainBreach:
     def stats(self):
         frac = self._frac(self.last_t) if self.last_t is not None else 0.0
         invert = self.invert_start - frac * (self.invert_start - self.invert_final)
-        return {"updates": self.updates,
-                "final_invert_m": float(invert),
-                "final_bottom_width_m": float(self.bottom_w * frac)}
+        out = {"updates": self.updates,
+               "final_invert_m": float(invert),
+               "final_bottom_width_m": float(self.bottom_w * frac)}
+        if self.trigger is not None:
+            out.update(self.trigger.stats())
+        return out

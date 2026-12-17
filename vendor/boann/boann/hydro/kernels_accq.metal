@@ -105,6 +105,7 @@ typedef float real;
 #define U_WORDS 8
 #define A9_FIXQ 1.0e-4f   // m3/s per unit of the edge rate totals
 #define A9_FIXV 1.0e-6f   // m3 per unit of the clamped total
+#define A9_FIXMAX 4294967040.0f   // largest float32 <= UINT_MAX (0xFFFFFF00): saturate the fixed-point conversion here (M2)
 
 // row accumulators (CPU): A9_RW words per row of a dispatch
 #define R_EIN 0
@@ -921,7 +922,10 @@ kernel void k_fscale(AQ_ARGS) {
         rows[gid.y * A9_RW + R_EOUT] += eout;
     }
 #elif defined(MF_OCL)
-    const uint ui = uint(ein / A9_FIXQ + 0.5f), uo = uint(eout / A9_FIXQ + 0.5f);
+    // saturate the fixed-point conversion below UINT_MAX (M2): uint(x) for x > UINT_MAX is
+    // undefined in OpenCL C and wraps small, understating the edge-flow diagnostic
+    const uint ui = uint(a9_min(ein / A9_FIXQ + 0.5f, A9_FIXMAX)),
+               uo = uint(a9_min(eout / A9_FIXQ + 0.5f, A9_FIXMAX));
     if (ui != 0u) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_EIN], ui, memory_order_relaxed);
     }
@@ -929,7 +933,8 @@ kernel void k_fscale(AQ_ARGS) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_EOUT], uo, memory_order_relaxed);
     }
 #else
-    uint ui = uint(ein / A9_FIXQ + 0.5f), uo = uint(eout / A9_FIXQ + 0.5f);
+    uint ui = uint(a9_min(ein / A9_FIXQ + 0.5f, A9_FIXMAX)),        // saturate below UINT_MAX (M2)
+         uo = uint(a9_min(eout / A9_FIXQ + 0.5f, A9_FIXMAX));
     ui = simd_sum(ui);
     uo = simd_sum(uo);
     if (simd_is_first()) {
@@ -1022,12 +1027,12 @@ kernel void k_cont(AQ_ARGS) {
         rows[gid.y * A9_RW + R_CLIP] += clip;
     }
 #elif defined(MF_OCL)
-    const uint uc = uint(clip / A9_FIXV + 0.5f);
+    const uint uc = uint(a9_min(clip / A9_FIXV + 0.5f, A9_FIXMAX));   // saturate below UINT_MAX (M2)
     if (uc != 0u) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_CLIP], uc, memory_order_relaxed);
     }
 #else
-    uint uc = uint(clip / A9_FIXV + 0.5f);
+    uint uc = uint(a9_min(clip / A9_FIXV + 0.5f, A9_FIXMAX));         // saturate below UINT_MAX (M2)
     uc = simd_sum(uc);
     if (simd_is_first() && uc != 0u) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_CLIP], uc, memory_order_relaxed);

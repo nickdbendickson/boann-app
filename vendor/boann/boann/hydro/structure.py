@@ -215,6 +215,12 @@ def read_structures(path):
         cs = g.get("coordinates") or []
         xy = [(float(c[0]), float(c[1])) for c in cs]
         z = [float(c[2]) for c in cs] if cs and all(len(c) >= 3 for c in cs) else None
+        # reject NaN / Infinity before they reach bl.snap's int(round(...)) (Boann audit L5:
+        # an Infinity coordinate raised a raw OverflowError, a NaN a raw ValueError)
+        if not all(math.isfinite(v) for pt in xy for v in pt) or (
+                z is not None and not all(math.isfinite(v) for v in z)):
+            raise StructureError("{}: {} {} has a coordinate or height that is not a finite "
+                                 "number (NaN or Infinity)".format(path, kind, name))
         out.append(Structure(name, kind, xy, z, props))
     return out
 

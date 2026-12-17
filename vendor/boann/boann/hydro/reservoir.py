@@ -533,6 +533,13 @@ class Reservoir:
         br.check_start(t, st.level(v))
         record(t, v)
         n = int(math.ceil(t_end / dt - 1e-9))
+        # dt_s > 0 is checked at load, but a tiny positive dt_s still makes n (and the per-step
+        # rows list) astronomically large: bound it (Boann audit L8). 2e7 RK4 steps is far above
+        # any real routing (48 h at dt_s 2 s is ~86k steps).
+        if n > 20_000_000:
+            raise ReservoirError(
+                "dt_s {:g} s is too small for a {:g} s routing ({:,} steps): raise dt_s".format(
+                    dt, t_end, n))
         for k in range(n):
             h = min(dt, t_end - t)
             k1 = deriv(t, v)
@@ -629,13 +636,17 @@ def _dem_header(path):
 
 
 def write_table(path, table):
-    """The routed table as CSV (results/<resroot>.reservoir.csv), its folder made if need be."""
+    """The routed table as CSV (results/<resroot>.reservoir.csv), its folder made if need be.
+    Written to a temp file and renamed (Boann audit L6), so a crash mid-write never leaves a
+    half-written table that looks complete."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        keys = list(table)
+    tmp = path + ".part"
+    keys = list(table)
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(",".join(keys) + "\n")
         for r in zip(*(table[k] for k in keys)):
             f.write(",".join("" if not np.isfinite(x) else "{:.6g}".format(x) for x in r) + "\n")
+    os.replace(tmp, path)
 
 
 TW_NAME = "reservoir_tw"

@@ -111,6 +111,7 @@ typedef float real;
 #define U_WORDS 8
 #define A9_FIXQ 1.0e-4f   // m3/s per unit of the edge rate totals
 #define A9_FIXV 1.0e-6f   // m3 per unit of the clamped total
+#define A9_FIXMAX 4294967040.0f   // largest float32 <= UINT_MAX (0xFFFFFF00): saturate the fixed-point conversion here (M2)
 
 // row accumulators (CPU): A9_RW words per row of a dispatch
 #define R_EIN 0
@@ -1239,8 +1240,14 @@ kernel void k_update(A9_ARGS) {
     // OpenCL: one atomic per cell that has a nonzero total (edge cells and clamped cells only,
     // so few), no subgroup sum. On PoCL's CPU device a subgroup total was added by every
     // work-item of a row (edge outflow nx times too large, Boann 9.0.0 CI).
-    const uint ui = uint(ein / A9_FIXQ + 0.5f), uo = uint(eout / A9_FIXQ + 0.5f);
-    const uint uc = uint(clip / A9_FIXV + 0.5f);
+    // clamp the fixed-point conversion below UINT_MAX: uint(x) for x > UINT_MAX is undefined in
+    // OpenCL C and wraps to a small value, which would make the mass-balance diagnostic understate
+    // the edge/clipped volume (M2). Saturating high over-reports instead -- the conservative way to
+    // fail. The per-step accumulator (ust, reset each step) can still saturate past ~4295 m3 of clip
+    // in one step; a complete fix needs a wider accumulator and GPU hardware to validate.
+    const uint ui = uint(a9_min(ein / A9_FIXQ + 0.5f, A9_FIXMAX)),
+               uo = uint(a9_min(eout / A9_FIXQ + 0.5f, A9_FIXMAX));
+    const uint uc = uint(a9_min(clip / A9_FIXV + 0.5f, A9_FIXMAX));
     if (ui != 0u) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_EIN], ui, memory_order_relaxed);
     }
@@ -1251,8 +1258,9 @@ kernel void k_update(A9_ARGS) {
         atomic_fetch_add_explicit((device atomic_uint*)&ust[U_CLIP], uc, memory_order_relaxed);
     }
 #else
-    uint ui = uint(ein / A9_FIXQ + 0.5f), uo = uint(eout / A9_FIXQ + 0.5f);
-    uint uc = uint(clip / A9_FIXV + 0.5f);
+    uint ui = uint(a9_min(ein / A9_FIXQ + 0.5f, A9_FIXMAX)),       // saturate below UINT_MAX (M2)
+         uo = uint(a9_min(eout / A9_FIXQ + 0.5f, A9_FIXMAX));
+    uint uc = uint(a9_min(clip / A9_FIXV + 0.5f, A9_FIXMAX));
     ui = simd_sum(ui);
     uo = simd_sum(uo);
     uc = simd_sum(uc);

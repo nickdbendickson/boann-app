@@ -423,9 +423,6 @@ def loss_checks(c, q, solver, src):
     if solver not in LOSS_SOLVERS:
         out.append(("stop", "Losses run on {}; pick one of those (now {}).".format(
             solver_phrase(LOSS_SOLVERS), solver)))
-    if c.get("mesh") == "quadtree" and q.get("runon"):
-        out.append(("stop", "Ponded water soaking in (run-on) does not run on the quadtree. "
-                    "Use the uniform grid, or turn run-on off."))
     if not c["rain"] and not q["melt"] and not (q["runon"] and c["inflows"]):
         out.append(("warn", "The losses act on rain and snowmelt (and, with ponded water "
                     "soaking in, on inflow water); this study has none, so they do nothing."))

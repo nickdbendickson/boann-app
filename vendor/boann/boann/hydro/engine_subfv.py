@@ -317,6 +317,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
             log(msg)
 
     deck = Deck(par_path)
+    bl.enforce_si(deck.par, os.path.dirname(os.path.abspath(par_path)))   # SI gate: not CLI-only (L1)
     mfe.refuse_rain(deck, "sub-grid FV")
     mfe.refuse_breach(deck, "sub-grid FV")
     mfe.refuse_levels(deck, "sub-grid FV")

@@ -4,7 +4,7 @@
              kernels, their CPU build, the deck reader, the standalone command line (boann.py)
     grid/    BoannGrid, the terrain conditioner (was DamSafety_Runner/core/metalterrain): fill,
              flow, burn, condition, audit, culverts
-    FILES.json   sha256 of every file here and BOANN_VERSION (tools/boann_files.py; CI checks it)
+    FILES.json   sha256 of every file here and BOANN_VERSION (regenerated at release; CI checks it)
 
 The Runner's core/metalflood and core/metalterrain and Screening's core/metalflood are two-line
 shims onto these packages (DamSafety_Core/alias.py), so their old import paths keep working.
@@ -12,6 +12,11 @@ Boann's version is hydro/version.BOANN_VERSION.
 
 Public flood-engine entry points are re-exported here for `from boann import run_par, available`.
 Importing this package still loads only hydro's public API (not the grid conditioner).
+
+Boann solves in SI: every run_par refuses a case whose coordinate system or declared grid units are
+in feet or degrees (deckio.enforce_si), the same stop the `boann` command line applies, so an
+embedder cannot get a silently wrong answer from a feet grid read as metres. Supply metre grids and
+declare 'z_units metres' / 'xy_units metres' in the deck.
 """
 from .hydro import (  # noqa: F401
     BOANN_VERSION,

@@ -284,10 +284,21 @@ def _subgroups_wanted(cl, dev):
     """The -cl-std the subgroup build uses ("CL2.0" / "CL3.0"), or "" for the one-work-item
     build: the device compiles OpenCL C 2.0 or newer and has subgroups (cl_khr_subgroups or
     cl_intel_subgroups; OpenCL C 3.0 also needs the __opencl_c_subgroups feature).
-    DAMSAFETY_MF_CL_SUBGROUPS=0 / 1 turns it off / insists on it."""
+    DAMSAFETY_MF_CL_SUBGROUPS=0 / 1 turns it off / insists on it.
+
+    Boann 14.13.0: by default only a GPU gets the subgroup build. On a CPU OpenCL (PoCL 5 to 7,
+    the CI device) its subgroup reductions give a wrong time-step minimum: the ACC test valley
+    took 7,119 steps for 300 s against the CPU build's 94 (with them off: 94), so every run was
+    ~75x slower and a few drifted. A CPU device gains nothing from subgroups; GPUs (Intel Arc,
+    checked against the CPU build) keep them."""
     want = os.environ.get("DAMSAFETY_MF_CL_SUBGROUPS", "auto").strip().lower()
     if want in ("0", "no", "off", "false"):
         return ""
+    if want not in ("1", "yes", "on", "true"):
+        typ = _c.c_uint64.from_buffer_copy(
+            _info(cl, cl.clGetDeviceInfo, dev, CL_DEVICE_TYPE).raw[:8]).value
+        if not typ & CL_DEVICE_TYPE_GPU:
+            return ""
     ext = _info(cl, cl.clGetDeviceInfo, dev, CL_DEVICE_EXTENSIONS).value.decode(errors="replace")
     has = "cl_khr_subgroups" in ext.split() or "cl_intel_subgroups" in ext.split()
     vers = _c_versions(cl, dev)

@@ -28,7 +28,10 @@ as on the uniform grid. The .pool file reads the pool from the leaves whose fine
 under the pool mask: the water they hold, and the net discharge across the faces round them.
 
 Rainfall losses (1.3.0, Boann 13.8.0): losses.py on the fine grid; a leaf's share of the rain is
-the mean of its fine cells', return flow lands on the leaf over its fine cells. Run-on is refused.
+the mean of its fine cells', return flow lands on the leaf over its fine cells. Run-on (1.4.0,
+Boann 14.14.0): each fine cell soaks the water standing on it at its own pour depth (h_fine spreads
+the leaf's one level over its fine beds), and the volume comes back off the one leaf level; exact
+on a fine mesh, a one-level-per-leaf sub-grid closure on coarse leaves.
 
 No dry-tile skip, no restart files, no particle tracker (the deck's tracker words are ignored with
 a note). Runs on the CPU (float64, the reference; cpu32 the float32 build), Metal and OpenCL.
@@ -52,7 +55,7 @@ from . import qtmesh
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC on a quadtree (local inertial, block quadtree)"
-VERSION = "1.3.0"     # 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
+VERSION = "1.4.0"     # 1.4.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
 
 G, H_DRY, H_VEL, H_MAX = e9.G, e9.H_DRY, e9.H_VEL, e9.H_MAX
 NODATA = e9.NODATA
@@ -64,12 +67,6 @@ def refuse(d):
     if getattr(d, "structures", None) is not None:
         raise EngineError("the .par file has a structurefile, which Boann's quadtree ACC does "
                           "not run yet. Use the uniform engine for weirs, gates and pumps.")
-    lo = getattr(d, "losses", None)
-    if lo is not None and lo.runon:
-        raise EngineError("the .par file asks for run-on infiltration (`runon`), which Boann's "
-                          "quadtree ACC does not run yet (a coarse cell holds one level over "
-                          "fine cells that each soak in their own way). Use the ACC engine "
-                          "(--solver acc) for run-on, or drop `runon`.")
 
 
 def _edge_codes(d, series_of):
@@ -515,6 +512,24 @@ class Engine:
         scale = np.divide(got, want, out=np.zeros(nc), where=want > 0.0)
         return dep * self.mesh.to_fine(scale)
 
+    def take_water(self, depth):
+        """Take depth (m per fine cell, at most that cell's share of its leaf's water) off the
+        grid (run-on soaks in): each leaf loses its fine cells' volume spread back over its area,
+        the discharge on its faces left as it is (as the uniform ACC's take_water leaves qf).
+        Returns what each fine cell gave up, scaled so the leaves' own float difference adds up
+        (the mass check stays exact). runon_capacity caps each fine take at its own depth, so the
+        per-leaf sum never exceeds the leaf's water and h stays >= 0."""
+        nc = self.mesh.nc
+        dep = np.where(self._own_ok, np.maximum(np.asarray(depth, np.float64), 0.0), 0.0)
+        want = np.bincount(self._own, weights=dep[self._own_ok], minlength=nc)
+        h = self.bk.arrays["h"]
+        old = np.array(h[:nc], np.float64)
+        new = np.maximum(old - want / np.maximum(self._cnt, 1.0), 0.0).astype(h.dtype)
+        h[:nc] = new
+        got = (old - new.astype(np.float64)) * self._cnt
+        scale = np.divide(got, want, out=np.zeros(nc), where=want > 0.0)
+        return dep * self.mesh.to_fine(scale)
+
     def busy(self):
         """whether a step can change anything: water, rain, a point source or a level edge"""
         return bool(self.rain or self.n_src or self.has_level_edge or
@@ -554,6 +569,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
         if log:
             log(msg)
     d = e9.Deck(par_path)
+    dio.enforce_si(d.par, d.wd)                          # SI gate: not CLI-only (L1)
     refuse(d)
     e9.roughness.refuse(d, "Boann quadtree ACC (accq)")
     for n in d.notes:
@@ -602,6 +618,9 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
 
     def apply_bed(t):
         """the uniform ACC's apply_bed (engine_acc9) on the breach cells' fine leaves"""
+        if d.breach.waiting():                   # 14.13.0 level trigger
+            own = eng.mesh.own[d.breach.watch_rows, d.breach.watch_cols]  # leaves under them
+            d.breach.check(t, eng.h_leaf()[own], eng.mesh.z[own])
         if d.breach.apply(eng.zfine, t):
             r, c = np.asarray(d.breach.rows, int), np.asarray(d.breach.cols, int)
             eng.a["z"][eng.breach_leaf] = eng.zfine[r, c]
@@ -616,12 +635,12 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
                        d.yll, d.dx)
     v_start = eng.volume()
     tot = dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0, steps=0, rain_gross=0.0, loss=0.0,
-               melt=0.0, ret=0.0)
+               melt=0.0, ret=0.0, runon=0.0)
     loss_plan = dict(t_next=0.0, sumf=float(nvalid))
     mass_rows = []
     gauge_rows = []
     culvert_rows = []
-    last_row = dict(t=0.0, v=v_start, vin=0.0, vout=0.0, rain=0.0, ret=0.0)
+    last_row = dict(t=0.0, v=v_start, vin=0.0, vout=0.0, rain=0.0, ret=0.0, runon=0.0)
     mindt_int = [math.inf]
 
     def write_row(t, qin, qout, lastdt):
@@ -629,7 +648,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         dvin = tot["vin"] - last_row["vin"]
         dvout = tot["vout"] - last_row["vout"]
         drain = tot["rain"] - last_row["rain"]
-        verr = (v - last_row["v"]) - (dvin + drain) + dvout - (tot["ret"] - last_row["ret"])
+        verr = (v - last_row["v"]) - (dvin + drain) + dvout - (tot["ret"] - last_row["ret"]) \
+            + (tot["runon"] - last_row["runon"])
         mass_rows.append((t, lastdt, mindt_int[0] if math.isfinite(mindt_int[0]) else lastdt,
                           tot["steps"], eng.wet_area(), v, qin, 0.0, qout, 0.0, verr,
                           tot["rain"]))
@@ -638,13 +658,22 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         if d.culverts:
             culvert_rows.append([t] + [v for c in eng.culvert_state() for v in c[:3]])
         last_row.update(t=t, v=v, vin=tot["vin"], vout=tot["vout"], rain=tot["rain"],
-                        ret=tot["ret"])
+                        ret=tot["ret"], runon=tot["runon"])
         mindt_int[0] = math.inf
 
     def loss_end():
-        """The loss interval just ended: return flow comes back, the dry soil recovers."""
+        """The loss interval just ended: run-on soaks in, return flow comes back, the dry soil
+        recovers. Run-on works each fine cell at its own standing depth and soil (eng.h_fine
+        pours the leaf's level over its fine beds), then takes the volume back off the one leaf
+        level, as the uniform ACC does per cell (engine_acc9.loss_end)."""
         if not lo.t1 > lo.t0:
             return
+        if lo.runon:
+            cap = lo.runon_capacity(eng.h_fine())
+            if cap is not None:
+                took = lo.book_runon(eng.take_water(cap)) * dx2
+                tot["runon"] += took
+                tot["loss"] += took
         back = lo.release()
         if back is not None:
             tot["ret"] += lo.book_return(eng.add_water(back)) * dx2
@@ -776,7 +805,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         "injected_m3": tot["vin"] + tot["rain"], "inflow_m3": tot["vin"],
         "outflow_m3": tot["vout"], "rain_m3": tot["rain"], "clipped_m3": tot["clip"],
         "mass_error_m3": v_end - v_start - (tot["vin"] + tot["rain"]) + tot["vout"]
-        - tot["ret"],
+        - tot["ret"] + tot["runon"],
         "quadtree": dict(m.stats(), block_map=blocks, **eng.mesh_notes),
         "dry_skip": eng.skip_stats(),
     }
@@ -785,6 +814,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
                        fmt="%.4f")
         stats["rain_gross_m3"] = tot["rain_gross"]
         stats["loss_m3"] = tot["loss"]
+        if lo.runon:
+            stats["runon_m3"] = tot["runon"]
         if lo.returns:
             stats["return_m3"] = tot["ret"]
             stats["soil_store_m3"] = float(lo.store[d.valid].sum()) * dx2
@@ -803,6 +834,11 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         stats["breaklines"] = bl.summary(d.crest, d.z, d.nx, d.dx)
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
+    if d.breach is not None and d.breach.trigger is not None:     # 14.13.0
+        stats["breach_trigger"] = d.breach.stats()
+        tt = stats["breach_trigger"]["triggered_at_s"]
+        say("breach trigger: " + ("started the breach at {:g} s".format(tt) if tt is not None
+            else "never met; the breach was not cut"))
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     say("finished: {} steps in {:.1f} s on {:,} cells; volume error {:.3g} m3 (clamped "
         "{:.3g} m3)".format(tot["steps"], stats["wall_s"], nc, stats["mass_error_m3"],

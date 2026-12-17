@@ -31,6 +31,7 @@ On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of
 | `mf_shim.h`, `cpu_kernels_fv.cpp` | The CPU build of `kernels_fv.metal`, compiled as C++, and the fast ASCII grid writer. |
 | `backends.py` | `MetalBackend` / `CpuBackend`, parameterised by a `Spec`: one Metal/`ctypes` and one C++ build path. |
 | `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
+| `breach_trigger.py` | The breach file's optional level-and-duration start (`trigger_level_m`, `trigger_duration_s`), shared by every solver that cuts the notch. |
 | `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
 | `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT, FV1, FV2 and DG2 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
 | `losses.py`, `losses_prep.py` | Rainfall losses for rain on the grid (SCS curve number, Green-Ampt) on ACC, NIT, FV1, FV2 and DG2, and `boann losses`, which writes their grids from land cover and soils. See the rainfall losses section below. |
@@ -54,7 +55,8 @@ compile smoke so a PATH stub without headers is skipped); it is compiled once in
 **As a program of its own (Runner 3.62.0, Boann 1.0.0)** - no QGIS, only Python 3 and numpy:
 
 ```
-python3 boann.py run DECK.par [--solver acc|fv|fv2|dg2|subfv|nit] [--backend auto|metal|cpu]
+python3 boann.py run DECK.par [--solver acc|accq|fv|fv2|fvq|dg2|subfv|nit]
+                              [--backend auto|metal|cpu|opencl]
                               [--no-limiter] [--progress] [--quiet] [--stats-json stats.json]
                               [--profile]
 python3 boann.py run CASE.toml [--solver ...] [--backend ...]   # a TOML case (Boann 10.1.0)
@@ -350,7 +352,11 @@ in Boann 9.0.0, when the 8.x ACC kernels were deleted. `acc9` still names it.
   and is compiled as C++ in float64 (`cpu_kernels_acc9.cpp`), which is the reference and the CPU
   engine, and in float32 (`cpu_kernels_acc9_f32.cpp`) to check the GPU arithmetic without a GPU.
   On the CPU every total is summed per row, then in row order, so a run is the same bit for bit on
-  any number of cores. On a GPU the totals use fixed-point atomics.
+  any number of cores. On a GPU the totals use fixed-point atomics. The float→`uint32` conversion
+  saturates below `UINT_MAX` so a huge edge/clip total cannot wrap to a tiny value and understate
+  the mass-balance *diagnostic*; the per-step atomic can still saturate past roughly 4295 m³ of
+  clip in one step. Prefer the CPU build when you need an exact mass ledger (see
+  [docs/EMBEDDING.md](../../docs/EMBEDDING.md)).
 - **Step** (spec order): dt from the last state, alpha dx / max(sqrt(g h) + |u|), cut to land
   on the next knot, snapshot, bed update or sim_time; every series at mid-step; every face from the
   old state ([A12] weighting, Manning friction on the new discharge, no flow up the surface gradient,
@@ -818,9 +824,9 @@ level over the fine beds under it that keeps its volume (its own level where tha
 fine bed; on a shallow cell over rough ground a lower level, its water poured into the low fine
 cells, so the map holds what the mass balance holds). A mesh of fine cells only gives the uniform
 FV1's answer bit for bit (test_boann_fvq.py, gate G0). Culverts run (Boann 12.4.0, below). An in-terrain
-breach runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0) and bridges (Boann 13.9.0,
-below). Not on the quadtree yet (refused with a message): run-on infiltration, water-level edges,
-restart files. It runs on Metal, OpenCL or the CPU build, like FV1.
+breach runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0), bridges (Boann 13.9.0,
+below) and run-on infiltration (Boann 14.14.0, below). Not on the quadtree yet (refused with a
+message): water-level edges, restart files. It runs on Metal, OpenCL or the CPU build, like FV1.
 
 ## Quadtree ACC (`--solver accq`, alias `acc-quadtree`; Boann 12.3.0)
 
@@ -839,8 +845,8 @@ point levels run on the quadtree ACC. Use it for subcritical floodplain and stor
 fast dam-break fronts the local-inertial scheme itself rings (no advection term), and the
 quadtree's level jumps damp that ringing, so peaks come out lower than the uniform ACC's there:
 use `fvq` or FV1 for those. Culverts and bridges run (Boann 12.4.0, below). An in-terrain breach
-runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0). Not on the quadtree ACC yet
-(refused with a message): run-on infiltration; no restart files or tracker products.
+runs (Boann 13.6.0, below). Rainfall losses run (Boann 13.8.0) and run-on infiltration
+(Boann 14.14.0, below). Not on the quadtree ACC yet: no restart files or tracker products.
 CPU (float64, the reference), Metal and OpenCL (float32).
 
 ## In-terrain breach on the quadtree (`breachfile`: `fvq` and `accq`; Boann 13.6.0)
@@ -858,6 +864,33 @@ everywhere but the breach (a 10 m pool and basin, test_boann_qt_breach.py) the f
 the uniform engine's within CSI 0.96 and the peak pool outflow within 7 %. Keep the reservoir's
 shoreline fine (the default mesh does: tiles part wet at the start stay fine), or a leaf that
 straddles it holds wall and water in one level.
+
+## Breach trigger: start on a water level held for a time (Boann 14.13.0)
+
+Two optional keys in the breach file (`breachfile`, version 1; hydro/breach_trigger.py), read by
+every solver that cuts the notch (FV1 / FV2 / DG2, ACC, `fvq`, `accq`):
+
+| key | meaning |
+| --- | --- |
+| `trigger_level_m` | water surface (m, the DEM's datum) that starts the breach |
+| `trigger_duration_s` | how long it must stand at or above that level first (s, default 0) |
+
+Without `trigger_level_m` nothing changes. With it, `start_s` becomes the earliest time the
+breach may start, and the level is checked at `start_s`, `start_s + update_s`, ... (the bed-update
+times the run already lands on). The level read is the highest water surface over the wet cells
+among the breach cells and their four neighbours, so it sees the pool against the embankment
+before it overtops; a level at the crest means "fail once overtopped". The breach starts at the
+first check where the level has stood at or above `trigger_level_m` for `trigger_duration_s`
+(resolved to `update_s`; a dip below resets the clock), then forms exactly as a fixed-start
+breach from that time. A check that falls on `sim_time` counts in every solver (the FV family
+makes it after its last step). A level never reached leaves the bed alone; the run record's breach entry
+(FV family) or `breach_trigger` (ACC family) gives `triggered_at_s` (null when never met) and the
+highest level checked. After Shustikova (2020, PhD thesis, Bologna, ch. 4: levee breach on a
+threshold level held for a duration). The level-pool reservoir (`reservoirfile`) has its own
+`trigger_level` (no duration). Gates (test_boann_breach_trigger.py, all four solver families): a
+trigger met at the first check is the plain breach file byte for byte; a 9 s hold is the breach
+file started at the firing time (peak depths 0 mm apart, while starting at once moves them up to
+0.63 m); a trigger never met leaves the bed and keeps the water behind the ridge.
 
 ## Quadtree speed: the dry-tile skip and plane relief (Boann 13.7.0)
 
@@ -894,11 +927,15 @@ soil recovery, return flow; losses.py). The losses run on the fine grid, cell by
 there; each leaf takes the mean of its fine cells' shares of the rain (so the net rain is the
 uniform engine's to rounding), and return flow lands on a leaf as its fine cells' volume over its
 area. Recovery reads the fine depths (a coarse leaf's water poured into its own fine ground).
-Run-on (`runon`) is refused: a coarse leaf holds one level over fine cells that each soak in their
-own way. A mesh of fine cells only runs a losses deck to the uniform engine's bits; on the test
-valley with coarse cells (1.8x fewer) the net rain, loss and returned volume are the uniform
-engine's within 0.1 % and peak depths within 2 cm (test_boann_qt_losses.py). Rain on the grid
-switches the dry-tile skip off.
+Run-on (`runon`, Boann 14.14.0) runs too: each fine cell soaks the water standing on it at its own
+pour depth (the leaf's one level spread over its fine beds, lowest first) and the volume comes back
+off the one leaf level, the mass check exact and `runon_m3` reported. On a mesh of fine cells only
+it matches the uniform engine bit for bit; on coarse leaves the pour concentrates a leaf's water
+into its low fine beds, so a coarse leaf soaks less than the uniform grid (a one-level-per-leaf
+sub-grid closure, not a mass error) — localise run-on to a fine sub-mesh to shrink the gap. A mesh
+of fine cells only runs a losses deck to the uniform engine's bits; on the test valley with coarse
+cells (1.8x fewer) the net rain, loss and returned volume are the uniform engine's within 0.1 % and
+peak depths within 2 cm (test_boann_qt_losses.py). Rain on the grid switches the dry-tile skip off.
 
 ## Culverts and bridges on the quadtree (`culvertfile`: `fvq` and `accq`; `bridgefile`: `accq` 12.4.0, `fvq` 13.9.0)
 
@@ -1294,6 +1331,7 @@ DEM cells.
 |---|---|
 | `nit_tables.py` | Volume tables, face sills and crests from the fine DEM; the opt-in conveyance ladders (13.1.0) and their per-sub-edge roughness weights (14.2.0). |
 | `downscale.py` | Fine-terrain downscaling of a coarse peak surface (14.2.0): `nitdownscale` and `boann downscale`. |
+| `score.py` | Map skill scores (14.13.0, `boann score`): CSI, F1, MCC and the rest against a reference grid, labelled points or building footprints; no run changes. |
 | `nit_ref.py` | The float64 reference step (the kernels equal it to 1e-10 m). |
 | `kernels_nit.metal`, `cpu_kernels_nit.cpp`, `cpu_kernels_nit_f32.cpp` | The kernels. |
 | `nit_backend.py` | Params, buffer layout, dispatch plan; Metal float32, CPU float64. |

@@ -297,6 +297,19 @@ def snap(xy, nx, ny, dx, xll, ytop):
     corners = []
     for x, y in xy:
         corners.append((int(round((x - xll) / dx)), int(round((ytop - y) / dx))))
+    # Bound the staircase before walking it (Boann audit M6): the walk takes |di| + |dj| steps per
+    # segment, so a vertex with an absurd coordinate (a mis-digitised point, wrong units or CRS)
+    # would otherwise iterate ~1e11+ times and exhaust memory. A legitimate line reaches at most
+    # REACH_MAX beyond the grid on each end, so cap at the grid span plus that reach and refuse
+    # anything larger with a clean error (snap's callers all surface ValueError/BreaklineError).
+    max_steps = (nx + ny) + 4 * int(math.ceil(REACH_MAX / dx)) + 16
+    steps = sum(abs(i1 - i0) + abs(j1 - j0)
+                for (i0, j0), (i1, j1) in zip(corners[:-1], corners[1:]))
+    if steps > max_steps:
+        raise BreaklineError(
+            "a line vertex lies far off the grid ({:,} cells of staircase, more than the {:,} a "
+            "line reaching {:.0f} km past the grid would need): check the file's coordinate system "
+            "and units".format(steps, max_steps, REACH_MAX / 1000.0))
     path = [corners[0]]
     for (i0, j0), (i1, j1) in zip(corners[:-1], corners[1:]):
         i, j = i0, j0
