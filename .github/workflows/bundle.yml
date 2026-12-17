@@ -179,9 +179,9 @@ jobs:
           fi
           notes="Double-click bundles for Windows, Mac (Apple silicon and Intel) and Linux.
 
-Mac bundles are signed and notarized when this repository has the MACOS_* Actions secrets. Without them, open Boann.app the first time with right-click, then Open.
+          Mac bundles are signed and notarized when this repository has the MACOS_* Actions secrets. Without them, open Boann.app the first time with right-click, then Open.
 
-A tag build leaves the DG2 solver out. The Windows download is a zip; when this repository has the WINDOWS_CERT_PFX secret it also gets a signed installer (Boann-*-setup.exe). Without it the zip is unsigned and SmartScreen asks once."
+          A tag build leaves the DG2 solver out. The Windows download is a zip; when this repository has the WINDOWS_CERT_PFX secret it also gets a signed installer (Boann-*-setup.exe). Without it the zip is unsigned and SmartScreen asks once."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           else
