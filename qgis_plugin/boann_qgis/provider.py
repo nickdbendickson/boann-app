@@ -118,10 +118,8 @@ class RunStudy(QgsProcessingAlgorithm):
                      "duration": self.parameterAsDouble(p, self.DUR, context), "base": 0.0}
                 cfg["inflows"] = [{"name": "breach", "x": pt.x(), "y": pt.y(), "kind": "breach",
                                    "breach": b, "series": common.breach_series(b["peak"], b["tp"], b["duration"])}]
-            rain = self.parameterAsDouble(p, self.RAIN, context)
-            if rain > 0:
-                h = self.parameterAsDouble(p, self.RAINH, context)
-                cfg["rain"] = [[0, rain / h], [h, rain / h], [h + 0.001, 0]]
+            cfg["rain"] = common.rain_block(self.parameterAsDouble(p, self.RAIN, context),
+                                            self.parameterAsDouble(p, self.RAINH, context))
             for key, fn, kind in ((self.CULVERTS, common.culverts_from, "culverts"),
                                   (self.BRIDGES, common.bridges_from, "bridges"),
                                   (self.BREAKLINES, common.breaklines_from, "breaklines"),

@@ -155,6 +155,21 @@ class BoannDock(QDockWidget):
         self.rainH = _spin(6, 0.01, 240, 1, 2, "h")
         f.addRow("Rain total", self.rainMm)
         f.addRow("Rain over", self.rainH)
+        # a rain series authored in the Boann app (any [hour, mm/h] points) is kept whole: the
+        # two boxes cannot hold it, so they are greyed out until the person chooses to replace it
+        self.rain_series = None
+        self.rainLabel = QLabel("")
+        self.rainLabel.setWordWrap(True)
+        self.rainLabel.setStyleSheet("color: #66717e; font-size: 11px")
+        self.rainReplace = QPushButton("Replace with the boxes")
+        self.rainReplace.setToolTip("Drop the rain series set in the Boann app and use the total "
+                                    "and hours above instead")
+        self.rainReplace.clicked.connect(self._drop_rain_series)
+        self.rainReplace.setVisible(False)
+        rr = QHBoxLayout()
+        rr.addWidget(self.rainLabel, 1)
+        rr.addWidget(self.rainReplace)
+        f.addRow("", rr)
         self.ens = QCheckBox("Ensemble: several runs, then the spread")
         self.ens.setToolTip("Every combination of the Manning's n factors and the inflow "
                             "factors is one run (up to 24). The maps are the median peak "
@@ -321,12 +336,7 @@ class BoannDock(QDockWidget):
                 self.peak.setValue(b.get("peak") or 500)
                 self.tp.setValue(b.get("tp") or 0.5)
                 self.dur.setValue(b.get("duration") or 6)
-        if c.get("rain"):
-            r = c["rain"]
-            self.rainH.setValue(r[1][0] if len(r) > 1 else 6)
-            self.rainMm.setValue(r[0][1] * (r[1][0] if len(r) > 1 else 6))
-        else:
-            self.rainMm.setValue(0)
+        self._show_rain(c.get("rain"))
         self.outlet = c.get("watershed")
         self.fitBtn.setEnabled(bool(self.outlet))
         self.wsLabel.setText(self._ws_text())
@@ -446,7 +456,7 @@ class BoannDock(QDockWidget):
         t.extentChanged.connect(got)
         self._use_tool(t)
 
-    # ------------------------------------------------------------ breach and watershed
+    # ------------------------------------------------------------ breach
 
     def _point_tool(self, then):
         t = QgsMapToolEmitPoint(self.canvas)
@@ -486,6 +496,36 @@ class BoannDock(QDockWidget):
         for m in self.marks:
             self.canvas.scene().removeItem(m)
         self.marks = []
+
+    # ------------------------------------------------------------ rain
+
+    def _show_rain(self, series):
+        """The study's rain in the form. A uniform block (what the boxes write) fills the two
+        boxes; any other series (a hyetograph from the Boann app) is kept whole in
+        self.rain_series and the boxes are greyed out, so Check and Run do not rewrite it."""
+        blk = common.rain_block_of(series)
+        self.rain_series = series if series and blk is None else None
+        if blk is not None:
+            self.rainMm.setValue(blk[0])
+            self.rainH.setValue(blk[1])
+        elif not series:
+            self.rainMm.setValue(0)
+        held = self.rain_series is not None
+        self.rainMm.setEnabled(not held)
+        self.rainH.setEnabled(not held)
+        self.rainReplace.setVisible(held)
+        if held:
+            hours = float(self.study.cfg.get("hours") or 0) if self.study is not None else 0.0
+            depth = common.rain_depth_m(series, hours) * 1000.0
+            self.rainLabel.setText("Rain series from the Boann app: {} points, {:.1f} mm over "
+                                   "the run. It is kept as it is.".format(len(series), depth))
+        else:
+            self.rainLabel.setText("")
+
+    def _drop_rain_series(self):
+        self._show_rain(None)
+
+    # ------------------------------------------------------------ watershed
 
     def _watershed_tool(self):
         self.iface.messageBar().pushInfo("Boann", "Click the watershed's outlet, on the stream")
@@ -570,8 +610,9 @@ class BoannDock(QDockWidget):
                                "kind": "breach", "breach": b,
                                "series": common.breach_series(b["peak"], b["tp"], b["duration"])})
         c["inflows"] = inflows
-        mm, h = self.rainMm.value(), self.rainH.value()
-        c["rain"] = [[0, mm / h], [h, mm / h], [h + 0.001, 0]] if mm > 0 else None
+        # a series from the Boann app is kept as it is; the boxes only write a uniform block
+        c["rain"] = (self.rain_series if self.rain_series is not None else
+                     common.rain_block(self.rainMm.value(), self.rainH.value()))
         if self.culvBox.currentLayer() is not None:
             c["culverts"] = common.culverts_from(self.culvBox.currentLayer(), crs)
         if self.bridgeBox.currentLayer() is not None:

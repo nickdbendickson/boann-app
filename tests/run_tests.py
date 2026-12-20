@@ -1521,6 +1521,42 @@ class QgisPluginLogicTests(unittest.TestCase):
         self.assertEqual(new_study_id(ws, "QGIS study"), "qgis_study-3")
         self.assertEqual(new_study_id(ws, "Other"), "other")
 
+    def test_rain_series_from_the_app_is_not_reduced_to_a_block(self):
+        """Issue #37: the dock's two rain boxes (total, hours) used to be filled from any series
+        as first intensity x second hour and written back as a uniform block on every Check and
+        Run, so a hyetograph authored in the web app was replaced, and one starting at zero
+        intensity was dropped altogether. Only a uniform block as the boxes write it reads back
+        as (mm, hours); any other series reads as None, which the dock keeps whole."""
+        from boann_app.study import rain_block, rain_block_of, rain_depth_m
+        # the series the issue names: ramping from zero (the dock read 0 mm), and a peaked storm
+        # (the dock read a flat 20 mm over 2 h for a 70 mm storm)
+        ramp = [[0, 0], [1, 20], [3, 40], [6, 0]]
+        peaked = [[0, 10], [2, 30], [4, 0]]
+        self.assertIsNone(rain_block_of(ramp))
+        self.assertIsNone(rain_block_of(peaked))
+        self.assertAlmostEqual(rain_depth_m(peaked, 24) * 1000, 70.0)
+        # the uniform block round-trips, also through study.json's floats
+        blk = rain_block(20, 0.5)
+        self.assertEqual(blk, [[0.0, 40.0], [0.5, 40.0], [0.501, 0.0]])
+        self.assertEqual(rain_block_of(blk), (20.0, 0.5))
+        mm, h = rain_block_of(json.loads(json.dumps(rain_block(37.3, 6))))
+        self.assertAlmostEqual(mm, 37.3)
+        self.assertEqual(h, 6.0)
+        self.assertEqual(rain_block_of([[0, 20 / 6], [6, 20 / 6], [6.001, 0]]), (20.0, 6.0))
+        # no rain, and series that are not a block: too few or too many points, a block that
+        # does not end, a block that does not start at hour 0
+        self.assertIsNone(rain_block(0, 6))
+        self.assertIsNone(rain_block(20, 0))
+        for s in (None, [], [[0, 20], [1, 20]], [[0, 20], [1, 20], [1.001, 0], [2, 0]],
+                  [[0, 20], [1, 20], [1.001, 5]], [[1, 20], [2, 20], [2.001, 0]]):
+            self.assertIsNone(rain_block_of(s), s)
+        # study.update takes both shapes unchanged
+        s = Study(os.path.join(self.tmp, "r"))
+        s.update({"rain": ramp})
+        self.assertEqual(s.cfg["rain"], [[0.0, 0.0], [1.0, 20.0], [3.0, 40.0], [6.0, 0.0]])
+        s.update({"rain": blk})
+        self.assertEqual(rain_block_of(s.cfg["rain"]), (20.0, 0.5))
+
 
 class EnsembleResultsTests(unittest.TestCase):
     """The ensemble highest-hazard-class layer reads as discrete H1-H6 (not a continuous depth

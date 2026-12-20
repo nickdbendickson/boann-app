@@ -24,7 +24,8 @@ from qgis.PyQt.QtGui import QColor  # noqa: E402
 from boann_app import checks, engine, raster, report, results  # noqa: E402,F401
 from boann_app.study import (PRESETS, Study, StudyError, breach_series, safe_name,  # noqa: E402,F401
                              BREAKLINE_SOLVERS, BRIDGE_SOLVERS, CULVERT_SOLVERS,
-                             STRUCTURE_SOLVERS, new_study_id, solver_phrase)
+                             STRUCTURE_SOLVERS, new_study_id, rain_block, rain_block_of,
+                             rain_depth_m, solver_phrase)
 from boann_app.version import APP_VERSION  # noqa: E402,F401
 
 WORKSPACE = os.path.join(os.path.expanduser("~"), "Boann Studies")
