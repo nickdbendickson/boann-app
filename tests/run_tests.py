@@ -6,6 +6,7 @@ found (install it, or set BOANN_HOME to a clone of the boann repo).
 import http.client
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1577,6 +1578,23 @@ class QgisPluginLogicTests(unittest.TestCase):
         w = watershed.find(gm, 600000.0 + 50.5 * 30, 5200000.0 + 19.5 * 30, 1.0)
         self.assertGreater(w["area_km2"], 0.5 * 50 * 40 * 900 / 1e6)
         self.assertLessEqual(w["area_km2"], 60 * 40 * 900 / 1e6)
+
+
+    def test_plugin_metadata_version_is_the_shipped_one(self):
+        """The plugin zip ships with version= rewritten to APP_VERSION (tools/build_qgis_plugin.py),
+        so the source metadata.txt must say the same version and its newest changelog entry must
+        be labelled with it: a changelog headed by a version that is never installed tells nobody
+        which install carries a fix."""
+        from boann_app.version import APP_VERSION
+        meta = os.path.join(os.path.dirname(HERE), "qgis_plugin", "boann_qgis", "metadata.txt")
+        with open(meta, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"(?m)^version=(.*)$", text)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1).strip(), APP_VERSION)
+        m = re.search(r"(?m)^changelog=(\S+)", text)
+        self.assertIsNotNone(m, "metadata.txt has no changelog= block")
+        self.assertEqual(m.group(1), APP_VERSION)
 
 
 class EnsembleResultsTests(unittest.TestCase):
