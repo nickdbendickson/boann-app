@@ -89,7 +89,13 @@ def accumulation(down, order):
 def find(g, x, y, unit_m=1.0):
     """The watershed above (x, y) on DEM g (coordinates in g's units; unit_m metres per unit).
     Returns {outlet: [x, y], area_km2, bbox: [xmin, ymin, xmax, ymax], touches_edge, mask (bool,
-    on the thinned grid), grid (the thinned grid)}."""
+    on the thinned grid), grid (the thinned grid)}. A DEM in latitude/longitude degrees is
+    refused: its cells have no area in km2 (a degree is not a length), so the figure would be
+    off by ten orders of magnitude; the app's checks stop such a DEM before a run too."""
+    if g.geographic or g.units == "deg":
+        raise WatershedError("the DEM is in latitude/longitude degrees, so a watershed area in "
+                             "km2 cannot be measured on it; reproject it to a projected system "
+                             "in metres or feet (for example UTM) first")
     t, _step = _thin(g)
     rc = t.cell_of(x, y)
     if rc is None:

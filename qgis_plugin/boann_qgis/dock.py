@@ -535,7 +535,10 @@ class BoannDock(QDockWidget):
         from boann_app import watershed
         self._sync_dem()
         g = self.study.source_dem()
-        r = watershed.find(g, x, y, self.study.k)
+        try:
+            r = watershed.find(g, x, y, self.study.k)
+        except watershed.WatershedError as e:      # e.g. a DEM in degrees: shown, not run
+            raise common.StudyError(str(e))
         t = r["grid"]
         self.outlet = {"outlet": r["outlet"], "area_km2": round(r["area_km2"], 4),
                        "bbox": r["bbox"], "touches_edge": r["touches_edge"],

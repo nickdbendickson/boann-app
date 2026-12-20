@@ -214,7 +214,8 @@ class FindWatershed(QgsProcessingAlgorithm):
         path = common.dem_file(dem, tmp)
         g = raster.read_dem(path)
         try:
-            r = watershed.find(g, pt.x(), pt.y(), raster.to_metres(g.units) if g.units != "deg" else 1.0)
+            # find() refuses a DEM in degrees itself (no 1.0 m/degree guess)
+            r = watershed.find(g, pt.x(), pt.y(), raster.to_metres(g.units))
         except watershed.WatershedError as e:
             raise QgsProcessingException(str(e))
         t = r["grid"]

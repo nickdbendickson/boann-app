@@ -1557,6 +1557,27 @@ class QgisPluginLogicTests(unittest.TestCase):
         s.update({"rain": blk})
         self.assertEqual(rain_block_of(s.cfg["rain"]), (20.0, 0.5))
 
+    def test_watershed_refuses_a_dem_in_degrees(self):
+        """Issue #38: the Processing tool passed 1.0 m per unit for a DEM in degrees (and the
+        dock's study.k is 1.0 for "deg" too), so a 1 arc-second DEM's watershed came out as
+        ~5e-8 km2 instead of ~50 km2. find() refuses a geographic DEM with a message instead
+        of measuring an area on it; a projected DEM is found as before."""
+        yy, xx = np.mgrid[0:40, 0:60].astype(float)
+        z = 300 + 0.5 * (60 - xx) + np.abs(yy - 20)              # a valley draining east
+        g = raster.Grid(z, -100.0, 45.0, 1.0 / 3600.0, 4326, "deg")
+        with self.assertRaises(watershed.WatershedError) as cm:
+            watershed.find(g, -100.0 + 50.5 / 3600.0, 45.0 + 19.5 / 3600.0, 1.0)
+        self.assertIn("degrees", str(cm.exception))
+        # the flag alone (units unknown) is refused too
+        g2 = raster.Grid(z, -100.0, 45.0, 1.0 / 3600.0, None, None, geographic=True)
+        self.assertRaises(watershed.WatershedError, watershed.find, g2,
+                          -100.0 + 50.5 / 3600.0, 45.0 + 19.5 / 3600.0)
+        # the same ground in UTM metres is fine, and the area is in km2 of ground
+        gm = raster.Grid(z, 600000.0, 5200000.0, 30.0, 26914, "m")
+        w = watershed.find(gm, 600000.0 + 50.5 * 30, 5200000.0 + 19.5 * 30, 1.0)
+        self.assertGreater(w["area_km2"], 0.5 * 50 * 40 * 900 / 1e6)
+        self.assertLessEqual(w["area_km2"], 60 * 40 * 900 / 1e6)
+
 
 class EnsembleResultsTests(unittest.TestCase):
     """The ensemble highest-hazard-class layer reads as discrete H1-H6 (not a continuous depth
