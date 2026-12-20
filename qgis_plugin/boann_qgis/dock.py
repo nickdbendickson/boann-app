@@ -287,11 +287,7 @@ class BoannDock(QDockWidget):
         name, ok = QInputDialog.getText(self, "New study", "Name", text="New study")
         if not ok or not name:
             return
-        base = common.safe_name(name, "study").lower()
-        sid, k = base, 1
-        while os.path.exists(os.path.join(self.workspace, sid)):
-            k += 1
-            sid = "{}-{}".format(base, k)
+        sid = common.new_study_id(self.workspace, name)
         s = common.Study(os.path.join(self.workspace, sid))
         s.cfg["name"] = name
         s.save()

@@ -51,8 +51,9 @@ class RunStudy(QgsProcessingAlgorithm):
                 "area, culverts, bridges, breaklines and weirs, roads, gates and pumps from line "
                 "layers, gauges from a point layer, Manning's n uniform or from "
                 "NLCD land cover. Screen = acc 10 m, Everyday = acc 4 m, Final = fv 4 m. The study "
-                "is written to the studies folder (it opens in the Boann app too), the checks "
-                "run first, and the results are loaded as layers with a PDF report.")
+                "is written to a new folder in the studies folder (it opens in the Boann app too; "
+                "a name already in use gets -2, -3, ...), the checks run first, and the results "
+                "are loaded as layers with a PDF report.")
 
     def createInstance(self):
         return RunStudy()
@@ -89,7 +90,10 @@ class RunStudy(QgsProcessingAlgorithm):
             raise QgsProcessingException("pick a DEM layer")
         ws = self.parameterAsFile(p, self.FOLDER, context) or common.WORKSPACE
         name = self.parameterAsString(p, self.NAME, context) or "QGIS study"
-        folder = os.path.join(ws, common.safe_name(name, "study").lower())
+        # always a new folder (name-2, name-3, ... when the name is taken): an existing study of
+        # the same name holds settings this tool does not set (solver / cell overrides, ensemble,
+        # losses, edges, height units), which would otherwise drive the run unseen
+        folder = os.path.join(ws, common.new_study_id(ws, name))
         s = common.Study(folder)
         s.cfg["name"] = name
         crs = dem.crs()

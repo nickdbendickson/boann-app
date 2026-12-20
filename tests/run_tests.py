@@ -1480,6 +1480,48 @@ class LowFindingsTests(unittest.TestCase):
             self.assertFalse(ok(bad), bad)
 
 
+class QgisPluginLogicTests(unittest.TestCase):
+    """The QGIS plugin's pure logic (tests/qgis_plugin_test.py needs QGIS for the rest): the
+    Processing tool and the dock share these functions with the web app."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_new_study_never_reuses_an_existing_folder(self):
+        """Issue #36: a study called "QGIS study" already set up in the web app with a solver
+        override, an ensemble, losses and one open edge. The Processing tool used to open that
+        very folder (Study() loads its study.json) and update only the keys it exposes, so the
+        hidden settings drove the run while the dialog said Everyday (acc 4 m). A new study gets
+        a new folder, and starts from the defaults."""
+        from boann_app.study import DEFAULTS, new_study_id
+        ws = self.tmp
+        old = Study(os.path.join(ws, "qgis_study"))
+        old.cfg.update({"name": "QGIS study", "solver": "subfv", "cell": 25.0, "edges": "N",
+                        "z_units": "ft", "ensemble": {"on": True, "nscale": [0.8, 1.2],
+                                                      "qscale": [1.0]},
+                        "losses": {"method": "scs", "cn": 70}})
+        old.save()
+        before = open(os.path.join(ws, "qgis_study", "study.json")).read()
+        # what the Processing tool does with its parameters (preset Everyday, no rain)
+        sid = new_study_id(ws, "QGIS study")
+        self.assertEqual(sid, "qgis_study-2")
+        s = Study(os.path.join(ws, sid))
+        s.cfg["name"] = "QGIS study"
+        s.update({"preset": "everyday", "hours": 24.0, "roughness": 0.05, "landcover": False,
+                  "area": None, "inflows": [], "rain": None, "mesh": "uniform", "mesh_tol": 0.1})
+        s.save()
+        self.assertEqual(s.solver, "acc")
+        self.assertEqual(s.engine_solver, "acc")
+        for key in ("solver", "cell", "edges", "z_units", "ensemble", "losses"):
+            self.assertEqual(s.cfg[key], DEFAULTS[key], key)
+        # the web-app study is left as it was, and a third study of the name goes to -3
+        self.assertEqual(open(os.path.join(ws, "qgis_study", "study.json")).read(), before)
+        self.assertEqual(new_study_id(ws, "QGIS study"), "qgis_study-3")
+        self.assertEqual(new_study_id(ws, "Other"), "other")
+
+
 class EnsembleResultsTests(unittest.TestCase):
     """The ensemble highest-hazard-class layer reads as discrete H1-H6 (not a continuous depth
     ramp), and record() tolerates a bad or differently-shaped ensemble.json."""
@@ -1529,7 +1571,7 @@ if __name__ == "__main__":
     suite = unittest.TestSuite()
     for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
                  NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests,
-                 LowFindingsTests, EnsembleResultsTests):
+                 LowFindingsTests, EnsembleResultsTests, QgisPluginLogicTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

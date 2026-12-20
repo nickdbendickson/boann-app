@@ -233,6 +233,21 @@ def _unique(name, seen, what):
     return name
 
 
+def new_study_id(workspace, name):
+    """The folder name for a NEW study called `name` in `workspace`: safe_name(name) in lower case,
+    with -2, -3, ... when that folder is already there. A new study must never land in an existing
+    study's folder: Study() loads the study.json it finds, so the old study's settings the new
+    one does not set (solver and cell overrides, ensemble, losses, edges, height units, n table,
+    watershed) would silently drive the new run. The web app, the QGIS dock and the Processing
+    tool all name their folders this way."""
+    base = safe_name(name, "study").lower()
+    sid, k = base, 1
+    while os.path.exists(os.path.join(workspace, sid)):
+        k += 1
+        sid = "{}-{}".format(base, k)
+    return sid
+
+
 def breach_series(peak_cms, time_to_peak_h, duration_h, base_cms=0.0):
     """A simple breach outflow hydrograph: rises in a straight line to the peak, then falls on a
     curve to the base flow at the end. [[hour, m3/s], ...]."""
