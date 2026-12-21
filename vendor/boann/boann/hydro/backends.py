@@ -28,6 +28,7 @@ outflow and clipped totals are summed per SIMD group before rounding, so they ca
 rounding unit."""
 import ctypes
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -372,8 +373,9 @@ FVQ_SPEC = Spec("fvq", FVQ_KERNEL_SOURCE, SHIM, FVQ_CPU_SOURCE, FVQ_KERNELS, Fvq
 # sums and not others depending on how it vectorises a loop, and the one-core and multi-core builds
 # vectorise differently, so their answers drifted apart in the last bit (DG2 on CI, 2026-11-22).
 # The flags are part of the library's name (_source_hash), so a build made with other flags is
-# never reused.
-CPU_FLAGS = ("-O3", "-std=c++14", "-fno-strict-aliasing", "-ffp-contract=off")
+# never reused. -fno-math-errno only drops the errno store of sqrt / pow, so it moves no bit;
+# -ffast-math, -ffinite-math-only and FMA stay off (test_boann_cpu_math.py).
+CPU_FLAGS = ("-O3", "-std=c++14", "-fno-strict-aliasing", "-ffp-contract=off", "-fno-math-errno")
 
 
 def _source_hash(spec):
@@ -397,7 +399,43 @@ def _cache_dir():
             d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
                              "DamSafety", "metalflood")
     os.makedirs(d, exist_ok=True)
+    try:
+        # user-private: a cached file here is machine code loaded with CDLL, so keep other users
+        # on the machine from planting one Boann would load (L2; best-effort, a no-op on Windows)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
     return d
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cache_verified(path):
+    """True if `path`'s bytes match the hash Boann wrote beside it when it built the library. A
+    cached CPU library is native code loaded with CDLL, so its contents are bound to a hash rather
+    than trusted by filename alone (L2). A missing or stale sidecar -- an older cache, or a file
+    swapped or truncated under the expected name -- fails, so the library is rebuilt, not loaded."""
+    try:
+        with open(path + ".sha256") as f:
+            want = f.read().strip()
+        return bool(want) and _sha256_file(path) == want
+    except OSError:
+        return False
+
+
+def _write_cache_hash(path):
+    """Record `path`'s content hash beside it, so a later run can verify the bytes before loading."""
+    try:
+        with open(path + ".sha256", "w") as f:
+            f.write(_sha256_file(path))
+    except OSError:
+        pass
 
 
 # -- profile ------------------------------------------------------------------------------
@@ -833,6 +871,54 @@ def prebuilt_available(spec=FV_SPEC):
                for omp in (True, False))
 
 
+def _prebuilt_hashes():
+    """{filename: sha256} from the prebuilt folder's HASHES.json for this platform, or None when a
+    release shipped none. A release that signs and records its binaries (produced by the release
+    workflow, outside this standalone package) drops a HASHES.json beside them; one that does not
+    leaves prebuilt binaries trusted as the package contents, as before (M7).
+
+    Returns the dict, or None when NO manifest was shipped (trust the package, the backward-
+    compatible case), or the string "corrupt" when a manifest IS present but cannot be read or
+    parsed -- the two must not be conflated, since treating an unreadable manifest as 'no manifest'
+    would silently turn verification off exactly when a release meant it on (audit follow-up)."""
+    path = os.path.join(PREBUILT_DIR, platform_tag(), "HASHES.json")
+    if not os.path.isfile(path):
+        return None                      # no manifest shipped: trust the package (unchanged, M7)
+    try:
+        with open(path) as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            # valid JSON but not an object (e.g. [], null, 123, "x"): .items() would raise an
+            # AttributeError the except below does not catch, so a non-object manifest would crash
+            # the load instead of refusing the binary. Treat it as corrupt (audit follow-up E4).
+            return "corrupt"
+        return {str(k): str(v).strip().lower() for k, v in obj.items()}
+    except (OSError, ValueError):
+        return "corrupt"                 # present but unreadable: do NOT fall back to silent trust
+
+
+def _prebuilt_verified(path, log=None):
+    """M7: a shipped prebuilt library is loaded as native code, so when the folder carries a
+    HASHES.json its bytes must match the recorded hash first. No manifest means trust the package
+    (unchanged behaviour); a file missing from the manifest, or not matching it, is refused."""
+    hashes = _prebuilt_hashes()
+    if hashes is None:
+        return True
+    if hashes == "corrupt":
+        if log:
+            log("Not using prebuilt {}: its folder's HASHES.json is present but unreadable or "
+                "corrupt; refusing to trust the binary by filename alone (M7).".format(
+                    os.path.basename(path)))
+        return False
+    want = hashes.get(os.path.basename(path))
+    if want and _sha256_file(path) == want:
+        return True
+    if log:
+        log("Not using prebuilt {}: absent from HASHES.json or does not match it.".format(
+            os.path.basename(path)))
+    return False
+
+
 def _loads(path, log=None):
     """True when the library opens here (a prebuilt OpenMP build needs the OpenMP runtime, which a
     computer may lack: the one-core build is the fallback)."""
@@ -866,21 +952,25 @@ def build_cpu_library(spec=FV_SPEC, log=None):
     kinds = [True, False] if _openmp_wanted() else [False]
     for omp in kinds:
         p = os.path.join(PREBUILT_DIR, platform_tag(), cpu_library_name(spec, ext, omp))
-        if os.path.isfile(p) and _loads(p, log):
+        if os.path.isfile(p) and _prebuilt_verified(p, log) and _loads(p, log):
             return p
     cxx = find_compiler()
     err = ""
     for omp in kinds:
         out = os.path.join(_cache_dir(), cpu_library_name(spec, ext, omp))
         if os.path.isfile(out):
-            if _loads(out, log):
+            if _cache_verified(out) and _loads(out, log):
                 return out
             # Boann 6.9.1: a build that does not open (an earlier Windows build that needs the
-            # compiler's runtime DLLs) is built again, not handed to ctypes to fail on every run
-            try:
-                os.remove(out)
-            except OSError:
-                continue
+            # compiler's runtime DLLs) is built again, not handed to ctypes to fail on every run.
+            # Also here an unverified file (older cache without a sidecar, or one swapped or
+            # truncated under the expected name) is not loaded as native code (L2). Either way we
+            # fall through and rebuild below, where os.replace overwrites it atomically -- we do
+            # NOT delete it first. A concurrent process may be mid-publish (it os.replaces the
+            # library, THEN writes the sidecar, so there is a window where the real library has no
+            # sidecar and reads as unverified); deleting in that window would pull the library out
+            # from under it and make its run fail on a vanished path (Boann audit 2026-12-15). The
+            # load gate above, not deletion, is what keeps unverified bytes from being executed.
         # this compiler has no OpenMP: do not retry each run, unless the ways to ask for it have
         # changed since (a libomp installed later)
         failed = out + ".failed"
@@ -905,7 +995,20 @@ def build_cpu_library(spec=FV_SPEC, log=None):
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                universal_newlines=True)
             if r.returncode == 0 and _loads(tmp, log):
-                os.replace(tmp, out)
+                try:
+                    os.replace(tmp, out)
+                except OSError as e:
+                    # cannot overwrite out -- typically a Windows DLL held open by another
+                    # process. Leave the existing cached copy in place rather than crash; drop our
+                    # temp and report it if no variant can be published.
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    err = "built the CPU library but could not replace the cached copy at {} (is " \
+                          "it in use by another process?): {}".format(out, e)
+                    continue
+                _write_cache_hash(out)              # bind the bytes for a later run to verify (L2)
                 return out
             os.remove(tmp)
             err = r.stdout[-3000:] if r.returncode else (
@@ -1000,10 +1103,11 @@ class CpuBackend:
                                                    ctypes.POINTER(spec.params_cls),
                                                    ctypes.c_int, ctypes.c_int]
             self.lib.mf_run_batch_skip.restype = ctypes.c_longlong
-        # the GPU's dry-tile skip run on the CPU build (DAMSAFETY_MF_CPU_TILES=1, for the cloud
-        # tests of the GPU's skip): in place of the CPU's own skip
+        # the GPU's dry-tile skip run on the CPU build, in place of the CPU's own skip: on by
+        # default for the specs that have tile kernels (FV1, FV2, DG2); DAMSAFETY_MF_CPU_TILES=0
+        # runs the whole window. The answer is the same bit for bit (test_boann_fv_tiles.py)
         self.tiles = (spec.tile_plan is not None and hasattr(self.lib, "mf_run_batch_tiles")
-                      and os.environ.get("DAMSAFETY_MF_CPU_TILES", "").strip() == "1")
+                      and os.environ.get("DAMSAFETY_MF_CPU_TILES", "1").strip() != "0")
         if self.tiles:
             self.lib.mf_run_batch_tiles.argtypes = [ctypes.c_void_p,
                                                     ctypes.POINTER(spec.params_cls),

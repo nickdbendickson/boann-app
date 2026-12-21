@@ -410,7 +410,11 @@ def read_culverts(path):
                 if key in ("shape", "inlet", "bm"):
                     args[key] = val.lower()
                 elif key == "barrels":
-                    args[key] = int(val)
+                    try:
+                        args[key] = int(val)
+                    except ValueError:
+                        raise CulvertError("{}: barrels = {!r} is not a whole number".format(
+                            where, val))
                 else:
                     try:
                         args[key] = float(val)
@@ -683,7 +687,33 @@ def _table_cache_dir():
         os.makedirs(d, exist_ok=True)
     except OSError:
         return None
+    try:
+        # user-private: a planted rating table would silently alter flood/hazard results (L3);
+        # best-effort, a no-op on Windows
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
     return d
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _table_verified(path):
+    """True if the cached table's bytes match the hash Boann wrote beside it. A table swapped under
+    its hashed name (right shape, finite, wrong numbers) passes the shape/finiteness checks but not
+    this, so it is recomputed rather than trusted (L3)."""
+    try:
+        with open(path + ".sha256") as f:
+            want = f.read().strip()
+        return bool(want) and _sha256_file(path) == want
+    except OSError:
+        return False
 
 
 def cached_table(c, hwmax, dhmax, reverse, shift=0.0):
@@ -700,9 +730,10 @@ def cached_table(c, hwmax, dhmax, reverse, shift=0.0):
     if d is not None:
         path = os.path.join(d, hashlib.sha256(key.encode()).hexdigest()[:32] + ".npy")
         try:
-            tab = np.load(path)
-            if tab.shape == (NH, NT) and np.all(np.isfinite(tab)):
-                return tab
+            if _table_verified(path):
+                tab = np.load(path)
+                if tab.shape == (NH, NT) and np.all(np.isfinite(tab)):
+                    return tab
         except (OSError, ValueError):
             pass
     tab = c.rating_table(hwmax, dhmax, reverse=reverse, shift=shift)
@@ -711,6 +742,8 @@ def cached_table(c, hwmax, dhmax, reverse, shift=0.0):
         try:
             np.save(tmp, tab)
             os.replace(tmp, path)
+            with open(path + ".sha256", "w") as f:    # bind the bytes for a later run to verify (L3)
+                f.write(_sha256_file(path))
         except OSError:
             try:
                 os.remove(tmp)

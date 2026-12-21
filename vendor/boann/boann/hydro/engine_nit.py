@@ -66,6 +66,7 @@ from . import structure as stc
 from . import breakline as bl_mod
 from . import restart
 from . import roughness
+from . import fvdeck
 from . import tracker
 
 NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
@@ -142,6 +143,7 @@ class Deck:
             par, wd, self.z, self.n, self.valid, self.dxf, self.xll, self.yll)
         roughness.refuse(self, "Boann NIT")
         roughness.refuse_visc(par, "Boann NIT")
+        fvdeck.refuse_padaptive(par, "NIT")
         self.h0 = None
         sf = path("startfile")
         if sf:
@@ -757,6 +759,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", prec
             log(msg)
     d = Deck(par_path)
     d.boann_par_path = os.path.abspath(par_path)        # for tracker.py's case keys
+    dio.enforce_si(d.par, os.path.dirname(d.boann_par_path))   # SI gate: not CLI-only (L1)
     for n_ in d.notes:
         say(n_)
     try:
@@ -790,135 +793,136 @@ def _run(d, bk, progress, cancel, say):
             vals.append(q)
         return "{:<12.3f} ".format(tt) + " ".join("{:.4f}".format(v) for v in vals) + "\n"
 
-    mass_f = open(root + ".mass", "w")
-    mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
-                 "Qin         Hds        Qout          Qerror         Verror       "
-                 "Rain-Inf+Evap\n")
-    dis_f = None
-    if gauge_faces:
-        dis_f = open(root + ".discharge", "w")
-        dis_f.write("Time " + " ".join("gauge{}".format(k + 1) for k in range(len(gauge_faces)))
-                    + "\n")
-        dis_f.write(gauge_row(0.0))
-    vol0 = m.volume()
-    tot = {"vin": 0.0, "vout": 0.0, "vrain": 0.0, "clip": 0.0}
-    lo = d.losses
-    loss_plan = {"t_next": 0.0, "fc": None, "ncoarse": float(m.ok.sum()), "wc": None}
-    if lo is not None:
-        tot.update(rain_gross=0.0, loss=0.0, melt=0.0, runon=0.0, ret=0.0)
-        say("losses: {} (factors every {:g} s{}{}{})".format(
-            lo.method, lo.lossint, "; run-on" if lo.runon else "",
-            "; frozen " + lo.frozen if lo.frozen else "", "; snowmelt" if lo.melt is not None
-            else "") + ("; return flow" if lo.returns else ""))
-
-    def loss_end():
-        """The loss interval just ended: run-on soaks in, the dry soil recovers."""
-        if not lo.t1 > lo.t0:
-            return
-        if lo.runon:
-            cap = lo.runon_capacity(m.fine_depth(m.eta()))
-            if cap is not None:
-                took = lo.book_runon(m.take_water(cap)) * dxf * dxf
-                tot["runon"] += took
-                tot["loss"] += took
-        back = lo.release()
-        if back is not None:
-            tot["ret"] += lo.book_return(m.add_water(back)) * dxf * dxf
-        lo.end_interval(m.fine_depth(m.eta()) if lo.wants_depth() else None)
-    st = {"steps": 0, "min_dt": None, "last_dt": d.dt_max, "batches": 0, "hmax": 0.0,
-          "vmax": 0.0}
-    last = {"t": 0.0, "vin": 0.0, "vout": 0.0, "vrain": 0.0, "err": 0.0}
-    culvert_rows = []
-    struct_rows = []
-    struct_on = m.structures is not None and bool(m.structures.rows)
-
-    def write_mass(tt):
-        if m.culverts:
-            culvert_rows.append([tt] + [v for c in m.culvert_state() for v in c[:3]])
-        if struct_on:
-            aa = m.a
-            struct_rows.append([tt, stc.face_flows(
-                m.structures, np.asarray(aa["qx"], np.float64).reshape(nyc, nxc + 1),
-                np.asarray(aa["qy"], np.float64).reshape(nyc + 1, nxc), dxc),
-                [c[0] for c in m.culvert_state()] if m.culverts else []])
-        vol = m.volume()
-        err = vol - (vol0 + tot["vin"] - tot["vout"] - tot.get("runon", 0.0) + tot.get("ret", 0.0))
-        span = max(tt - last["t"], 1e-9)
-        qin = ((tot["vin"] - tot["vrain"]) - (last["vin"] - last["vrain"])) / span
-        qout = (tot["vout"] - last["vout"]) / span
-        h = np.maximum(m.eta() - m.t.zbed, 0.0)
-        area = float(((h > H_DRY) & m.ok).sum()) * dxc * dxc
-        mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
-                     "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
-                         tt, st["last_dt"], st["min_dt"] if st["min_dt"] else st["last_dt"],
-                         st["steps"], area, vol, qin, 0.0, qout, 0.0, err - last["err"],
-                         tot["vrain"]))      # rain so far, a running total as ACC and FV write it
-        mass_f.flush()
-        last.update(t=tt, vin=tot["vin"], vout=tot["vout"], vrain=tot["vrain"], err=err)
-
-    trk = None
-    if getattr(d, "boann_par_path", None):
-        trk = tracker.for_run(d.boann_par_path, d.nyf, d.nxf, xll, yll, dxf,
-                              m.dem[:d.nyf, :d.nxf], d.valid, sim, saveint)
-
-    def track(tt):
-        # depth on the fine grid; velocity = the coarse cell's face discharges over its mean
-        # depth (volume / cell area), spread over its fine cells
-        hc = a["V"].reshape(nyc, nxc).astype(np.float64) / (dxc * dxc)
-        qx = a["qx"].reshape(nyc, nxc + 1).astype(np.float64)
-        qy = a["qy"].reshape(nyc + 1, nxc).astype(np.float64)
-        uc, vc = tracker.cell_velocity(qx, qy, hc)
-        upf = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:d.nyf, :d.nxf]  # noqa
-        trk.sample(tt, m.fine_depth(m.eta()), upf(uc), upf(vc), faces=(qx, qy))
-
-    if trk is not None:
-        trk.set_face_grid(nyc, nxc, dxc)
-        track(0.0)
-    snap_k = 0
-    next_snap = 0.0 if 0.0 < saveint <= sim else None
-    next_mass = massint
-    t = 0.0
-    mean_dt = d.dt_max
-    last_prog = time.time()
-    ck = restart.for_run(d.boann_par_path, root, "nit", (nyc, nxc), m.real) \
-        if getattr(d, "boann_par_path", None) else None
-    if ck is not None and ck.resume_path:
-        t, saved, rs, logs, tstate = ck.load()
-        restart.restore_arrays(a, saved)
-        snap_k, next_snap, next_mass, mean_dt, vol0 = (rs[k] for k in (
-            "snap_k", "next_snap", "next_mass", "mean_dt", "vol0"))
-        tot.update(rs["tot"])
-        st.update(rs["st"])
-        if lo is not None and rs.get("losses"):
-            # the interval's factors as they were, so the resumed run is the uninterrupted one
-            lo.restore(rs["losses"]["state"])
-            loss_plan["t_next"] = rs["losses"]["t_next"]
-            loss_plan["fc"] = m.set_rain_factor(lo.factor)
-        last.update(rs["last"])
-        mass_f.seek(0)
-        mass_f.truncate()
-        mass_f.write(logs.get("mass", ""))
-        if dis_f:
-            dis_f.seek(0)
-            dis_f.truncate()
-            dis_f.write(logs.get("discharge", ""))
-        if trk is not None and tstate:
-            trk.restore(tstate)
-        say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
-
-    def checkpoint(tt):
-        mass_f.flush()
-        logs = {"mass": open(root + ".mass", encoding="utf-8").read()}
-        if dis_f:
-            dis_f.flush()
-            logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
-        ck.save(tt, a, {"snap_k": snap_k, "next_snap": next_snap, "next_mass": next_mass,
-                        "mean_dt": mean_dt, "vol0": vol0, "tot": tot, "st": st, "last": last,
-                        "losses": {"state": lo.state(), "t_next": loss_plan["t_next"]}
-                        if lo is not None else None},
-                logs=logs, tracker=trk)
-
+    mass_f = dis_f = trk = None     # cleanup paths below must never see an unbound name
     try:
+        mass_f = open(root + ".mass", "w")
+        mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
+                     "Qin         Hds        Qout          Qerror         Verror       "
+                     "Rain-Inf+Evap\n")
+        dis_f = None
+        if gauge_faces:
+            dis_f = open(root + ".discharge", "w")
+            dis_f.write("Time " + " ".join("gauge{}".format(k + 1) for k in range(len(gauge_faces)))
+                        + "\n")
+            dis_f.write(gauge_row(0.0))
+        vol0 = m.volume()
+        tot = {"vin": 0.0, "vout": 0.0, "vrain": 0.0, "clip": 0.0}
+        lo = d.losses
+        loss_plan = {"t_next": 0.0, "fc": None, "ncoarse": float(m.ok.sum()), "wc": None}
+        if lo is not None:
+            tot.update(rain_gross=0.0, loss=0.0, melt=0.0, runon=0.0, ret=0.0)
+            say("losses: {} (factors every {:g} s{}{}{})".format(
+                lo.method, lo.lossint, "; run-on" if lo.runon else "",
+                "; frozen " + lo.frozen if lo.frozen else "", "; snowmelt" if lo.melt is not None
+                else "") + ("; return flow" if lo.returns else ""))
+
+        def loss_end():
+            """The loss interval just ended: run-on soaks in, the dry soil recovers."""
+            if not lo.t1 > lo.t0:
+                return
+            if lo.runon:
+                cap = lo.runon_capacity(m.fine_depth(m.eta()))
+                if cap is not None:
+                    took = lo.book_runon(m.take_water(cap)) * dxf * dxf
+                    tot["runon"] += took
+                    tot["loss"] += took
+            back = lo.release()
+            if back is not None:
+                tot["ret"] += lo.book_return(m.add_water(back)) * dxf * dxf
+            lo.end_interval(m.fine_depth(m.eta()) if lo.wants_depth() else None)
+        st = {"steps": 0, "min_dt": None, "last_dt": d.dt_max, "batches": 0, "hmax": 0.0,
+              "vmax": 0.0}
+        last = {"t": 0.0, "vin": 0.0, "vout": 0.0, "vrain": 0.0, "err": 0.0}
+        culvert_rows = []
+        struct_rows = []
+        struct_on = m.structures is not None and bool(m.structures.rows)
+
+        def write_mass(tt):
+            if m.culverts:
+                culvert_rows.append([tt] + [v for c in m.culvert_state() for v in c[:3]])
+            if struct_on:
+                aa = m.a
+                struct_rows.append([tt, stc.face_flows(
+                    m.structures, np.asarray(aa["qx"], np.float64).reshape(nyc, nxc + 1),
+                    np.asarray(aa["qy"], np.float64).reshape(nyc + 1, nxc), dxc),
+                    [c[0] for c in m.culvert_state()] if m.culverts else []])
+            vol = m.volume()
+            err = vol - (vol0 + tot["vin"] - tot["vout"] - tot.get("runon", 0.0) + tot.get("ret", 0.0))
+            span = max(tt - last["t"], 1e-9)
+            qin = ((tot["vin"] - tot["vrain"]) - (last["vin"] - last["vrain"])) / span
+            qout = (tot["vout"] - last["vout"]) / span
+            h = np.maximum(m.eta() - m.t.zbed, 0.0)
+            area = float(((h > H_DRY) & m.ok).sum()) * dxc * dxc
+            mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
+                         "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
+                             tt, st["last_dt"], st["min_dt"] if st["min_dt"] else st["last_dt"],
+                             st["steps"], area, vol, qin, 0.0, qout, 0.0, err - last["err"],
+                             tot["vrain"]))      # rain so far, a running total as ACC and FV write it
+            mass_f.flush()
+            last.update(t=tt, vin=tot["vin"], vout=tot["vout"], vrain=tot["vrain"], err=err)
+
+        trk = None
+        if getattr(d, "boann_par_path", None):
+            trk = tracker.for_run(d.boann_par_path, d.nyf, d.nxf, xll, yll, dxf,
+                                  m.dem[:d.nyf, :d.nxf], d.valid, sim, saveint)
+
+        def track(tt):
+            # depth on the fine grid; velocity = the coarse cell's face discharges over its mean
+            # depth (volume / cell area), spread over its fine cells
+            hc = a["V"].reshape(nyc, nxc).astype(np.float64) / (dxc * dxc)
+            qx = a["qx"].reshape(nyc, nxc + 1).astype(np.float64)
+            qy = a["qy"].reshape(nyc + 1, nxc).astype(np.float64)
+            uc, vc = tracker.cell_velocity(qx, qy, hc)
+            upf = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:d.nyf, :d.nxf]  # noqa
+            trk.sample(tt, m.fine_depth(m.eta()), upf(uc), upf(vc), faces=(qx, qy))
+
+        if trk is not None:
+            trk.set_face_grid(nyc, nxc, dxc)
+            track(0.0)
+        snap_k = 0
+        next_snap = 0.0 if 0.0 < saveint <= sim else None
+        next_mass = massint
+        t = 0.0
+        mean_dt = d.dt_max
+        last_prog = time.time()
+        ck = restart.for_run(d.boann_par_path, root, "nit", (nyc, nxc), m.real) \
+            if getattr(d, "boann_par_path", None) else None
+        if ck is not None and ck.resume_path:
+            t, saved, rs, logs, tstate = ck.load()
+            restart.restore_arrays(a, saved)
+            snap_k, next_snap, next_mass, mean_dt, vol0 = (rs[k] for k in (
+                "snap_k", "next_snap", "next_mass", "mean_dt", "vol0"))
+            tot.update(rs["tot"])
+            st.update(rs["st"])
+            if lo is not None and rs.get("losses"):
+                # the interval's factors as they were, so the resumed run is the uninterrupted one
+                lo.restore(rs["losses"]["state"])
+                loss_plan["t_next"] = rs["losses"]["t_next"]
+                loss_plan["fc"] = m.set_rain_factor(lo.factor)
+            last.update(rs["last"])
+            mass_f.seek(0)
+            mass_f.truncate()
+            mass_f.write(logs.get("mass", ""))
+            if dis_f:
+                dis_f.seek(0)
+                dis_f.truncate()
+                dis_f.write(logs.get("discharge", ""))
+            if trk is not None and tstate:
+                trk.restore(tstate)
+            say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
+
+        def checkpoint(tt):
+            mass_f.flush()
+            logs = {"mass": open(root + ".mass", encoding="utf-8").read()}
+            if dis_f:
+                dis_f.flush()
+                logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
+            ck.save(tt, a, {"snap_k": snap_k, "next_snap": next_snap, "next_mass": next_mass,
+                            "mean_dt": mean_dt, "vol0": vol0, "tot": tot, "st": st, "last": last,
+                            "losses": {"state": lo.state(), "t_next": loss_plan["t_next"]}
+                            if lo is not None else None},
+                    logs=logs, tracker=trk)
+
         while t < sim - 1e-9:
             if cancel and cancel():
                 raise Cancelled("cancelled")
@@ -998,8 +1002,15 @@ def _run(d, bk, progress, cancel, say):
         if next_snap is not None and t >= next_snap - 1e-6:
             dio._write_asc("{}-{:04d}.wd".format(root, snap_k), np.where(
                 d.valid, m.fine_depth(m.eta()), NODATA), xll, yll, dxf)
+    except BaseException:
+        # any failure or a cancel: the NetCDF frame file is not a finished product, so drop
+        # its handle and remove it rather than leave one that looks complete.
+        if trk is not None:
+            trk.abort()
+        raise
     finally:
-        mass_f.close()
+        if mass_f is not None:
+            mass_f.close()
         if dis_f:
             dis_f.close()
     if not np.isfinite(m.volume()):

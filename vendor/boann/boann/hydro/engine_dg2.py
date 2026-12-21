@@ -13,12 +13,23 @@ to hold a lake at rest (the unlimited scheme slowly amplifies slope round-off at
 Put 'nolimitslopes' in the .par, or pass limiter=False, for the raw unlimited scheme (sharper on
 dynamic flows; not for long near-rest ponding).
 
+p-adaptivity (the deck word 'padaptive', off by default) runs full DG2 (p1) only where it matters --
+a wave front ('padapt_deta' m free-surface jump, 'padapt_fr' Froude, or a wet/dry edge) or an active
+inflow / structure cell -- and first order (p0, the slope modes held at 0, the well-balanced dry-cell
+path) on the calm interior, riding on the dry-tile skip; with the skip off every on cell is p1 =
+uniform DG2. 'padaptive_all' forces every wet cell p1 (uniform DG2, a bit-for-bit reference). It saves
+the per-cell slope work on calm tiles -- a modest win that scales with the p0 share, since only the
+slope volume term (one k_cont_dg2 sub-block) is skipped while the dominant interface Riemann sweep
+(k_faces_dg2) runs for p0 and p1 alike: ~1.05-1.15x on a calm CPU pool, ~1.0x (sometimes a touch
+slower) on a memory-bound GPU, not a step-count win; a deck without 'padaptive' is unchanged.
+
 Run it alone:  python -m metalflood.engine_dg2 run.par [-backend metal|cpu] [-nolimit] [-v]"""
 from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, discontinuous Galerkin 2nd order (RKDG2, on the GPU via Metal)"
-VERSION = "0.10.0"    # 0.10.0 (Boann 14.9.0): weirs, roads, gates and pumps (structurefile; FV1's mf_structure / mf_pump byte-for-byte; new input, no existing result moves).
+VERSION = "0.11.0"    # 0.11.0 (Boann 14.15.0): p-adaptivity (`padaptive`): full DG2 (p1) at wave fronts and active inflows / structures, first order (p0, slopes held at 0) on the calm interior, riding on the dry-tile skip; off by default, no result moves without the word.
+# was: VERSION = "0.10.0"    # 0.10.0 (Boann 14.9.0): weirs, roads, gates and pumps (structurefile; FV1's mf_structure / mf_pump byte-for-byte; new input, no existing result moves).
 # was: 0.9.0 (Boann 14.8.0): rainfall (rainfall; into each cell's element average, FV1's rule) and its losses (losses.py); new input, no existing result moves.
 # was: 0.8.0 (Boann 14.6.0): Wu eddy viscosity (visc wu; k_viscn/viscf/visca_dg2), ice cover and depth-varying n, off by default.
 # was: 0.7.0 (Boann 14.5.0): breaklines (breaklinefile; new input, no existing result moves). A crest face is reconstructed on the crest (Audusse, FV1's mf_crest / mf_crest_cap, byte-for-byte) from the element averages; both the average and slope equations take the step's bed terms; FV2 and sub-grid FV still refuse.
