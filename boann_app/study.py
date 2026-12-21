@@ -233,6 +233,21 @@ def _unique(name, seen, what):
     return name
 
 
+def new_study_id(workspace, name):
+    """The folder name for a NEW study called `name` in `workspace`: safe_name(name) in lower case,
+    with -2, -3, ... when that folder is already there. A new study must never land in an existing
+    study's folder: Study() loads the study.json it finds, so the old study's settings the new
+    one does not set (solver and cell overrides, ensemble, losses, edges, height units, n table,
+    watershed) would silently drive the new run. The web app, the QGIS dock and the Processing
+    tool all name their folders this way."""
+    base = safe_name(name, "study").lower()
+    sid, k = base, 1
+    while os.path.exists(os.path.join(workspace, sid)):
+        k += 1
+        sid = "{}-{}".format(base, k)
+    return sid
+
+
 def breach_series(peak_cms, time_to_peak_h, duration_h, base_cms=0.0):
     """A simple breach outflow hydrograph: rises in a straight line to the peak, then falls on a
     curve to the base flow at the end. [[hour, m3/s], ...]."""
@@ -1409,6 +1424,38 @@ def _losses(q):
     d["melt"] = [[_number(t, "melt hour"), _number(v, "melt")] for t, v in melt] if melt \
         else None
     return d
+
+
+def rain_block(mm, hours):
+    """The rain series for a total of `mm` falling evenly over `hours`: [[0, mm/h], [hours, mm/h],
+    [hours + 0.001, 0]], the shape the web page's total-and-hours boxes, the QGIS dock and the
+    Processing tool write. None when there is no rain (mm or hours 0)."""
+    mm, hours = float(mm or 0), float(hours or 0)
+    if mm <= 0 or hours <= 0:
+        return None
+    return [[0.0, mm / hours], [hours, mm / hours], [hours + 0.001, 0.0]]
+
+
+def rain_block_of(series):
+    """(mm, hours) when `series` is a uniform block as rain_block writes it, else None. Any other
+    [[hour, mm/h], ...] series is a hyetograph someone authored (the web page's series box takes
+    any points); a form that only has a total and a duration cannot hold it, so it must keep the
+    series as it is rather than reduce it to two numbers. Tolerates the float round trip through
+    study.json."""
+    if not series:
+        return None
+    try:
+        s = [(float(t), float(v)) for t, v in series]
+    except (TypeError, ValueError):
+        return None
+    if len(s) != 3:
+        return None
+    (t0, v0), (h, v1), (t2, v2) = s
+    if t0 != 0.0 or h <= 0.0 or v0 <= 0.0 or v2 != 0.0:
+        return None
+    if abs(v1 - v0) > 1e-9 * v0 or not 0.0 < t2 - h <= 0.01:
+        return None
+    return (v0 * h, h)
 
 
 def rain_depth_m(series, hours):

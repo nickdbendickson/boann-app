@@ -22,6 +22,12 @@
   colours keep the original finest cell, tile edits do not race a settings save, the ensemble
   progress bar does not finish when the last member starts, and the QGIS dock loads the
   ensemble maps. An unreadable volume-error cell is flagged instead of shown as 0%.
+- QGIS plugin fixes from the adversarial audit (#36, #37, #38): Processing > Run a flood study
+  always writes a new study folder (a name in use gets -2, -3, ... like the app and the dock)
+  instead of reusing an existing study's hidden solver, ensemble, losses and edges; the dock
+  keeps a rain series authored in the app whole (boxes greyed out, "Replace with the boxes" to
+  drop it) instead of rewriting it as a flat block or dropping a zero-start storm; Find
+  watershed refuses a DEM in degrees instead of reporting an area measured at 1 m per degree.
 - `docs/remaining-signoff.md`: run-on on the quadtree, the DG2 sign-off, Mac signing, and a
   signed Windows installer. What each one is, how to run what works today, and what a person
   still has to provide. No certificates are in the repository.
