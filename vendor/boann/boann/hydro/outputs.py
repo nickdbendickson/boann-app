@@ -444,6 +444,7 @@ class NetcdfFrames(object):
         self.frame_vars = [v[0] for v in frame_vars]
         self.fixed_vars = [v[0] for v in fixed_vars]
         self.nrec = 0
+        self.resumed = False       # True once this file carries frames from an earlier session
         crs = crs or Crs()
         x = xll + (np.arange(nx) + 0.5) * dx
         y = yll + ny * dx - (np.arange(ny) + 0.5) * dx
@@ -528,6 +529,7 @@ class NetcdfFrames(object):
             # sets nrec back to the checkpoint's count; later frames are overwritten)
             self.f = open(path, "r+b")
             self.f.seek(rec_start)
+            self.resumed = True
             return
         self.f = open(path, "wb")
         self.f.write(header(begins))
@@ -568,6 +570,29 @@ class NetcdfFrames(object):
 
 # -- mass balance as CSV ---------------------------------------------------------------------
 
+# The keys that make up a run's water budget: the water the run started with or Boann put in.
+# start_volume_m3 is the NIT engine's name for initial_volume_m3; an engine reports one or the
+# other, never both, so summing both is safe.
+WATER_BUDGET_KEYS = ("initial_volume_m3", "start_volume_m3", "injected_m3")
+
+
+def water_budget_m3(stats):
+    """The water a run held, in m3: the denominator of every "per cent of the water" gate Boann
+    applies to a statistics dict (the clipped-water warning, the run.json mass balance, the
+    ensemble member-drop test). It is NOT the denominator of the ">1% volume-error" manifest
+    warning, which reads mass_pct from the .mass log rather than this budget.
+
+    rain_m3 is deliberately NOT added. Every engine that can take rain already folds it into
+    injected_m3 -- acc9 and accq add tot["rain"] to it by name, fv and fvq add out["vrain"] to
+    vin, nit's tot["vin"] carries the rain and its own qin column subtracts it out again -- so
+    adding rain_m3 here would double the denominator of a rain-driven deck and halve every error
+    per cent measured against it. That is the understating direction: a run at the warning
+    threshold would report half its error and stay silent (Boann 14.14.1). rain_m3 stays in the
+    run record as its own figure; it is just not part of the budget.
+    """
+    return sum(float(stats.get(k) or 0.0) for k in WATER_BUDGET_KEYS)
+
+
 MASS_CSV_HEADER = ("time_s,time_step_s,min_time_step_s,steps,wet_area_m2,volume_m3,"
                    "inflow_m3s,outflow_m3s,volume_error_m3,rain_m3s,inflow_total_m3,"
                    "outflow_total_m3,rain_total_m3,cumulative_error_m3,cumulative_error_pct")
@@ -591,11 +616,10 @@ def read_mass(path):
     return np.asarray(rows, np.float64).reshape(-1, 12)
 
 
-def mass_csv(mass_path, csv_path, initial_volume=None):
-    """Write the .mass file as CSV with headers, running totals and the cumulative volume error
-    as a per cent of the water the run has held (initial volume + inflow + rain). Returns
-    the final cumulative error in per cent (None for an empty file)."""
-    m = read_mass(mass_path)
+def _mass_series(m, initial_volume=None):
+    """Running totals of a read_mass array: a dict of per-row arrays plus the cumulative volume
+    error as a per cent of the water the run has held (initial volume + inflow + rain). Shared by
+    mass_csv (which also writes the CSV) and mass_balance_pct (which only wants the final figure)."""
     t = m[:, 0]
     vol = m[:, 5]
     qin, qout, verr = m[:, 6], m[:, 8], m[:, 10]
@@ -606,18 +630,49 @@ def mass_csv(mass_path, csv_path, initial_volume=None):
     vout = np.cumsum(qout * span)
     rain = np.diff(vrain, prepend=0.0) / np.where(span > 0.0, span, 1.0)   # the interval's mean rate
     cum = np.cumsum(verr)
+    # With no starting volume given (a foreign .mass log, an external solver), infer it from the
+    # first row. That equation carries no run-on or return-flow term, so on a log that has them it
+    # comes out negative -- which is impossible for a volume, and shrinks `held` below the water
+    # actually logged, inflating the error per cent (Boann 14.14.1: a correct run-on run reported
+    # -100%). Clamp it at zero: `held` then falls back to the inflow and rain the log itself
+    # records, and the clamp can only make the denominator smaller than the truth, never larger,
+    # so it cannot quieten a real error.
     v0 = float(initial_volume) if initial_volume is not None else (
-        float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0])) if len(vol) else 0.0)
+        max(0.0, float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0]))) if len(vol) else 0.0)
     held = np.maximum(v0 + vin + vrain, 1e-9)
     pct = 100.0 * cum / held
+    return {"t": t, "vol": vol, "qin": qin, "qout": qout, "verr": verr, "vrain": vrain,
+            "vin": vin, "vout": vout, "rain": rain, "cum": cum, "pct": pct}
+
+
+def mass_balance_pct(mass_path, initial_volume=None):
+    """Final cumulative volume error (per cent) of a .mass log -- the same figure mass_csv's last
+    row reports -- without writing a CSV, or None when the log holds no usable samples. Lets a run
+    check its water balance even when CSV output was not requested (Boann 14.13.2): the balance of
+    a .mass log used to be evaluated only while writing the CSV, so --outputs none/asc could leave
+    a diverged run (large or non-finite balance error) unflagged in run.json."""
+    m = read_mass(mass_path)
+    if not len(m):
+        return None
+    return float(_mass_series(m, initial_volume)["pct"][-1])
+
+
+def mass_csv(mass_path, csv_path, initial_volume=None):
+    """Write the .mass file as CSV with headers, running totals and the cumulative volume error
+    as a per cent of the water the run has held (initial volume + inflow + rain). Returns
+    the final cumulative error in per cent (None for an empty file)."""
+    m = read_mass(mass_path)
+    s = _mass_series(m, initial_volume)
+    t = s["t"]
     with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(MASS_CSV_HEADER + "\n")
         for k in range(len(t)):
             f.write("{:.3f},{:.6g},{:.6g},{:d},{:.1f},{:.3f},{:.6g},{:.6g},{:.6g},{:.6g},"
                     "{:.3f},{:.3f},{:.3f},{:.6g},{:.5f}\n".format(
-                        t[k], m[k, 1], m[k, 2], int(m[k, 3]), m[k, 4], vol[k], qin[k], qout[k],
-                        verr[k], rain[k], vin[k], vout[k], vrain[k], cum[k], pct[k]))
-    return float(pct[-1]) if len(pct) else None
+                        t[k], m[k, 1], m[k, 2], int(m[k, 3]), m[k, 4], s["vol"][k], s["qin"][k],
+                        s["qout"][k], s["verr"][k], s["rain"][k], s["vin"][k], s["vout"][k],
+                        s["vrain"][k], s["cum"][k], s["pct"][k]))
+    return float(s["pct"][-1]) if len(t) else None
 
 
 # -- polygons --------------------------------------------------------------------------------
@@ -830,12 +885,19 @@ def input_files(par_path, par):
 
 def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
     w = []
-    if mass_pct is not None and abs(mass_pct) > 1.0:
+    # A diverged run yields mass_pct = NaN, and abs(NaN) > 1.0 is False, so the ">1% volume error"
+    # gate below would stay silent exactly for the most broken runs (Boann audit M5). Flag a
+    # non-finite mass balance loudly instead of letting it pass.
+    if mass_pct is not None and not math.isfinite(mass_pct):
+        w.append("the mass balance is not a finite number (the run diverged): the result is not "
+                 "usable")
+    elif mass_pct is not None and abs(mass_pct) > 1.0:
         w.append("cumulative volume error {:.2f}% is over 1%".format(mass_pct))
-    held = float(stats.get("injected_m3") or 0.0) + float(stats.get("rain_m3") or 0.0) + float(
-        stats.get("initial_volume_m3") or 0.0)
+    held = water_budget_m3(stats)
     clip = float(stats.get("clipped_m3") or 0.0)
-    if held > 0 and clip > 0.001 * held:
+    if held > 0 and not math.isfinite(clip):
+        w.append("the clipped-water total is not a finite number (the run diverged)")
+    elif held > 0 and clip > 0.001 * held:
         w.append("{:.3g} m3 of negative depth was clipped ({:.2f}% of the water)".format(
             clip, 100.0 * clip / held))
     if not crs:
@@ -868,13 +930,55 @@ def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
     bl = stats.get("breaklines")
     if isinstance(bl, dict):                  # breakline.load's unit warnings (Boann 14.1.0)
         w.extend(str(m) for m in bl.get("warnings") or ())
+    # Boann 14.13.1: the external-solver trust warnings cli.run records when a plugin's result
+    # cannot be vouched for (no stats, no mass balance, or a non-finite/negative peak-depth grid).
+    ext = stats.get("external_unverified")
+    if ext:
+        w.extend(str(m) for m in ext)
+    # Boann 14.14.1: on a quadtree leaf run-on pours the leaf's one water level into its fine
+    # beds and soaks each at its own pour depth. That soaks LESS than the uniform grid only while
+    # the leaf's remaining capacity is one number; where the soil the deck gives it differs inside
+    # the leaf, or only some of its cells take run-on at all, the pour can land the water on the
+    # cells that drink fastest and the leaf soaks MORE, so peak depths come out lower than a
+    # uniform-grid run of the same deck. Say so: a quadtree run-on result is not conservative
+    # against the uniform engine by construction (losses.runon_subgrid records the count).
+    rs = stats.get("runon_subgrid")
+    if isinstance(rs, dict) and rs.get("varying_groups"):
+        w.append("run-on did not soak uniformly under {} of the {} coarse leaves it soaked "
+                 "({} fine cells): the soil the deck gives those leaves is not one soil inside "
+                 "the leaf (ga_ks, ga_psi x ga_dtheta or, on frozen ground, frozen_cap), or only "
+                 "some of their cells were dry at the start and the rest hold poured water they "
+                 "cannot soak. There the one-level-per-leaf pour can soak MORE than the uniform "
+                 "grid would, so these peak depths may be LOWER than the same deck on a uniform "
+                 "grid -- check against a uniform-grid run (solver acc or fv), or keep those "
+                 "leaves fine (lower qt_tol)".format(
+                     rs["varying_groups"], rs.get("coarse_groups"),
+                     rs.get("cells_in_varying_groups")))
+    # Boann 14.13.3: a level trigger that never fired leaves the embankment uncut, so the run is
+    # a no-breach run. Every engine records it in stats (ACC/ACCQ under breach_trigger, the
+    # finite-volume solvers under breach); say so here, not only in a console line.
+    for key in ("breach_trigger", "breach"):
+        bt = stats.get(key)
+        if isinstance(bt, dict) and "trigger_level_m" in bt and bt.get("triggered_at_s") is None:
+            peak = bt.get("peak_checked_level_m")
+            w.append("the breach's level trigger (trigger_level_m {:g} m, held {:g} s) never fired, "
+                     "so the breach was NOT cut and this run has no breach; the highest water "
+                     "level it checked was {} (check the trigger level, its datum and units)"
+                     .format(bt["trigger_level_m"], bt.get("trigger_duration_s") or 0.0,
+                             "none (no wet cell at the breach)" if peak is None
+                             else "{:.3f} m".format(peak)))
+            break
     return w
 
 
 # -- the post-run pass -----------------------------------------------------------------------
 
-def read_grid(path):
-    """(grid, xll, yll, dx) of an ASCII result grid, NODATA as NaN (fast text parse)."""
+def read_grid_raw(path):
+    """(grid, xll, yll, dx, nodata) of an ASCII result grid: the values exactly as written (no
+    NODATA -> NaN folding) plus the declared nodata_value. read_grid folds both a declared-NODATA
+    cell and a value the solver actually wrote as non-finite to NaN, so they cannot be told apart
+    afterwards; a caller that must distinguish a genuine divergence from an ordinary nodata border
+    (e.g. the external-solver grid check) reads the raw grid and masks the declared nodata itself."""
     hdr = {}
     with open(path, "rb") as f:
         for _ in range(6):
@@ -892,9 +996,15 @@ def read_grid(path):
         raise ValueError("{}: {} values for {} x {}".format(path, a.size, ny, nx))
     a = a.reshape(ny, nx)
     nd = hdr.get("nodata_value", NODATA)
-    a[a == nd] = np.nan
     xll = hdr.get("xllcorner", hdr.get("xllcenter", 0.0) - 0.5 * dx)
     yll = hdr.get("yllcorner", hdr.get("yllcenter", 0.0) - 0.5 * dx)
+    return a, xll, yll, dx, nd
+
+
+def read_grid(path):
+    """(grid, xll, yll, dx) of an ASCII result grid, NODATA as NaN (fast text parse)."""
+    a, xll, yll, dx, nd = read_grid_raw(path)
+    a[a == nd] = np.nan
     return a, xll, yll, dx
 
 
@@ -934,10 +1044,19 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
     want = products_wanted(par, products)
     written = []
     grids = {}
+    grid_errors = []
     for ext, name, units, desc in GRIDS:
         p = root + ext
         if os.path.isfile(p):
-            grids[ext] = read_grid(p)
+            try:
+                grids[ext] = read_grid(p)
+            except (OSError, ValueError, KeyError) as e:
+                # Boann 14.13.2: a corrupt or truncated result grid must not crash post-processing
+                # (which would lose run.json and every warning with it). Skip its conversions, keep
+                # the raw file, and record the failure loudly in run.json instead.
+                grid_errors.append("could not read the {} grid ({}): it is kept as written but "
+                                   "not converted or checked".format(ext, e))
+                continue
             if "tif" in want:
                 a, xll, yll, dx = grids[ext]
                 out = "{}_{}.tif".format(root, name)
@@ -968,16 +1087,17 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         written.append(out)
     mass_pct = None
     if os.path.isfile(root + ".mass"):
+        v0 = stats.get("initial_volume_m3", stats.get("start_volume_m3"))
+        # Boann 14.13.2: evaluate the log's water balance whatever the requested products, so a
+        # bad balance is flagged even under --outputs none/asc. It used to be read only while
+        # writing the CSV, which hid a diverged run (large or non-finite error) that wrote a
+        # .mass log but returned no mass_error_m3 statistic (e.g. an external solver).
+        mass_pct = mass_balance_pct(root + ".mass", v0)
         if "csv" in want:
-            v0 = stats.get("initial_volume_m3", stats.get("start_volume_m3"))
-            mass_pct = mass_csv(root + ".mass", root + "_mass.csv", v0)
+            mass_csv(root + ".mass", root + "_mass.csv", v0)
             written.append(root + "_mass.csv")
-        else:
-            mass_pct = None
     if mass_pct is None:
-        # injected_m3 already holds the rain in every engine, so rain_m3 is not added again
-        held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "start_volume_m3",
-                                                         "injected_m3"))
+        held = water_budget_m3(stats)
         if held > 0 and stats.get("mass_error_m3") is not None:
             mass_pct = 100.0 * float(stats["mass_error_m3"]) / held
     if "geojson" in want and ".max" in grids:
@@ -1005,8 +1125,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         if os.path.isfile(extra) and extra not in written:
             written.append(extra)
     now = datetime.datetime.utcnow().replace(microsecond=0)
-    held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "injected_m3",
-                                                     "rain_m3"))
+    held = water_budget_m3(stats)
     run = {
         "boann_version": stats.get("boann_version"),
         "solver": solver or stats.get("solver"),
@@ -1034,9 +1153,11 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         "warnings": manifest_warnings(stats, mass_pct, crs, tif="tif" in want,
                                       geojson="geojson" in want),
     }
+    if grid_errors:
+        run["warnings"] = list(run["warnings"]) + grid_errors
     if stats.get("losses"):
         run["losses"] = dict(stats["losses"])
-        for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3"):
+        for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3", "runon_subgrid"):
             if stats.get(k) is not None:
                 run["losses"][k] = stats[k]
     if stats.get("reservoir_mode"):

@@ -28,7 +28,7 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.15.0"    # 0.15.0 (Boann 14.7.0): the FV1 culverts run as two kernels, k_culv_rate (one thread per culvert, parallel) and k_culv_apply (one thread, deck order), instead of one serial loop inside k_begin_fv; bit for bit the old loop (CPU float64 / float32, every result grid byte-identical; Metal / OpenCL by the kit), no result moves. 0.14.0 (Boann 14.6.0): FV1 / DG2 ice cover and depth-varying n (k_ndep_fv / k_ndep_dg2), off by default. 0.13.0 (Boann 14.3.0): FV1 face structures (weirs, roads, gates; pumps; structure.py). 0.12.0 (Boann 14.0.0): the FREE edge holds a river at normal depth (ghost one cell out on the falling ground, floor capped by the bed fall; results move at FREE edges). 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.15.1"    # 0.15.1 (Boann 14.14.1): reports initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row (an inference with no run-on term, which read a run-on run's soaked water as a negative starting volume and reported a -100% cumulative error); no computed result moves. 0.15.0 (Boann 14.7.0): the FV1 culverts run as two kernels, k_culv_rate (one thread per culvert, parallel) and k_culv_apply (one thread, deck order), instead of one serial loop inside k_begin_fv; bit for bit the old loop (CPU float64 / float32, every result grid byte-identical; Metal / OpenCL by the kit), no result moves. 0.14.0 (Boann 14.6.0): FV1 / DG2 ice cover and depth-varying n (k_ndep_fv / k_ndep_dg2), off by default. 0.13.0 (Boann 14.3.0): FV1 face structures (weirs, roads, gates; pumps; structure.py). 0.12.0 (Boann 14.0.0): the FREE edge holds a river at normal depth (ghost one cell out on the falling ground, floor capped by the bed fall; results move at FREE edges). 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV1's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.98.0): FV1 adds
                       # rain on the grid (new input; FV2/DG2 refuse it still). 0.2.0 (Runner 3.93.0):
                       # a face against NoData is a reflecting wall
@@ -221,6 +221,21 @@ class Engine:
             lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
             p.fric2d = 1 if lim else 0
             self.limiter = bool(lim)
+            # DG2 p-adaptivity (Boann p-adaptive DG2): p.maxhflow > 0 turns it on and holds the
+            # free-surface-jump threshold (m); p.velmin holds the Froude threshold. Both are unused
+            # by the DG scheme otherwise, so this adds no field. Off => maxhflow 0 => uniform DG2.
+            self.padapt = bool(getattr(deck, "dg2_padapt", False))
+            if self.padapt:
+                p.maxhflow = float(getattr(deck, "padapt_deta", 0.005))
+                p.velmin = float(getattr(deck, "padapt_fr", 0.25))
+                if getattr(deck, "dg2_padapt_all", False):
+                    p.velmin = 0.0                   # sentinel: force every wet cell p1 (mf_dg2_front)
+                if self.breach_rc is not None and len(self.breach_rc[0]):
+                    # mark the terrain-breach cells so k_tseed_dg2 forces their tile on + p1 every
+                    # redraw (MF_OK_BREACH = bit 7 of ok, unused by every kernel); a breach cell dry
+                    # or sub-threshold at a redraw would otherwise sit first order through the chunk.
+                    br, bc = np.asarray(self.breach_rc[0], int), np.asarray(self.breach_rc[1], int)
+                    a["ok"].reshape(ny, nx)[br, bc] |= np.uint8(128)
             if getattr(d, "visc", None) is not None:
                 p.visc3d, p.visc2d = d.visc          # Boann 14.6.0 Wu eddy viscosity
         self.win = self._window_from(hgrid > 0)
@@ -371,8 +386,10 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
 
     deck = Deck(par_path)
     deck.boann_par_path = os.path.abspath(par_path)     # for tracker.py's case keys
+    bl.enforce_si(deck.par, os.path.dirname(deck.boann_par_path))   # SI gate: not CLI-only (L1)
     if int(order) < 3:
         rough.refuse_visc(deck.par, "FV1" if int(order) < 2 else "FV2")
+        mfe.refuse_padaptive(deck, "FV1" if int(order) < 2 else "FV2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
             be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
@@ -386,26 +403,43 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         bk.close()
 
 
+def gauge_sections(gauges, ny, nx, dx, xll, yll):
+    """[(axis, rows, cols, sign)] of the deck's gauge lines (deckio gauges: (x, y, direction,
+    width)) on the grid's faces. An E or W section runs south from the cell holding (x, y) over
+    round(width / dx) cells (at least 1) and reads the x faces at that cell's column; an N or S
+    section runs east and reads the y faces at that cell's row. A section cell beyond the grid's
+    far edge has no face to read and is dropped, so a line that reaches past the edge measures
+    each face it crosses once (Boann audit #41: np.clip used to repeat the last in-grid face once
+    per such cell, and the fancy-indexed sum then reported up to k times the flux through that
+    face). fvdeck refuses a gauge whose line starts off the grid; one anchored on the east
+    (c == nx) or south (r == ny) boundary reads that boundary face, which is what the clip on
+    c / r below is for."""
+    ytop = yll + ny * dx
+    out = []
+    for gx, gy, dd, w in gauges:
+        k = max(1, int(round(w / dx)))
+        c = int(np.floor((gx - xll) / dx))
+        r = int(np.floor((ytop - gy) / dx))
+        if dd in ("E", "W"):
+            rows = np.arange(r, r + k)
+            rows = rows[(rows >= 0) & (rows < ny)]
+            out.append(("x", rows, int(np.clip(c, 0, nx)), 1.0 if dd == "E" else -1.0))
+        else:
+            cols = np.arange(c, c + k)
+            cols = cols[(cols >= 0) & (cols < nx)]
+            out.append(("y", int(np.clip(r, 0, ny)), cols, -1.0 if dd == "N" else 1.0))
+    return out
+
+
 def _run(d, bk, progress, cancel, say, limiter=False):
     eng = Engine(d, bk, limiter=limiter)
     a = eng.a
     ny, nx, dx = d.ny, d.nx, d.dx
     xll, yll = d.xll, d.yll
-    ytop = yll + ny * dx
     root = d.root
     sim, massint, saveint = d.sim, d.massint, d.saveint
 
-    gauge_cells = []
-    for gx, gy, dd, w in d.gauges:
-        k = max(1, int(round(w / dx)))
-        c = int(np.floor((gx - xll) / dx))
-        r = int(np.floor((ytop - gy) / dx))
-        if dd in ("E", "W"):
-            gauge_cells.append(("x", np.clip(np.arange(r, r + k), 0, ny - 1),
-                                np.clip(c, 0, nx), 1.0 if dd == "E" else -1.0))
-        else:
-            gauge_cells.append(("y", np.clip(r, 0, ny), np.clip(np.arange(c, c + k), 0, nx - 1),
-                                -1.0 if dd == "N" else 1.0))
+    gauge_cells = gauge_sections(d.gauges, ny, nx, dx, xll, yll)
 
     def gauge_q():
         fx = a["fxh"].reshape(ny, nx + 1)
@@ -422,154 +456,155 @@ def _run(d, bk, progress, cancel, say, limiter=False):
     def h_out():
         return eng.h2().astype(np.float64)
 
-    mass_f = open(root + ".mass", "w")
-    mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
-                 "Qin         Hds        Qout          Qerror         Verror       "
-                 "Rain-Inf+Evap\n")
-    dis_f = open(root + ".discharge", "w") if d.gauges else None
-    if dis_f:
-        dis_f.write("Time" + "".join("  gauge{}".format(i + 1) for i in range(len(d.gauges)))
-                    + "\n")
-
-    t = 0.0
-    steps, min_dt, last_dt = 0, 1e9, d.dt0
-    mean_dt = d.dt0
-    next_mass = massint
-    snap_k = 0
-    next_snap = 0.0 if saveint <= sim else None
-    vol0 = volume()
-    vin = vout = clip = vrain = 0.0
-    qin = qout = 0.0
-    lo = getattr(d, "losses", None)
-    if lo is not None and eng.scheme not in ("fv", "fv2", "dg2"):
-        raise EngineError("losses run on FV1, FV2 and DG2 (and ACC, NIT), not on {}".format(
-            eng.scheme.upper()))
-    loss_tot = {"rain_gross": 0.0, "loss": 0.0, "t_next": 0.0, "melt": 0.0, "runon": 0.0,
-                "ret": 0.0}
-    if lo is not None:
-        say("losses: {} (factors every {:g} s{}{}{})".format(
-            lo.method, lo.lossint, "; run-on" if lo.runon else "",
-            "; frozen " + lo.frozen if lo.frozen else "", "; snowmelt" if lo.melt is not None
-            else "") + ("; return flow" if lo.returns else ""))
-
-    def loss_end():
-        """The loss interval just ended: run-on soaks in, the dry soil recovers."""
-        if not lo.t1 > lo.t0:
-            return
-        if lo.runon:
-            cap = lo.runon_capacity(h_out())
-            if cap is not None:
-                took = lo.book_runon(eng.take_water(cap)) * dx * dx
-                loss_tot["runon"] += took
-                loss_tot["loss"] += took
-        back = lo.release()
-        if back is not None:
-            loss_tot["ret"] += lo.book_return(eng.add_water(back)) * dx * dx
-        lo.end_interval(h_out() if lo.wants_depth() else None)
-    for line in rough.note_lines(d):
-        say(line)
-    dn = getattr(d, "depth_n", None)
-    batches = 0
-    t_start = time.time()
-    last_prog = t_start
-    br = getattr(d, "breach", None)
-    if br is not None:
-        br.open_pool(root, eng)
-    trk = None
-    if getattr(d, "boann_par_path", None):
-        trk = tracker.for_run(d.boann_par_path, ny, nx, xll, yll, dx, d.z, d.valid, sim, saveint)
-
-    def track(tt):
-        h = h_out()
-        if eng.is_dg2:
-            hu, hv = a["Uhu"][0::3], a["Uhv"][0::3]
-        else:
-            hu, hv = a["hu"], a["hv"]
-        hu = np.asarray(hu, np.float64).reshape(ny, nx)
-        hv = np.asarray(hv, np.float64).reshape(ny, nx)
-        wet = h > tracker.VEL_DEPTH
-        hs = np.where(wet, h, 1.0)
-        # hv is positive toward increasing row (south); v is north
-        trk.sample(tt, h, np.where(wet, hu / hs, 0.0), np.where(wet, -hv / hs, 0.0),
-                   faces=(np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
-                          np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx)))
-
-    if trk is not None:
-        track(0.0)
-
-    culvert_rows = []
-    struct_rows = []
-    struct_on = eng.structures is not None and bool(eng.structures.rows)
-
-    def write_mass(tt):
-        if eng.culverts:
-            culvert_rows.append([tt] + [v for c in eng.culvert_state() for v in c[:3]])
-        if struct_on:
-            struct_rows.append([tt, stc.face_flows(
-                eng.structures, np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
-                np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx), dx),
-                [c[0] for c in eng.culvert_state()] if eng.culverts else []])
-        vol = volume()
-        verr = vol - (vol0 + vin - vout - loss_tot["runon"] + loss_tot["ret"])   # vin includes rain (folded in below)
-        area = float((eng.h2() > DRY_M).sum()) * dx * dx
-        mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
-                     "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
-                         tt, last_dt, min_dt if steps else last_dt, steps, area, vol, qin,
-                         0.0, qout, 0.0, verr - write_mass.last_err, vrain))
-        write_mass.last_err = verr
-        write_mass.last_t = tt
-        mass_f.flush()
-        if dis_f:
-            dis_f.write("{:.3f}".format(tt) + "".join(" {:.4f}".format(v) for v in gauge_q())
-                        + "\n")
-            dis_f.flush()
-    write_mass.last_err = 0.0
-    write_mass.last_t = 0.0
-    ck = None
-    if getattr(d, "boann_par_path", None):
-        ck = restart.for_run(d.boann_par_path, root, eng.scheme, (ny, nx), np.float32,
-                             breach=br is not None)
-    if ck is not None and ck.resume_path:
-        t, saved, rs, logs, tstate = ck.load()
-        restart.restore_arrays(a, saved)
-        eng.win = tuple(rs["win"])
-        (steps, min_dt, last_dt, mean_dt, next_mass, snap_k, next_snap, vol0, vin, vout, clip,
-         vrain, qin, qout, batches) = (rs[k] for k in (
-             "steps", "min_dt", "last_dt", "mean_dt", "next_mass", "snap_k", "next_snap", "vol0",
-             "vin", "vout", "clip", "vrain", "qin", "qout", "batches"))
-        write_mass.last_err, write_mass.last_t = rs["last_err"], rs["last_t"]
-        if lo is not None and rs.get("losses"):
-            # the interval's factors as they were, so the resumed run is the uninterrupted one
-            lo.restore(rs["losses"]["state"])
-            loss_tot.update(rs["losses"]["tot"])
-            eng.set_rain_factor(lo.factor)
-        mass_f.seek(0)
-        mass_f.truncate()
-        mass_f.write(logs.get("mass", ""))
-        if dis_f:
-            dis_f.seek(0)
-            dis_f.truncate()
-            dis_f.write(logs.get("discharge", ""))
-        if trk is not None and tstate:
-            trk.restore(tstate)
-        say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
-
-    def checkpoint(tt):
-        mass_f.flush()
-        logs = {"mass": open(root + ".mass", encoding="utf-8").read()}
-        if dis_f:
-            dis_f.flush()
-            logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
-        ck.save(tt, a, {"win": eng.win, "steps": steps, "min_dt": min_dt, "last_dt": last_dt,
-                        "mean_dt": mean_dt, "next_mass": next_mass, "snap_k": snap_k,
-                        "next_snap": next_snap, "vol0": vol0, "vin": vin, "vout": vout,
-                        "clip": clip, "vrain": vrain, "qin": qin, "qout": qout,
-                        "batches": batches, "last_err": write_mass.last_err,
-                        "last_t": write_mass.last_t,
-                        "losses": {"state": lo.state(), "tot": loss_tot} if lo is not None
-                        else None}, logs=logs, tracker=trk)
-
+    mass_f = dis_f = br = trk = None     # cleanup paths below must never see an unbound name
     try:
+        mass_f = open(root + ".mass", "w")
+        mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
+                     "Qin         Hds        Qout          Qerror         Verror       "
+                     "Rain-Inf+Evap\n")
+        dis_f = open(root + ".discharge", "w") if d.gauges else None
+        if dis_f:
+            dis_f.write("Time" + "".join("  gauge{}".format(i + 1) for i in range(len(d.gauges)))
+                        + "\n")
+
+        t = 0.0
+        steps, min_dt, last_dt = 0, 1e9, d.dt0
+        mean_dt = d.dt0
+        next_mass = massint
+        snap_k = 0
+        next_snap = 0.0 if saveint <= sim else None
+        vol0 = volume()
+        vin = vout = clip = vrain = 0.0
+        qin = qout = 0.0
+        lo = getattr(d, "losses", None)
+        if lo is not None and eng.scheme not in ("fv", "fv2", "dg2"):
+            raise EngineError("losses run on FV1, FV2 and DG2 (and ACC, NIT), not on {}".format(
+                eng.scheme.upper()))
+        loss_tot = {"rain_gross": 0.0, "loss": 0.0, "t_next": 0.0, "melt": 0.0, "runon": 0.0,
+                    "ret": 0.0}
+        if lo is not None:
+            say("losses: {} (factors every {:g} s{}{}{})".format(
+                lo.method, lo.lossint, "; run-on" if lo.runon else "",
+                "; frozen " + lo.frozen if lo.frozen else "", "; snowmelt" if lo.melt is not None
+                else "") + ("; return flow" if lo.returns else ""))
+
+        def loss_end():
+            """The loss interval just ended: run-on soaks in, the dry soil recovers."""
+            if not lo.t1 > lo.t0:
+                return
+            if lo.runon:
+                cap = lo.runon_capacity(h_out())
+                if cap is not None:
+                    took = lo.book_runon(eng.take_water(cap)) * dx * dx
+                    loss_tot["runon"] += took
+                    loss_tot["loss"] += took
+            back = lo.release()
+            if back is not None:
+                loss_tot["ret"] += lo.book_return(eng.add_water(back)) * dx * dx
+            lo.end_interval(h_out() if lo.wants_depth() else None)
+        for line in rough.note_lines(d):
+            say(line)
+        dn = getattr(d, "depth_n", None)
+        batches = 0
+        t_start = time.time()
+        last_prog = t_start
+        br = getattr(d, "breach", None)
+        if br is not None:
+            br.open_pool(root, eng)
+        trk = None
+        if getattr(d, "boann_par_path", None):
+            trk = tracker.for_run(d.boann_par_path, ny, nx, xll, yll, dx, d.z, d.valid, sim, saveint)
+
+        def track(tt):
+            h = h_out()
+            if eng.is_dg2:
+                hu, hv = a["Uhu"][0::3], a["Uhv"][0::3]
+            else:
+                hu, hv = a["hu"], a["hv"]
+            hu = np.asarray(hu, np.float64).reshape(ny, nx)
+            hv = np.asarray(hv, np.float64).reshape(ny, nx)
+            wet = h > tracker.VEL_DEPTH
+            hs = np.where(wet, h, 1.0)
+            # hv is positive toward increasing row (south); v is north
+            trk.sample(tt, h, np.where(wet, hu / hs, 0.0), np.where(wet, -hv / hs, 0.0),
+                       faces=(np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
+                              np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx)))
+
+        if trk is not None:
+            track(0.0)
+
+        culvert_rows = []
+        struct_rows = []
+        struct_on = eng.structures is not None and bool(eng.structures.rows)
+
+        def write_mass(tt):
+            if eng.culverts:
+                culvert_rows.append([tt] + [v for c in eng.culvert_state() for v in c[:3]])
+            if struct_on:
+                struct_rows.append([tt, stc.face_flows(
+                    eng.structures, np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
+                    np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx), dx),
+                    [c[0] for c in eng.culvert_state()] if eng.culverts else []])
+            vol = volume()
+            verr = vol - (vol0 + vin - vout - loss_tot["runon"] + loss_tot["ret"])   # vin includes rain (folded in below)
+            area = float((eng.h2() > DRY_M).sum()) * dx * dx
+            mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
+                         "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
+                             tt, last_dt, min_dt if steps else last_dt, steps, area, vol, qin,
+                             0.0, qout, 0.0, verr - write_mass.last_err, vrain))
+            write_mass.last_err = verr
+            write_mass.last_t = tt
+            mass_f.flush()
+            if dis_f:
+                dis_f.write("{:.3f}".format(tt) + "".join(" {:.4f}".format(v) for v in gauge_q())
+                            + "\n")
+                dis_f.flush()
+        write_mass.last_err = 0.0
+        write_mass.last_t = 0.0
+        ck = None
+        if getattr(d, "boann_par_path", None):
+            ck = restart.for_run(d.boann_par_path, root, eng.scheme, (ny, nx), np.float32,
+                                 breach=br is not None)
+        if ck is not None and ck.resume_path:
+            t, saved, rs, logs, tstate = ck.load()
+            restart.restore_arrays(a, saved)
+            eng.win = tuple(rs["win"])
+            (steps, min_dt, last_dt, mean_dt, next_mass, snap_k, next_snap, vol0, vin, vout, clip,
+             vrain, qin, qout, batches) = (rs[k] for k in (
+                 "steps", "min_dt", "last_dt", "mean_dt", "next_mass", "snap_k", "next_snap", "vol0",
+                 "vin", "vout", "clip", "vrain", "qin", "qout", "batches"))
+            write_mass.last_err, write_mass.last_t = rs["last_err"], rs["last_t"]
+            if lo is not None and rs.get("losses"):
+                # the interval's factors as they were, so the resumed run is the uninterrupted one
+                lo.restore(rs["losses"]["state"])
+                loss_tot.update(rs["losses"]["tot"])
+                eng.set_rain_factor(lo.factor)
+            mass_f.seek(0)
+            mass_f.truncate()
+            mass_f.write(logs.get("mass", ""))
+            if dis_f:
+                dis_f.seek(0)
+                dis_f.truncate()
+                dis_f.write(logs.get("discharge", ""))
+            if trk is not None and tstate:
+                trk.restore(tstate)
+            say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
+
+        def checkpoint(tt):
+            mass_f.flush()
+            logs = {"mass": open(root + ".mass", encoding="utf-8").read()}
+            if dis_f:
+                dis_f.flush()
+                logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
+            ck.save(tt, a, {"win": eng.win, "steps": steps, "min_dt": min_dt, "last_dt": last_dt,
+                            "mean_dt": mean_dt, "next_mass": next_mass, "snap_k": snap_k,
+                            "next_snap": next_snap, "vol0": vol0, "vin": vin, "vout": vout,
+                            "clip": clip, "vrain": vrain, "qin": qin, "qout": qout,
+                            "batches": batches, "last_err": write_mass.last_err,
+                            "last_t": write_mass.last_t,
+                            "losses": {"state": lo.state(), "tot": loss_tot} if lo is not None
+                            else None}, logs=logs, tracker=trk)
+
         while t < sim - 1e-6:
             if cancel and cancel():
                 raise Cancelled("cancelled")
@@ -642,6 +677,8 @@ def _run(d, bk, progress, cancel, say, limiter=False):
             if progress and now - last_prog > 2.0:
                 progress(t, sim)
                 last_prog = now
+        if br is not None:              # 14.13.0: a level trigger's check at sim_time, on the
+            br.finish(eng, t)          # water before the last loss step (as the ACC engines)
         if lo is not None:
             loss_end()
         if write_mass.last_t < t - 1e-6:
@@ -650,8 +687,15 @@ def _run(d, bk, progress, cancel, say, limiter=False):
                 br.pool_row(eng, t)
         if next_snap is not None and t >= next_snap - 1e-9:
             bl._write_asc("{}-{:04d}.wd".format(root, snap_k), h_out(), xll, yll, dx)
+    except BaseException:
+        # any failure or a cancel: the NetCDF frame file is not a finished product, so drop
+        # its handle and remove it rather than leave one that looks complete.
+        if trk is not None:
+            trk.abort()
+        raise
     finally:
-        mass_f.close()
+        if mass_f is not None:
+            mass_f.close()
         if dis_f:
             dis_f.close()
         if br is not None:
@@ -682,10 +726,23 @@ def _run(d, bk, progress, cancel, say, limiter=False):
              "scheme": getattr(getattr(bk, "spec", None), "name", "fv"),
              "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "cells": nx * ny, "injected_m3": vin, "outflow_m3": vout,
-             "final_volume_m3": vol,
+             # Boann 14.14.1: report the starting volume, so post_run never has to infer it from
+             # the first .mass row -- an equation with no run-on term, which read a run-on run's
+             # soaked water as a negative starting volume and cried wolf at -100%.
+             "initial_volume_m3": vol0, "final_volume_m3": vol,
              "mass_error_m3": vol - (vol0 + vin - vout - loss_tot["runon"] + loss_tot["ret"]),
              "clipped_m3": clip, "rain_m3": vrain,
              "cell_steps": getattr(bk, "cells_run", None)}
+    if eng.is_dg2 and getattr(eng, "padapt", False):
+        # p-adaptivity snapshot from the last redraw's tile map (bit 0 = on, bit 1 = p1): how many
+        # on-tiles were full DG2 vs first order. Diagnostic only; no result depends on it. Count only
+        # the current window's tiles -- ton is sized for the whole grid but k_tgrow_dg2 writes just
+        # the window's, densely from 0, so entries past it are stale from an earlier (larger) window.
+        ntx = (int(eng.p.wc) + be.TILE - 1) // be.TILE
+        nty = (int(eng.p.wr) + be.TILE - 1) // be.TILE
+        ton = np.asarray(eng.a["ton"], np.uint32)[:ntx * nty]
+        stats["on_tiles"] = int(np.count_nonzero(ton & 1))
+        stats["p1_tiles"] = int(np.count_nonzero(ton & 2))
     # where the time went (backends.Profile); timing only, no result depends on it
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if br is not None:
@@ -754,3 +811,8 @@ def main(argv):
         return 1
     print("wall {:.1f} s".format(stats["wall_s"]))
     return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv))

@@ -28,6 +28,7 @@
 #define atomic_fetch_add_explicit(a, v, o) atomic_add((volatile __global uint*)(a), (v))
 #define atomic_fetch_max_explicit(a, v, o) atomic_max((volatile __global uint*)(a), (v))
 #define atomic_fetch_min_explicit(a, v, o) atomic_min((volatile __global uint*)(a), (v))
+#define atomic_fetch_or_explicit(a, v, o) atomic_or((volatile __global uint*)(a), (v))
 
 #if defined(MF_CL_SUBGROUPS)
 // A device with subgroups (Intel Arc and most GPUs; opencl_backend picks it, OpenCL C 2.0+ and no

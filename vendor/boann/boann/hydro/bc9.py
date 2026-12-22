@@ -603,6 +603,31 @@ class Breach:
         self.update_s = float(spec["update_s"])
         self.rows, self.cols, self.offset = rows, cols, offset
         self.pool_mask = pool_mask
+        # 14.13.0: optional level-and-duration start (breach_trigger.py)
+        from . import breach_trigger as btr
+        try:
+            self.trigger = btr.LevelTrigger.from_spec(spec)
+        except btr.TriggerError as e:
+            raise DeckError("{}: {}".format(path, e))
+        if self.trigger is not None:
+            self.watch_rows, self.watch_cols = btr.watch_cells(rows, cols, grid.valid)
+
+    def waiting(self):
+        """True while a level trigger has not started the breach (the bed is not touched)."""
+        return self.trigger is not None and self.trigger.fired_at is None
+
+    def check(self, t, h, z):
+        """At a bed-update time t, before apply: feed the level trigger the highest water
+        surface on the watch cells (h, z: depths and beds at watch_rows, watch_cols). Once it
+        fires the breach starts at t and forms as a fixed start_s breach from there."""
+        if not self.waiting():
+            return
+        from . import breach_trigger as btr
+        if self.trigger.observe(t, btr.surface(h, z)):
+            self.start_s = float(t)
+
+    def stats(self):
+        return self.trigger.stats() if self.trigger is not None else {}
 
     def frac(self, t):
         """Share of the formation reached at time t, 0..1."""
@@ -635,7 +660,9 @@ class Breach:
     def apply(self, z, t):
         """Lower bed z (ny, nx, edited in place) to the notch at time t: z = min(z, notch).
         Water depth (and FV momentum) is the caller's to keep, so volume is conserved.
-        Returns the number of cells lowered."""
+        Returns the number of cells lowered (0 while a level trigger is still waiting)."""
+        if self.waiting():
+            return 0
         cand = self.notch(t)
         m = np.isfinite(cand)
         r, c, v = self.rows[m], self.cols[m], cand[m]

@@ -30,6 +30,7 @@ import numpy as np
 
 from . import backends as be
 from . import cli
+from . import score
 
 SIZES = {"small": dict(ny=300, nx=500, dx=10.0, peak_cms=800.0, sim_s=7200.0),
          "medium": dict(ny=800, nx=1400, dx=5.0, peak_cms=1200.0, sim_s=7200.0),
@@ -88,6 +89,9 @@ def _compare(ref_dir, dir_):
     a = _read(os.path.join(ref_dir, "results", "run.max")) > 0.1
     b = _read(os.path.join(dir_, "results", "run.max")) > 0.1
     out["csi_0.1m"] = round(float((a & b).sum() / max((a | b).sum(), 1)), 4)
+    sc = score.score(b, a)                       # 14.13.0: F1 and MCC beside CSI (score.py)
+    for k in ("f1", "mcc"):
+        out[k + "_0.1m"] = None if sc[k] is None else round(sc[k], 4)
     return out
 
 

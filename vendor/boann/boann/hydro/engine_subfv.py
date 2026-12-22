@@ -34,7 +34,7 @@ from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.4.0"   # 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
+VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
 G = bl.G
 NODATA = bl.NODATA
 DRY_M = bl.DRY_M
@@ -317,9 +317,11 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
             log(msg)
 
     deck = Deck(par_path)
+    bl.enforce_si(deck.par, os.path.dirname(os.path.abspath(par_path)))   # SI gate: not CLI-only (L1)
     mfe.refuse_rain(deck, "sub-grid FV")
     mfe.refuse_breach(deck, "sub-grid FV")
     mfe.refuse_levels(deck, "sub-grid FV")
+    mfe.refuse_padaptive(deck, "sub-grid FV")
     mfe.rough.refuse(deck, "Boann sub-grid FV")
     mfe.rough.refuse_visc(deck.par, "Boann sub-grid FV")
     try:
@@ -461,6 +463,7 @@ def _run(d, bk, progress, cancel, say):
              "scheme": "subfv", "subgrid_r": r, "coarse_cells": eng.nyc * eng.nxc,
              "fine_cells": nyf * nxf, "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "injected_m3": vin, "outflow_m3": vout,
+             "initial_volume_m3": vol0,   # Boann 14.14.1: see engine_fv.py
              "final_volume_m3": vol, "mass_error_m3": vol - (vol0 + vin - vout), "clipped_m3": clip}
     if eng.notes:
         stats["notes"] = list(eng.notes)

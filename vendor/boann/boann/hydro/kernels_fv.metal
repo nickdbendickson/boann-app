@@ -1276,7 +1276,7 @@ kernel void k_faces_fv(MF_ARGS_FV) {
         if (c > 0u && c < nx) {       // interior face between l and rr
             uint l = r * nx + c - 1u;
             uint rr = l + 1u;
-            if (ok[l] != 0 && ok[rr] != 0) {
+            if (ok[l] != 0 && ok[rr] != 0 && !(h[l] <= 0.0f && h[rr] <= 0.0f && p.n_zface == 0u && p.n_bface == 0u)) {
                 float zl = z[l], zr = z[rr];
                 // each cell's minmod bed slope along x (0 next to the edge or NoData)
                 float mL = (c >= 2u && ok[l - 1u] != 0) ? mf_mm(zl - z[l - 1u], zr - zl)
@@ -1358,7 +1358,7 @@ kernel void k_faces_fv(MF_ARGS_FV) {
         if (r > 0u && r < ny) {
             uint u = (r - 1u) * nx + c;
             uint d = u + nx;
-            if (ok[u] != 0 && ok[d] != 0) {
+            if (ok[u] != 0 && ok[d] != 0 && !(h[u] <= 0.0f && h[d] <= 0.0f && p.n_zface == 0u && p.n_bface == 0u)) {
                 float zu = z[u], zd = z[d];
                 // each cell's minmod bed slope along +y (south; 0 next to the edge or NoData)
                 float mU = (r >= 2u && ok[u - nx] != 0) ? mf_mm(zu - z[u - nx], zd - zu)
