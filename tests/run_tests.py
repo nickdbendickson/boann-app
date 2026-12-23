@@ -6,6 +6,7 @@ found (install it, or set BOANN_HOME to a clone of the boann repo).
 import http.client
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -444,16 +445,50 @@ class StudyTests(unittest.TestCase):
                       "losses": {"method": "none", "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
             self.assertFalse(any("nothing puts water" in t for t in checks.blocking(f)), f)
-            # quadtree acc/fv run losses, run-on included (Boann 14.14.0)
+            # quadtree acc/fv run losses; run-on there needs Boann 14.14.1 (level 3)
             s.update({"mesh": "quadtree"})
             f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "greenampt", "runon": True,
                                  "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
+            self.assertTrue(any("14.14.1" in t for t in checks.blocking(f)), f)
+            engine.losses_level = lambda: 3
+            f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
+            self.assertTrue(any(lv == "warn" and "coarse cells" in t for lv, t in f), f)
+            s.update({"mesh": "uniform"})
+            f, _ = checks.run_checks(s)
+            self.assertFalse(any("coarse cells" in t for _lv, t in f), f)
         finally:
             engine.losses_level = old
+
+    def test_losses_level_reads_the_engine(self):
+        """What losses_level reads out of each generation of Boann's losses.py; the copy the app
+        ships runs run-on on the quadtree."""
+        old = os.environ.get("BOANN_HOME")
+        root = os.path.join(self.tmp, "engine")
+        hydro = os.path.join(root, "boann", "hydro")
+        os.makedirs(hydro)
+        open(os.path.join(hydro, "cli.py"), "w").close()
+        try:
+            os.environ["BOANN_HOME"] = root
+            self.assertEqual(engine.losses_level(), 0)
+            text = ""
+            for add, level in (("def scs(): pass\n", 1),
+                               ("def runon_capacity(): pass\ndef set_return(): pass\n", 2),
+                               ("def runon_subgrid(): pass\n", 3)):
+                text += add
+                with open(os.path.join(hydro, "losses.py"), "w") as f:
+                    f.write(text)
+                self.assertEqual(engine.losses_level(), level, text)
+            os.environ["BOANN_HOME"] = engine.VENDOR
+            self.assertEqual(engine.losses_level(), 3)
+        finally:
+            if old is None:
+                os.environ.pop("BOANN_HOME", None)
+            else:
+                os.environ["BOANN_HOME"] = old
 
     def test_rain_depth(self):
         self.assertAlmostEqual(rain_depth_m([[0, 50], [1, 50], [1.01, 0]], 2), 0.05025)
@@ -538,8 +573,9 @@ class StudyTests(unittest.TestCase):
             "subfv", rain=rain, inflows=[], losses=losses)))
         self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=losses))
         self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=losses))
-        self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=runon))
-        self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=runon))
+        if engine.losses_level() >= 3:             # BOANN_HOME may name an older Boann
+            self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=runon))
+            self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=runon))
         self.assertFalse(stops("fv2", rain=rain, inflows=[], losses=runon))
         road = {"name": "rd", "kind": "road", "pts": [[x0 + 200, y0 - 30], [x0 + 200, y0 + 30]],
                 "culvert": "missing"}
@@ -1059,6 +1095,41 @@ class EngineTests(unittest.TestCase):
                 os.environ["HOME"] = old
             shutil.rmtree(tmp, ignore_errors=True)
 
+    @unittest.skipUnless(engine.losses_level() >= 3, "this Boann has no quadtree run-on")
+    def test_runon_runs_on_the_quadtree(self):
+        """Ponded water soaking in on both quadtree solvers, on a mesh whose coarse cells really
+        soaked some up: the run finishes, reports the soaked volume and its volume check closes."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, _src = valley(tmp)
+            for solver in ("acc", "fv"):
+                s = Study(os.path.join(tmp, solver))
+                s.update({"dem": dem, "hours": 0.75, "preset": "screen", "solver": solver,
+                          "mesh": "quadtree", "mesh_tol": 0.5, "inflows": [],
+                          "rain": [[0, 40], [0.5, 40], [0.51, 0]],
+                          "losses": {"method": "greenampt", "texture": "silt loam",
+                                     "saturation": 0.2, "runon": True}})
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), f)
+                run = engine.Run(s.write_model(), s.engine_solver, summary["cells"])
+                t0 = time.time()
+                while run.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.2)
+                st = run.status()
+                self.assertEqual(st["state"], "done", (solver, st["log"]))
+                rec = results.record(s)
+                self.assertEqual(rec["solver"], s.engine_solver)
+                lo = rec["losses"]
+                self.assertGreater(lo["runon_subgrid"]["coarse_groups"], 0, solver)
+                self.assertGreater(lo["runon_m3"], 0.0, solver)
+                self.assertLess(abs(rec["mass_balance"]["error_m3"]), 1e-3 * lo["rain_gross_m3"])
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_structures_run_on_fv_and_nit(self):
         """Boann 11: a part-blocked culvert and a bridge run on fv and nit, not only acc."""
         tmp = tempfile.mkdtemp()
@@ -1480,6 +1551,122 @@ class LowFindingsTests(unittest.TestCase):
             self.assertFalse(ok(bad), bad)
 
 
+class QgisPluginLogicTests(unittest.TestCase):
+    """The QGIS plugin's pure logic (tests/qgis_plugin_test.py needs QGIS for the rest): the
+    Processing tool and the dock share these functions with the web app."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_new_study_never_reuses_an_existing_folder(self):
+        """Issue #36: a study called "QGIS study" already set up in the web app with a solver
+        override, an ensemble, losses and one open edge. The Processing tool used to open that
+        very folder (Study() loads its study.json) and update only the keys it exposes, so the
+        hidden settings drove the run while the dialog said Everyday (acc 4 m). A new study gets
+        a new folder, and starts from the defaults."""
+        from boann_app.study import DEFAULTS, new_study_id
+        ws = self.tmp
+        old = Study(os.path.join(ws, "qgis_study"))
+        old.cfg.update({"name": "QGIS study", "solver": "subfv", "cell": 25.0, "edges": "N",
+                        "z_units": "ft", "ensemble": {"on": True, "nscale": [0.8, 1.2],
+                                                      "qscale": [1.0]},
+                        "losses": {"method": "scs", "cn": 70}})
+        old.save()
+        before = open(os.path.join(ws, "qgis_study", "study.json")).read()
+        # what the Processing tool does with its parameters (preset Everyday, no rain)
+        sid = new_study_id(ws, "QGIS study")
+        self.assertEqual(sid, "qgis_study-2")
+        s = Study(os.path.join(ws, sid))
+        s.cfg["name"] = "QGIS study"
+        s.update({"preset": "everyday", "hours": 24.0, "roughness": 0.05, "landcover": False,
+                  "area": None, "inflows": [], "rain": None, "mesh": "uniform", "mesh_tol": 0.1})
+        s.save()
+        self.assertEqual(s.solver, "acc")
+        self.assertEqual(s.engine_solver, "acc")
+        for key in ("solver", "cell", "edges", "z_units", "ensemble", "losses"):
+            self.assertEqual(s.cfg[key], DEFAULTS[key], key)
+        # the web-app study is left as it was, and a third study of the name goes to -3
+        self.assertEqual(open(os.path.join(ws, "qgis_study", "study.json")).read(), before)
+        self.assertEqual(new_study_id(ws, "QGIS study"), "qgis_study-3")
+        self.assertEqual(new_study_id(ws, "Other"), "other")
+
+    def test_rain_series_from_the_app_is_not_reduced_to_a_block(self):
+        """Issue #37: the dock's two rain boxes (total, hours) used to be filled from any series
+        as first intensity x second hour and written back as a uniform block on every Check and
+        Run, so a hyetograph authored in the web app was replaced, and one starting at zero
+        intensity was dropped altogether. Only a uniform block as the boxes write it reads back
+        as (mm, hours); any other series reads as None, which the dock keeps whole."""
+        from boann_app.study import rain_block, rain_block_of, rain_depth_m
+        # the series the issue names: ramping from zero (the dock read 0 mm), and a peaked storm
+        # (the dock read a flat 20 mm over 2 h for a 70 mm storm)
+        ramp = [[0, 0], [1, 20], [3, 40], [6, 0]]
+        peaked = [[0, 10], [2, 30], [4, 0]]
+        self.assertIsNone(rain_block_of(ramp))
+        self.assertIsNone(rain_block_of(peaked))
+        self.assertAlmostEqual(rain_depth_m(peaked, 24) * 1000, 70.0)
+        # the uniform block round-trips, also through study.json's floats
+        blk = rain_block(20, 0.5)
+        self.assertEqual(blk, [[0.0, 40.0], [0.5, 40.0], [0.501, 0.0]])
+        self.assertEqual(rain_block_of(blk), (20.0, 0.5))
+        mm, h = rain_block_of(json.loads(json.dumps(rain_block(37.3, 6))))
+        self.assertAlmostEqual(mm, 37.3)
+        self.assertEqual(h, 6.0)
+        self.assertEqual(rain_block_of([[0, 20 / 6], [6, 20 / 6], [6.001, 0]]), (20.0, 6.0))
+        # no rain, and series that are not a block: too few or too many points, a block that
+        # does not end, a block that does not start at hour 0
+        self.assertIsNone(rain_block(0, 6))
+        self.assertIsNone(rain_block(20, 0))
+        for s in (None, [], [[0, 20], [1, 20]], [[0, 20], [1, 20], [1.001, 0], [2, 0]],
+                  [[0, 20], [1, 20], [1.001, 5]], [[1, 20], [2, 20], [2.001, 0]]):
+            self.assertIsNone(rain_block_of(s), s)
+        # study.update takes both shapes unchanged
+        s = Study(os.path.join(self.tmp, "r"))
+        s.update({"rain": ramp})
+        self.assertEqual(s.cfg["rain"], [[0.0, 0.0], [1.0, 20.0], [3.0, 40.0], [6.0, 0.0]])
+        s.update({"rain": blk})
+        self.assertEqual(rain_block_of(s.cfg["rain"]), (20.0, 0.5))
+
+    def test_watershed_refuses_a_dem_in_degrees(self):
+        """Issue #38: the Processing tool passed 1.0 m per unit for a DEM in degrees (and the
+        dock's study.k is 1.0 for "deg" too), so a 1 arc-second DEM's watershed came out as
+        ~5e-8 km2 instead of ~50 km2. find() refuses a geographic DEM with a message instead
+        of measuring an area on it; a projected DEM is found as before."""
+        yy, xx = np.mgrid[0:40, 0:60].astype(float)
+        z = 300 + 0.5 * (60 - xx) + np.abs(yy - 20)              # a valley draining east
+        g = raster.Grid(z, -100.0, 45.0, 1.0 / 3600.0, 4326, "deg")
+        with self.assertRaises(watershed.WatershedError) as cm:
+            watershed.find(g, -100.0 + 50.5 / 3600.0, 45.0 + 19.5 / 3600.0, 1.0)
+        self.assertIn("degrees", str(cm.exception))
+        # the flag alone (units unknown) is refused too
+        g2 = raster.Grid(z, -100.0, 45.0, 1.0 / 3600.0, None, None, geographic=True)
+        self.assertRaises(watershed.WatershedError, watershed.find, g2,
+                          -100.0 + 50.5 / 3600.0, 45.0 + 19.5 / 3600.0)
+        # the same ground in UTM metres is fine, and the area is in km2 of ground
+        gm = raster.Grid(z, 600000.0, 5200000.0, 30.0, 26914, "m")
+        w = watershed.find(gm, 600000.0 + 50.5 * 30, 5200000.0 + 19.5 * 30, 1.0)
+        self.assertGreater(w["area_km2"], 0.5 * 50 * 40 * 900 / 1e6)
+        self.assertLessEqual(w["area_km2"], 60 * 40 * 900 / 1e6)
+
+
+    def test_plugin_metadata_version_is_the_shipped_one(self):
+        """The plugin zip ships with version= rewritten to APP_VERSION (tools/build_qgis_plugin.py),
+        so the source metadata.txt must say the same version and its newest changelog entry must
+        be labelled with it: a changelog headed by a version that is never installed tells nobody
+        which install carries a fix."""
+        from boann_app.version import APP_VERSION
+        meta = os.path.join(os.path.dirname(HERE), "qgis_plugin", "boann_qgis", "metadata.txt")
+        with open(meta, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"(?m)^version=(.*)$", text)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1).strip(), APP_VERSION)
+        m = re.search(r"(?m)^changelog=(\S+)", text)
+        self.assertIsNotNone(m, "metadata.txt has no changelog= block")
+        self.assertEqual(m.group(1), APP_VERSION)
+
+
 class EnsembleResultsTests(unittest.TestCase):
     """The ensemble highest-hazard-class layer reads as discrete H1-H6 (not a continuous depth
     ramp), and record() tolerates a bad or differently-shaped ensemble.json."""
@@ -1529,7 +1716,7 @@ if __name__ == "__main__":
     suite = unittest.TestSuite()
     for case in (RasterTests, RasterRobustnessTests, PdfTests, BasemapTests, StudyTests,
                  NoDg2Tests, BundleTests, EngineTests, NetTests, ServerTests, CompilerProbeTests,
-                 LowFindingsTests, EnsembleResultsTests):
+                 LowFindingsTests, EnsembleResultsTests, QgisPluginLogicTests):
         for t in loader.loadTestsFromTestCase(case):
             if filt in t.id():
                 suite.addTest(t)

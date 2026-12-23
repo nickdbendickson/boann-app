@@ -305,8 +305,30 @@ def _check_series(name, ts, vals):
     return ts, vals
 
 
+# seconds per time unit of a series header ('<count> <unit>'): the table bc9.py uses for the
+# ACC/FV family, so the NIT solver and the ensemble read a .bdy exactly as the other solvers do
+_TIME_UNITS = {"seconds": 1.0, "second": 1.0, "secs": 1.0, "sec": 1.0, "s": 1.0,
+               "minutes": 60.0, "minute": 60.0, "mins": 60.0, "min": 60.0,
+               "hours": 3600.0, "hour": 3600.0, "hrs": 3600.0, "hr": 3600.0, "h": 3600.0,
+               "days": 86400.0, "day": 86400.0}
+
+
+def _time_scale(name, unit):
+    """Seconds per `unit` for series `name`; an unknown unit is refused (Boann audit #43: read_bdy
+    used to map only 'hours' and 'days' and read every other word -- 'minutes', 'mins', 'hrs',
+    'h' -- as seconds, so a minutes hydrograph ran 60x too fast on NIT and in every ensemble
+    member with no message). Raises ValueError (deckio._load turns it into an EngineError)."""
+    try:
+        return _TIME_UNITS[unit.lower()]
+    except KeyError:
+        raise ValueError("series '{}': unknown time unit '{}' (seconds, minutes, hours or days)"
+                         .format(name, unit))
+
+
 def read_bdy(path):
-    """{name: (t_s, value)} from a .bdy file (values per unit width for QVAR)."""
+    """{name: (t_s, value)} from a .bdy file (values per unit width for QVAR). The series header
+    is '<count> <unit>', unit one of seconds / minutes / hours / days or their usual
+    abbreviations (as bc9.py reads them); no unit means seconds."""
     out = {}
     with open(path) as f:
         lines = [ln.strip() for ln in f]
@@ -318,8 +340,8 @@ def read_bdy(path):
             continue
         p = lines[i].split()
         i += 1
-        n, unit = int(float(p[0])), (p[1].lower() if len(p) > 1 else "seconds")
-        scale = {"hours": 3600.0, "days": 86400.0}.get(unit, 1.0)
+        n, unit = int(float(p[0])), (p[1] if len(p) > 1 else "seconds")
+        scale = _time_scale(name, unit)
         vals, ts = [], []
         for _ in range(n):
             v, t = lines[i].split()[:2]
@@ -334,17 +356,21 @@ def read_bdy(path):
 
 def read_rain(path):
     """(t_s, rate m/s) from a .rain file (the "rainfall" keyword): line 1 a comment,
-    then "<count> <units>" (seconds / minutes / hours / days), then <count> lines "<mm/hr> <time>",
-    (the usual time-series layout). One rate over the whole grid, linear between
-    the times. A negative rate (evaporation) is refused."""
+    then "<count> <units>" (seconds / minutes / hours / days or their usual abbreviations, the
+    table read_bdy / bc9.py use), then <count> lines "<mm/hr> <time>", (the usual time-series
+    layout). One rate over the whole grid, linear between the times. A negative rate (evaporation)
+    is refused. An unknown unit word is refused (Boann audit #43 follow-up): read_rain used to map
+    only 'minutes'/'hours'/'days' and read every other word -- 'min', 'hr', 'h' or a typo -- as
+    seconds with no message, so a '6 h' rain event ran as 6 s, ~3600x too little rain (a silent
+    hazard understatement), on NIT and the whole FV family, which read .rain through this reader."""
     with open(path) as f:
         lines = [ln.strip() for ln in f]
     i = 1                                               # line 1 is a comment
     while i < len(lines) and not lines[i]:
         i += 1
     p = lines[i].split()
-    n, unit = int(float(p[0])), (p[1].lower() if len(p) > 1 else "seconds")
-    scale = {"minutes": 60.0, "hours": 3600.0, "days": 86400.0}.get(unit, 1.0)
+    n, unit = int(float(p[0])), (p[1] if len(p) > 1 else "seconds")
+    scale = _time_scale("rainfall", unit)
     vals, ts = [], []
     for ln in lines[i + 1:]:
         if len(vals) == n:

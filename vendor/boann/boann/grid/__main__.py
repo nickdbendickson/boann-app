@@ -103,22 +103,41 @@ def bench(backend, size, method):
 
 
 def _read_asc(path):
+    """(grid with NoData as NaN, header) of an ESRI ASCII grid. The header is five or six
+    'key value' lines: NODATA_value is optional in the format, so the header ends at the first
+    line that is not two tokens starting with a key (as hydro/deckio._read_asc reads it; Boann
+    audit #45: this reader took exactly six lines and swallowed the first data row of a
+    five-line grid, crashing on a normal grid and writing a two-column grid one row short).
+    The data must hold the header's nrows x ncols values. NoData is matched within a tolerance,
+    as the solvers match it (-9999.0001 in a file is NoData, not ground)."""
+    hdr = {}
     with open(path) as fh:
-        hdr = {}
         for _ in range(6):
-            k, v = fh.readline().split()
-            hdr[k.lower()] = float(v)
+            pos = fh.tell()
+            parts = fh.readline().split()
+            if len(parts) != 2 or parts[0][0].isdigit() or parts[0][0] in "-.":
+                fh.seek(pos)
+                break
+            hdr[parts[0].lower()] = float(parts[1])
         a = np.loadtxt(fh, ndmin=2)
+    ny, nx = int(hdr["nrows"]), int(hdr["ncols"])
+    if a.shape != (ny, nx):
+        raise ValueError("{}: the header says {} rows x {} columns but the file holds {} x {} "
+                         "values".format(path, ny, nx, a.shape[0], a.shape[1]))
     nod = hdr.get("nodata_value", -9999.0)
-    return np.where(a == nod, np.nan, a), hdr
+    return np.where(np.isclose(a, nod, atol=1e-4), np.nan, a), hdr
 
 
 def _write_asc(path, a, hdr):
-    a = np.where(np.isfinite(a), a, hdr.get("nodata_value", -9999.0))
+    """Write grid a with the header's georeference; the row and column counts are the array's
+    own, so the file can never declare more rows than it holds."""
+    a = np.asarray(a)
+    nod = hdr.get("nodata_value", -9999.0)
+    a = np.where(np.isfinite(a), a, nod)
     head = ("ncols {:d}\nnrows {:d}\nxllcorner {:.6f}\nyllcorner {:.6f}\ncellsize {:.6f}\n"
-            "NODATA_value {:g}".format(int(hdr["ncols"]), int(hdr["nrows"]),
+            "NODATA_value {:g}".format(a.shape[1], a.shape[0],
                                        hdr.get("xllcorner", 0.0), hdr.get("yllcorner", 0.0),
-                                       hdr.get("cellsize", 1.0), hdr.get("nodata_value", -9999.0)))
+                                       hdr.get("cellsize", 1.0), nod))
     np.savetxt(path, a, fmt="%.4f", header=head, comments="")
 
 

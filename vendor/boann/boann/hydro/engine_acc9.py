@@ -35,6 +35,7 @@ from . import losses
 from . import restart
 from . import roughness
 from . import tracker
+from . import fvdeck
 from . import deckio as dio
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
@@ -556,6 +557,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
             log(msg)
     d = Deck(par_path)
     dio.enforce_si(d.par, d.wd)                          # SI gate: not CLI-only (L1)
+    fvdeck.refuse_padaptive(d, "ACC")                    # DG2-only; ACC keeps the word verbatim
     for n in d.notes:
         say(n)
     for n in roughness.note_lines(d):

@@ -33,7 +33,9 @@ bridge cap and pier drag run word for word, the face found by its quadtree face 
 Run-on (0.8.0, Boann 14.14.0): each fine cell soaks the water standing on it at its own pour depth
 (h_fine spreads the leaf's one level over its fine beds), the volume taken back off the one leaf
 level with the discharge in proportion; exact on a fine mesh, a one-level-per-leaf sub-grid closure
-on coarse leaves.
+on coarse leaves. Which way that closure errs depends on the ground under the leaf, so
+stats["runon_subgrid"] counts the leaves whose ground is not uniform and post_run warns that those
+depths may be low (Boann 14.14.1).
 
 Not on the quadtree yet (refused, never dropped): water-level edges (HFIX / HVAR), restart files.
 Runs on Metal, OpenCL or the CPU build (phase Q3:
@@ -58,7 +60,7 @@ from . import qtmesh
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing on a quadtree (HLLC finite volume, block quadtree)"
-VERSION = "0.8.0"     # 0.8.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 0.7.0 (Boann 14.0.0): the uniform FV1's FREE edge (results move at FREE edges). 0.6.0 (Boann 13.9.0): bridges. 0.5.0 (Boann 13.8.0): rainfall losses. 0.4.0 (Boann 13.7.0): dry-tile skip. 0.3.0 (Boann 13.6.0): in-terrain breach. 0.2.0 (Boann 12.4.0): culvert links. 0.1.0 (Boann 12.1.0): first quadtree FV1 (CPU, Metal, OpenCL)
+VERSION = "0.8.1"     # 0.8.1 (Boann 14.14.1): reports runon_subgrid (see engine_accq 1.4.1) and initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row; no computed result moves. 0.8.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 0.7.0 (Boann 14.0.0): the uniform FV1's FREE edge (results move at FREE edges). 0.6.0 (Boann 13.9.0): bridges. 0.5.0 (Boann 13.8.0): rainfall losses. 0.4.0 (Boann 13.7.0): dry-tile skip. 0.3.0 (Boann 13.6.0): in-terrain breach. 0.2.0 (Boann 12.4.0): culvert links. 0.1.0 (Boann 12.1.0): first quadtree FV1 (CPU, Metal, OpenCL)
 G = bl.G
 DRY_M = bl.DRY_M
 NODATA = bl.NODATA
@@ -81,6 +83,7 @@ def refuse(d):
     if mfe.wl_faces(d):
         raise EngineError("the .bci file holds a water-level boundary (HFIX or HVAR), which "
                           "Boann's quadtree FV1 does not support yet. Use the FV1 engine.")
+    mfe.refuse_padaptive(d, "quadtree FV1")
 
 
 def culvert_cells(d):
@@ -124,15 +127,20 @@ class _PoolDepth:
     so that the sum over the mask is the water of the leaves mostly under it (a leaf with half
     or more of its fine cells in the mask: all its water, spread over its masked cells; any other
     leaf: none). A leaf that straddles the pool's edge then counts whole or not at all, so water
-    moving inside the pool never shows as outflow. On fine leaves every weight is 1."""
+    moving inside the pool never shows as outflow. On fine leaves every weight is 1. A NoData
+    cell under the mask has no leaf (own = OWN_NODATA) and weighs 0: it is neither counted
+    toward any leaf nor read (Boann audit #42: it used to be sent to leaf 0, inflating leaf 0's
+    count and adding that unrelated corner leaf's water to the pool volume)."""
 
     def __init__(self, h, mesh, pool_idx):
-        own = np.where(mesh.own >= 0, mesh.own, 0).ravel()[pool_idx]
-        cnt = np.bincount(own, minlength=mesh.nc).astype(np.float64)
+        raw = mesh.own.ravel()[pool_idx]
+        has = raw >= 0                                   # a fine cell with a leaf (not NoData)
+        own = np.where(has, raw, 0)
+        cnt = np.bincount(own[has], minlength=mesh.nc).astype(np.float64)
         cells = mesh.size.astype(np.float64) ** 2
         inpool = cnt * 2.0 >= cells
         self.idx, self.own = pool_idx, own
-        self.w = np.where(inpool[own], cells[own] / np.maximum(cnt[own], 1.0), 0.0)
+        self.w = np.where(has & inpool[own], cells[own] / np.maximum(cnt[own], 1.0), 0.0)
         self.h = h
 
     def __getitem__(self, idx):
@@ -708,7 +716,9 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     stats = {"engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
              "scheme": "fvq", "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "cells": nx * ny, "leaf_cells": nc,
-             "injected_m3": vin, "outflow_m3": vout, "final_volume_m3": vol,
+             # Boann 14.14.1: see engine_fv.py -- post_run must not have to infer this.
+             "injected_m3": vin, "outflow_m3": vout, "initial_volume_m3": vol0,
+             "final_volume_m3": vol,
              "mass_error_m3": vol - (vol0 + vin - vout + loss_tot["ret"]) + loss_tot["runon"],
              "clipped_m3": clip,
              "rain_m3": vrain,
@@ -725,6 +735,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         stats["loss_m3"] = loss_tot["loss"]
         if lo.runon:
             stats["runon_m3"] = loss_tot["runon"]
+            # Boann 14.14.1: see engine_accq.py.
+            stats["runon_subgrid"] = lo.runon_subgrid(m.own, m.nc)
         if lo.returns:
             stats["return_m3"] = loss_tot["ret"]
             stats["soil_store_m3"] = float(lo.store[valid].sum()) * dx * dx

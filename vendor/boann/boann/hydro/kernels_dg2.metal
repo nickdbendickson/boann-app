@@ -140,8 +140,9 @@ struct Params {
     float alpha;          // CFL factor from the deck (capped at MF_DG2_CFL internally)
     float g;
     float dry;            // 1e-3 m: below this a cell carries no momentum
-    float maxhflow;       // unused by the DG scheme (kept for the layout)
-    float velmin;         // unused
+    float maxhflow;       // p-adaptivity (p-adaptive DG2): > 0 turns it on and is the free-surface
+                          // -jump front threshold (m); 0 = off (uniform DG2). Otherwise unused here.
+    float velmin;         // p-adaptivity: the Froude front threshold; <= 0 forces every wet cell p1
     float arr_depth;      // depth that counts as arrival (inittm_depth)
     float t0;
     float t_end;
@@ -663,8 +664,28 @@ inline bool mf_on(device const uint* st, device const uint* ton, uint gx, uint g
     uint tx = (gx < p.wc ? gx : p.wc - 1u) / MF_TILE;
     uint ty = (gy < p.wr ? gy : p.wr - 1u) / MF_TILE;
     uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE;
-    return ton[ty * ntx + tx] != 0u;
+    return (ton[ty * ntx + tx] & 1u) != 0u;   // bit 0 = tile on; bit 1 = p1 (p-adaptivity)
 }
+
+// -- p-adaptive order (Boann p-adaptive DG2) --------------------------------------------------
+// With p.maxhflow > 0 the DG2 run is p-adaptive: a tile is p1 (full DG2) only where k_tseed_dg2
+// flagged a wave front or an active inflow / structure, and p0 (its six slope modes held at 0,
+// a flat well-balanced reconstruction, exactly as a dry cell) everywhere else. p0/p1 faces need
+// no new flux code: mf_srm / mf_hllc take arbitrary L/R and are well balanced at rest. The p1
+// flag rides in bit 1 of the same ton tile word as the dry-tile skip, so there is no new buffer.
+// When p.maxhflow <= 0 (the default) or the skip is off, every on cell is p1 = uniform DG2,
+// bit for bit.
+inline bool mf_p1(device const uint* st, device const uint* ton, uint gx, uint gy,
+                  constant Params& p) {
+    if (p.maxhflow <= 0.0f || st[S_TILES] == 0u) {
+        return true;
+    }
+    uint tx = (gx < p.wc ? gx : p.wc - 1u) / MF_TILE;
+    uint ty = (gy < p.wr ? gy : p.wr - 1u) / MF_TILE;
+    uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE;
+    return (ton[ty * ntx + tx] & 2u) != 0u;
+}
+// mf_dg2_front (the p1 indicator) is defined below, after the bridge / crest ok-bit constants.
 
 inline bool mf_face_x(device const uint* st, device const uint* ton, uint gx, uint gy,
                       constant Params& p) {
@@ -913,6 +934,7 @@ inline float mf_culverts_dg2(device const float* z, device const float* Uh, devi
 // rest. A face is a crest only where breakline.kernel_pack put a crest above both beds.
 #define MF_OK_CX 32u
 #define MF_OK_CY 64u
+#define MF_OK_BREACH 128u   // p-adaptivity: a terrain-breach cell (engine marks it); always on + p1
 #define MF_ZBLK 4u
 #define MF_NOCREST (-3.0e38f)
 
@@ -1304,7 +1326,7 @@ kernel void k_save_dg2(MF_ARGS_DG2) {
 // the face sweep of each RK stage, only where a slope is actually clipped. A no-op when limiter == 0.
 kernel void k_limit_dg2(MF_ARGS_DG2) {
     device float* sf = (device float*)st;
-    if (sf[S_DT] <= 0.0f || p.limiter == 0u || !mf_on(st, ton, gid.x, gid.y, p)) {
+    if (sf[S_DT] <= 0.0f || !mf_on(st, ton, gid.x, gid.y, p)) {
         return;
     }
     uint nx = p.nx;
@@ -1313,6 +1335,17 @@ kernel void k_limit_dg2(MF_ARGS_DG2) {
     uint c = p.c0 + gid.x;
     uint i = r * nx + c;
     if (ok[i] == 0) { return; }
+    if (p.maxhflow > 0.0f && !mf_p1(st, ton, gid.x, gid.y, p)) {
+        // p-adaptive p0 cell: hold the six slope modes at 0 (a flat, well-balanced reconstruction,
+        // as for a dry cell). This runs ahead of the limiter gate so a tile that just dropped from
+        // p1 to p0 is flattened before the face sweep reads its edge depths. When p.maxhflow <= 0
+        // (not p-adaptive) this branch is never taken and the kernel behaves exactly as before.
+        Uh[3u * i + 1u] = 0.0f; Uh[3u * i + 2u] = 0.0f;
+        Uhu[3u * i + 1u] = 0.0f; Uhu[3u * i + 2u] = 0.0f;
+        Uhv[3u * i + 1u] = 0.0f; Uhv[3u * i + 2u] = 0.0f;
+        return;
+    }
+    if (p.limiter == 0u) { return; }
     float h0c = Uh[3u * i + 0u];
     if (h0c <= MF_DRYSLOPE) {       // dry / near-dry: already first order, nothing to limit
         Uh[3u * i + 1u] = 0.0f; Uh[3u * i + 2u] = 0.0f;
@@ -1762,11 +1795,14 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
     float g = p.g;
     float half_g = 0.5f * g;
 
-    // current-stage modal coefficients (slopes zeroed when the cell is dry / near-dry)
+    // current-stage modal coefficients (slopes zeroed when the cell is dry / near-dry). On a
+    // p-adaptive p0 tile the six slopes are held at 0 (k_limit_dg2 has already cleared them, so
+    // k_faces_dg2 reconstructed flat edges): the cell runs as a well-balanced first-order volume.
+    bool p1 = mf_p1(st, ton, gid.x, gid.y, p);
     float h0 = Uh[j], hu0 = Uhu[j], hv0 = Uhv[j];
-    float hx = mf_sx(Uh, i, h0), hy = mf_sy(Uh, i, h0);
-    float ux = mf_sx(Uhu, i, h0), uy = mf_sy(Uhu, i, h0);
-    float vx = mf_sx(Uhv, i, h0), vy = mf_sy(Uhv, i, h0);
+    float hx = p1 ? mf_sx(Uh, i, h0) : 0.0f, hy = p1 ? mf_sy(Uh, i, h0) : 0.0f;
+    float ux = p1 ? mf_sx(Uhu, i, h0) : 0.0f, uy = p1 ? mf_sy(Uhu, i, h0) : 0.0f;
+    float vx = p1 ? mf_sx(Uhv, i, h0) : 0.0f, vy = p1 ? mf_sy(Uhv, i, h0) : 0.0f;
 
     // -- bed terms per face (surface reconstruction, Boann 12), as k_faces_dg2 stored them in fs:
     // bA the reconstruction's bed term for the element average (rule a), bS the Audusse form
@@ -1785,42 +1821,47 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
     float ShuE = fxhu[fx + 1u] + bSxR, ShuW = fxhu[fx] + bSxL;
     float ShvS = fyhv[i + nx] + bSyD, ShvN = fyhv[i] + bSyU;
 
-    // -- internal Gauss-point physical fluxes (cell's own bed; xi,eta = +/- 1/sqrt(3)) -------
-    // x direction: states w0 +/- w1x
-    float hxp = fmax(0.0f, h0 + hx), hxm = fmax(0.0f, h0 - hx);
-    float huxp = hu0 + ux, huxm = hu0 - ux;
-    // (hv at the x-Gauss points is no longer formed: the tangential velocity vxp/vxm is primitive)
-    float uxp = mf_pvel(hu0, h0, ux, hx,  1.0f), uxm = mf_pvel(hu0, h0, ux, hx, -1.0f);
-    float vxp = mf_pvel(hv0, h0, vx, hx,  1.0f), vxm = mf_pvel(hv0, h0, vx, hx, -1.0f);
-    float Fh_xp = huxp,                         Fh_xm = huxm;                       // mass
-    float Fhu_xp = huxp * uxp + half_g * hxp * hxp, Fhu_xm = huxm * uxm + half_g * hxm * hxm;
-    float Fhv_xp = huxp * vxp,                  Fhv_xm = huxm * vxm;                // tangential
-    // y direction: states w0 +/- w1y
-    float hyp = fmax(0.0f, h0 + hy), hym = fmax(0.0f, h0 - hy);
-    // (hu at the y-Gauss points is no longer formed: the tangential velocity uyp/uym is primitive)
-    float hvyp = hv0 + vy, hvym = hv0 - vy;
-    float vyp = mf_pvel(hv0, h0, vy, hy,  1.0f), vym = mf_pvel(hv0, h0, vy, hy, -1.0f);
-    float uyp = mf_pvel(hu0, h0, uy, hy,  1.0f), uym = mf_pvel(hu0, h0, uy, hy, -1.0f);
-    float Gh_yp = hvyp,                         Gh_ym = hvym;                       // mass
-    float Ghv_yp = hvyp * vyp + half_g * hyp * hyp, Ghv_ym = hvym * vym + half_g * hym * hym;
-    float Ghu_yp = hvyp * uyp,                  Ghu_ym = hvym * uym;                // tangential
-
     float invdx = dt / dx;
     float s3 = MF_SQ3 * invdx;
 
     // -- residuals L(U) for the three modal coefficients of each variable --------------------
-    // element average (coefficient 0): interface-flux divergence + source (as FV2)
+    // element average (coefficient 0): interface-flux divergence + source (as FV2). Always run:
+    // a p0 cell is a first-order finite volume updated from its (flat) interface fluxes.
     float dh0  = -invdx * ((fxh[fx + 1u] - fxh[fx]) + (fyh[i + nx] - fyh[i]));
     float dhu0 = -invdx * ((ChuE - ChuW) + (fyhu[i + nx] - fyhu[i]));
     float dhv0 = -invdx * ((fxhv[fx + 1u] - fxhv[fx]) + (ChvS - ChvN));
-    // x-slope (coefficient 1): sqrt(3) (interface sum) - sqrt(3) (internal Gauss sum), x only
-    float dhx  = -s3 * ((fxh[fx + 1u] + fxh[fx]) - (Fh_xp + Fh_xm));
-    float dhux = -s3 * ((ShuE + ShuW) - (Fhu_xp + Fhu_xm));
-    float dhvx = -s3 * ((fxhv[fx + 1u] + fxhv[fx]) - (Fhv_xp + Fhv_xm));
-    // y-slope (coefficient 2): y only
-    float dhy  = -s3 * ((fyh[i + nx] + fyh[i]) - (Gh_yp + Gh_ym));
-    float dhuy = -s3 * ((fyhu[i + nx] + fyhu[i]) - (Ghu_yp + Ghu_ym));
-    float dhvy = -s3 * ((ShvS + ShvN) - (Ghv_yp + Ghv_ym));
+    // the slope residuals (coefficients 1, 2) only on a p1 cell; a p0 cell keeps zero slopes and
+    // skips the internal Gauss-point work (the p-adaptive saving). p1 is uniform when not adaptive.
+    float dhx = 0.0f, dhux = 0.0f, dhvx = 0.0f, dhy = 0.0f, dhuy = 0.0f, dhvy = 0.0f;
+    if (p1) {
+        // -- internal Gauss-point physical fluxes (cell's own bed; xi,eta = +/- 1/sqrt(3)) -----
+        // x direction: states w0 +/- w1x
+        float hxp = fmax(0.0f, h0 + hx), hxm = fmax(0.0f, h0 - hx);
+        float huxp = hu0 + ux, huxm = hu0 - ux;
+        // (hv at the x-Gauss points is no longer formed: the tangential velocity vxp/vxm is primitive)
+        float uxp = mf_pvel(hu0, h0, ux, hx,  1.0f), uxm = mf_pvel(hu0, h0, ux, hx, -1.0f);
+        float vxp = mf_pvel(hv0, h0, vx, hx,  1.0f), vxm = mf_pvel(hv0, h0, vx, hx, -1.0f);
+        float Fh_xp = huxp,                         Fh_xm = huxm;                       // mass
+        float Fhu_xp = huxp * uxp + half_g * hxp * hxp, Fhu_xm = huxm * uxm + half_g * hxm * hxm;
+        float Fhv_xp = huxp * vxp,                  Fhv_xm = huxm * vxm;                // tangential
+        // y direction: states w0 +/- w1y
+        float hyp = fmax(0.0f, h0 + hy), hym = fmax(0.0f, h0 - hy);
+        // (hu at the y-Gauss points is no longer formed: the tangential velocity uyp/uym is primitive)
+        float hvyp = hv0 + vy, hvym = hv0 - vy;
+        float vyp = mf_pvel(hv0, h0, vy, hy,  1.0f), vym = mf_pvel(hv0, h0, vy, hy, -1.0f);
+        float uyp = mf_pvel(hu0, h0, uy, hy,  1.0f), uym = mf_pvel(hu0, h0, uy, hy, -1.0f);
+        float Gh_yp = hvyp,                         Gh_ym = hvym;                       // mass
+        float Ghv_yp = hvyp * vyp + half_g * hyp * hyp, Ghv_ym = hvym * vym + half_g * hym * hym;
+        float Ghu_yp = hvyp * uyp,                  Ghu_ym = hvym * uym;                // tangential
+        // x-slope (coefficient 1): sqrt(3) (interface sum) - sqrt(3) (internal Gauss sum), x only
+        dhx  = -s3 * ((fxh[fx + 1u] + fxh[fx]) - (Fh_xp + Fh_xm));
+        dhux = -s3 * ((ShuE + ShuW) - (Fhu_xp + Fhu_xm));
+        dhvx = -s3 * ((fxhv[fx + 1u] + fxhv[fx]) - (Fhv_xp + Fhv_xm));
+        // y-slope (coefficient 2): y only
+        dhy  = -s3 * ((fyh[i + nx] + fyh[i]) - (Gh_yp + Gh_ym));
+        dhuy = -s3 * ((fyhu[i + nx] + fyhu[i]) - (Ghu_yp + Ghu_ym));
+        dhvy = -s3 * ((ShvS + ShvN) - (Ghv_yp + Ghv_ym));
+    }
 
     float srcterm = src[i] * dt / (dx * dx);     // point source into the element average
 
@@ -1896,10 +1937,15 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
         nhy  = 0.5f * (Uh0[j + 2u]  + shy);
         nhuy = 0.5f * (Uhu0[j + 2u] + shuy);
         nhvy = 0.5f * (Uhv0[j + 2u] + shvy);
-        if (sh0 <= MF_HVEL && nh0 > MF_HVEL) {   // overdrawn stage: retard the blend instead
+        if (!p1) {    // p-adaptive p0 cell holds zero slopes. The corrector blends against the
+            nhx = 0.0f; nhux = 0.0f; nhvx = 0.0f;   // saved U^n (Uh0): when a tile has just dropped
+            nhy = 0.0f; nhuy = 0.0f; nhvy = 0.0f;   // from p1 to p0, U^n still carries slopes, so the
+        }                                           // blend would revive half of them -- zero them
+        if (sh0 <= MF_HVEL && nh0 > MF_HVEL) {   // ahead of the overdrawn-stage friction below.
             mf_dg2_fric(nh0, nhx, nhy, &nhu0, &nhux, &nhuy, &nhv0, &nhvx, &nhvy, n2[i], dt, g);
         }
     }
+    // (a predictor-stage p0 cell already has zero slopes: shx..shvy are 0 when p1 is false)
 
     if (nh0 <= 0.0f) {               // positivity: a dry element average is first order and still
         clip = -nh0 * dx * dx;
@@ -2155,6 +2201,64 @@ kernel void k_end_dg2(MF_ARGS_DG2) {
 
 // -- dry-tile skip (see MF_TILE) ---------------------------------------------------------------
 
+// a cell wants p1 (full DG2) when it is a wave front -- a Froude number over p.velmin, a free
+// surface jump over p.maxhflow across a wet neighbour, or a wet/dry edge -- or when it is an
+// active inflow or structure cell: a point source or breach (src != 0), a culvert / bridge
+// face (ok bits) or a weir / road / gate / breakline crest face (ok bits). A calm inflow or a
+// matched-level structure would otherwise read first order exactly where water is added or routed.
+inline bool mf_dg2_front(uint gx, uint gy, constant Params& p, device const float* z,
+                         device const float* Uh, device const float* Uhu, device const float* Uhv,
+                         device const float* src, device const uchar* ok) {
+    uint nx = p.nx, ny = p.ny;
+    uint r = p.r0 + gy, c = p.c0 + gx;
+    uint i = r * nx + c;
+    if (ok[i] == 0) {
+        return false;
+    }
+    if (p.velmin <= 0.0f) {
+        return true;                                  // force-all-p1 sentinel: every on cell is p1
+                                                      // (uniform DG2), sub-dry included, so
+                                                      // padaptive_all is bit-for-bit uniform DG2
+    }
+    float h0 = Uh[3u * i];
+    if (h0 <= p.dry) {
+        return false;                                 // a dry cell is p0 anyway
+    }
+    if (src[i] != 0.0f) {
+        return true;                                  // point source / breach injection / culvert draw
+    }
+    if ((ok[i] & (MF_OK_BX | MF_OK_BY | MF_OK_CX | MF_OK_CY)) != 0u) {
+        return true;                                  // this cell is a bridge / crest face's west/north side
+    }
+    if (c > 0u && (ok[i - 1u] & (MF_OK_BX | MF_OK_CX)) != 0u) {
+        return true;                                  // the x face to the west is a bridge / crest face
+    }
+    if (r > 0u && (ok[i - nx] & (MF_OK_BY | MF_OK_CY)) != 0u) {
+        return true;                                  // the y face to the north is a bridge / crest face
+    }
+    float u = Uhu[3u * i] / h0, v = Uhv[3u * i] / h0;
+    if (u * u + v * v > p.velmin * p.velmin * p.g * h0) {
+        return true;                                  // Froude number over p.velmin
+    }
+    float etaC = z[i] + h0;
+    for (uint k = 0u; k < 4u; ++k) {
+        bool has = (k == 0u) ? (c > 0u) : (k == 1u) ? (c + 1u < nx)
+                 : (k == 2u) ? (r > 0u) : (r + 1u < ny);
+        uint nb = (k == 0u) ? i - 1u : (k == 1u) ? i + 1u : (k == 2u) ? i - nx : i + nx;
+        if (!has || ok[nb] == 0) {
+            continue;
+        }
+        float hn = Uh[3u * nb];
+        if (hn <= p.dry) {
+            return true;                              // a wet/dry edge
+        }
+        if (fabs(etaC - (z[nb] + hn)) > p.maxhflow) {
+            return true;                              // a free-surface jump over the threshold
+        }
+    }
+    return false;
+}
+
 kernel void k_tclear_dg2(MF_ARGS_DG2) {
     uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE;
     uint nty = (p.wr + MF_TILE - 1u) / MF_TILE;
@@ -2179,18 +2283,32 @@ kernel void k_tseed_dg2(MF_ARGS_DG2) {
             }
         }
         if (seed) {
-            atomic_fetch_max_explicit((device atomic_uint*)(tseed + tile),
-                                      1u, memory_order_relaxed);
+            atomic_fetch_or_explicit((device atomic_uint*)(tseed + tile),
+                                     1u, memory_order_relaxed);
+        }
+        // p-adaptivity: bit 1 flags the tile p1 where a wave front or an active inflow / structure
+        // cell lives (mf_dg2_front). Off (bit 1 never set) when p.maxhflow <= 0.
+        if (p.maxhflow > 0.0f && seed
+                && mf_dg2_front(gid.x, gid.y, p, z, Uh, Uhu, Uhv, src, ok)) {
+            atomic_fetch_or_explicit((device atomic_uint*)(tseed + tile),
+                                     2u, memory_order_relaxed);
         }
     }
+    // a terrain-breach cell is forced on AND p1 every redraw, outside the guard above and whatever
+    // its depth: a breach lowers the bed between batches, so the notch must run full order from the
+    // first step it carries flow even if it was dry (and below the front threshold) at the redraw.
+    if (p.maxhflow > 0.0f && (ok[(p.r0 + gid.y) * nx + (p.c0 + gid.x)] & MF_OK_BREACH) != 0u) {
+        atomic_fetch_or_explicit((device atomic_uint*)(tseed + tile), 3u, memory_order_relaxed);
+    }
+    uint ibit = p.maxhflow > 0.0f ? 3u : 1u;   // inflow cells are p1 too when p-adaptive
     if (gid.x == 0u && gid.y == 0u) {
         for (uint k = 0; k < p.n_src; ++k) {
             uint sr = s_cell[k] / nx;
             uint sc = s_cell[k] % nx;
             if (sr >= p.r0 && sr < p.r0 + p.wr && sc >= p.c0 && sc < p.c0 + p.wc) {
-                atomic_fetch_max_explicit((device atomic_uint*)(tseed + ((sr - p.r0) / MF_TILE)
-                                                                * ntx + (sc - p.c0) / MF_TILE),
-                                          1u, memory_order_relaxed);
+                atomic_fetch_or_explicit((device atomic_uint*)(tseed + ((sr - p.r0) / MF_TILE)
+                                                               * ntx + (sc - p.c0) / MF_TILE),
+                                         ibit, memory_order_relaxed);
             }
         }
         // a culvert's cells are seeds like a source: its outlet can get water at any step
@@ -2204,9 +2322,9 @@ kernel void k_tseed_dg2(MF_ARGS_DG2) {
                         uint sr = s_cell[s] / nx;
                         uint sc = s_cell[s] % nx;
                         if (sr >= p.r0 && sr < p.r0 + p.wr && sc >= p.c0 && sc < p.c0 + p.wc) {
-                            atomic_fetch_max_explicit((device atomic_uint*)(tseed + ((sr - p.r0) /
-                                                      MF_TILE) * ntx + (sc - p.c0) / MF_TILE),
-                                                      1u, memory_order_relaxed);
+                            atomic_fetch_or_explicit((device atomic_uint*)(tseed + ((sr - p.r0) /
+                                                     MF_TILE) * ntx + (sc - p.c0) / MF_TILE),
+                                                     ibit, memory_order_relaxed);
                         }
                     }
                 }
@@ -2218,9 +2336,9 @@ kernel void k_tseed_dg2(MF_ARGS_DG2) {
             uint sr = e / nx;
             uint sc = e % nx;
             if (sr >= p.r0 && sr < p.r0 + p.wr && sc >= p.c0 && sc < p.c0 + p.wc) {
-                atomic_fetch_max_explicit((device atomic_uint*)(tseed + ((sr - p.r0) / MF_TILE)
-                                                                * ntx + (sc - p.c0) / MF_TILE),
-                                          1u, memory_order_relaxed);
+                atomic_fetch_or_explicit((device atomic_uint*)(tseed + ((sr - p.r0) / MF_TILE)
+                                                               * ntx + (sc - p.c0) / MF_TILE),
+                                         ibit, memory_order_relaxed);
             }
         }
     }
@@ -2233,18 +2351,19 @@ kernel void k_tgrow_dg2(MF_ARGS_DG2) {
         return;
     }
     uint on = p.rain != 0u ? 1u : 0u;   // rain wets every cell (the host leaves the skip off then)
+    uint p1 = 0u;                        // bit 1: this tile is p1 (full DG2) under p-adaptivity
     uint y0 = gid.y > MF_TILE_RING ? gid.y - MF_TILE_RING : 0u;
     uint y1 = gid.y + MF_TILE_RING < nty ? gid.y + MF_TILE_RING : nty - 1u;
     uint x0 = gid.x > MF_TILE_RING ? gid.x - MF_TILE_RING : 0u;
     uint x1 = gid.x + MF_TILE_RING < ntx ? gid.x + MF_TILE_RING : ntx - 1u;
     for (uint y = y0; y <= y1; ++y) {
         for (uint x = x0; x <= x1; ++x) {
-            if (tseed[y * ntx + x] != 0u) {
-                on = 1u;
-            }
+            uint sv = tseed[y * ntx + x];   // a front's p1 grows by the same one-tile ring as the
+            if ((sv & 1u) != 0u) { on = 1u; }   // wet skip, so a front that moves up to a chunk of
+            if ((sv & 2u) != 0u) { p1 = 1u; }   // steps into a neighbour tile is already p1 there
         }
     }
-    ton[gid.y * ntx + gid.x] = on;
+    ton[gid.y * ntx + gid.x] = on | (p1 != 0u ? 2u : 0u);
     if (gid.x == 0u && gid.y == 0u) {
         st[S_TILES] = 2u;
     }

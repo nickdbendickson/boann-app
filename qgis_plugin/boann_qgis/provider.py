@@ -51,8 +51,9 @@ class RunStudy(QgsProcessingAlgorithm):
                 "area, culverts, bridges, breaklines and weirs, roads, gates and pumps from line "
                 "layers, gauges from a point layer, Manning's n uniform or from "
                 "NLCD land cover. Screen = acc 10 m, Everyday = acc 4 m, Final = fv 4 m. The study "
-                "is written to the studies folder (it opens in the Boann app too), the checks "
-                "run first, and the results are loaded as layers with a PDF report.")
+                "is written to a new folder in the studies folder (it opens in the Boann app too; "
+                "a name already in use gets -2, -3, ...), the checks run first, and the results "
+                "are loaded as layers with a PDF report.")
 
     def createInstance(self):
         return RunStudy()
@@ -89,7 +90,10 @@ class RunStudy(QgsProcessingAlgorithm):
             raise QgsProcessingException("pick a DEM layer")
         ws = self.parameterAsFile(p, self.FOLDER, context) or common.WORKSPACE
         name = self.parameterAsString(p, self.NAME, context) or "QGIS study"
-        folder = os.path.join(ws, common.safe_name(name, "study").lower())
+        # always a new folder (name-2, name-3, ... when the name is taken): an existing study of
+        # the same name holds settings this tool does not set (solver / cell overrides, ensemble,
+        # losses, edges, height units), which would otherwise drive the run unseen
+        folder = os.path.join(ws, common.new_study_id(ws, name))
         s = common.Study(folder)
         s.cfg["name"] = name
         crs = dem.crs()
@@ -114,10 +118,8 @@ class RunStudy(QgsProcessingAlgorithm):
                      "duration": self.parameterAsDouble(p, self.DUR, context), "base": 0.0}
                 cfg["inflows"] = [{"name": "breach", "x": pt.x(), "y": pt.y(), "kind": "breach",
                                    "breach": b, "series": common.breach_series(b["peak"], b["tp"], b["duration"])}]
-            rain = self.parameterAsDouble(p, self.RAIN, context)
-            if rain > 0:
-                h = self.parameterAsDouble(p, self.RAINH, context)
-                cfg["rain"] = [[0, rain / h], [h, rain / h], [h + 0.001, 0]]
+            cfg["rain"] = common.rain_block(self.parameterAsDouble(p, self.RAIN, context),
+                                            self.parameterAsDouble(p, self.RAINH, context))
             for key, fn, kind in ((self.CULVERTS, common.culverts_from, "culverts"),
                                   (self.BRIDGES, common.bridges_from, "bridges"),
                                   (self.BREAKLINES, common.breaklines_from, "breaklines"),
@@ -212,7 +214,8 @@ class FindWatershed(QgsProcessingAlgorithm):
         path = common.dem_file(dem, tmp)
         g = raster.read_dem(path)
         try:
-            r = watershed.find(g, pt.x(), pt.y(), raster.to_metres(g.units) if g.units != "deg" else 1.0)
+            # find() refuses a DEM in degrees itself (no 1.0 m/degree guess)
+            r = watershed.find(g, pt.x(), pt.y(), raster.to_metres(g.units))
         except watershed.WatershedError as e:
             raise QgsProcessingException(str(e))
         t = r["grid"]

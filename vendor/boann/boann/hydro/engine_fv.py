@@ -28,7 +28,7 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.15.0"    # 0.15.0 (Boann 14.7.0): the FV1 culverts run as two kernels, k_culv_rate (one thread per culvert, parallel) and k_culv_apply (one thread, deck order), instead of one serial loop inside k_begin_fv; bit for bit the old loop (CPU float64 / float32, every result grid byte-identical; Metal / OpenCL by the kit), no result moves. 0.14.0 (Boann 14.6.0): FV1 / DG2 ice cover and depth-varying n (k_ndep_fv / k_ndep_dg2), off by default. 0.13.0 (Boann 14.3.0): FV1 face structures (weirs, roads, gates; pumps; structure.py). 0.12.0 (Boann 14.0.0): the FREE edge holds a river at normal depth (ghost one cell out on the falling ground, floor capped by the bed fall; results move at FREE edges). 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
+VERSION = "0.15.1"    # 0.15.1 (Boann 14.14.1): reports initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row (an inference with no run-on term, which read a run-on run's soaked water as a negative starting volume and reported a -100% cumulative error); no computed result moves. 0.15.0 (Boann 14.7.0): the FV1 culverts run as two kernels, k_culv_rate (one thread per culvert, parallel) and k_culv_apply (one thread, deck order), instead of one serial loop inside k_begin_fv; bit for bit the old loop (CPU float64 / float32, every result grid byte-identical; Metal / OpenCL by the kit), no result moves. 0.14.0 (Boann 14.6.0): FV1 / DG2 ice cover and depth-varying n (k_ndep_fv / k_ndep_dg2), off by default. 0.13.0 (Boann 14.3.0): FV1 face structures (weirs, roads, gates; pumps; structure.py). 0.12.0 (Boann 14.0.0): the FREE edge holds a river at normal depth (ghost one cell out on the falling ground, floor capped by the bed fall; results move at FREE edges). 0.11.0 (Boann 13.3.0): FV1 run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default). 0.10.0 (Boann 11.2.0): FV1 rainfall losses (losses scs / greenampt; off by default, no result moves). 0.9.0 (Boann 11.1.0): FV1 breaklines (breaklinefile; new input, no existing result moves). 0.8.0 (Boann 11.0.0): FV1 bridge cap on the upstream energy level (bridge results move). 0.7.0 (Boann 10.11.0): FV1 bridges (bridgefile; new input, no existing result moves). 0.6.0 (Boann 10.7.0): FV1 culverts (culvertfile; new input, no existing result moves). 0.5.0 (Boann 8.5.0): edge ghost cells restated from the Boann 9 spec; only water-level edges move. 0.4.0 (Boann 6.8.0): water-level (HFIX / HVAR) edge faces (new input, no existing
                       # result moves). 0.3.1: FV1's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.98.0): FV1 adds
                       # rain on the grid (new input; FV2/DG2 refuse it still). 0.2.0 (Runner 3.93.0):
                       # a face against NoData is a reflecting wall
@@ -221,6 +221,21 @@ class Engine:
             lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
             p.fric2d = 1 if lim else 0
             self.limiter = bool(lim)
+            # DG2 p-adaptivity (Boann p-adaptive DG2): p.maxhflow > 0 turns it on and holds the
+            # free-surface-jump threshold (m); p.velmin holds the Froude threshold. Both are unused
+            # by the DG scheme otherwise, so this adds no field. Off => maxhflow 0 => uniform DG2.
+            self.padapt = bool(getattr(deck, "dg2_padapt", False))
+            if self.padapt:
+                p.maxhflow = float(getattr(deck, "padapt_deta", 0.005))
+                p.velmin = float(getattr(deck, "padapt_fr", 0.25))
+                if getattr(deck, "dg2_padapt_all", False):
+                    p.velmin = 0.0                   # sentinel: force every wet cell p1 (mf_dg2_front)
+                if self.breach_rc is not None and len(self.breach_rc[0]):
+                    # mark the terrain-breach cells so k_tseed_dg2 forces their tile on + p1 every
+                    # redraw (MF_OK_BREACH = bit 7 of ok, unused by every kernel); a breach cell dry
+                    # or sub-threshold at a redraw would otherwise sit first order through the chunk.
+                    br, bc = np.asarray(self.breach_rc[0], int), np.asarray(self.breach_rc[1], int)
+                    a["ok"].reshape(ny, nx)[br, bc] |= np.uint8(128)
             if getattr(d, "visc", None) is not None:
                 p.visc3d, p.visc2d = d.visc          # Boann 14.6.0 Wu eddy viscosity
         self.win = self._window_from(hgrid > 0)
@@ -374,6 +389,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
     bl.enforce_si(deck.par, os.path.dirname(deck.boann_par_path))   # SI gate: not CLI-only (L1)
     if int(order) < 3:
         rough.refuse_visc(deck.par, "FV1" if int(order) < 2 else "FV2")
+        mfe.refuse_padaptive(deck, "FV1" if int(order) < 2 else "FV2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
             be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
@@ -387,26 +403,43 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         bk.close()
 
 
+def gauge_sections(gauges, ny, nx, dx, xll, yll):
+    """[(axis, rows, cols, sign)] of the deck's gauge lines (deckio gauges: (x, y, direction,
+    width)) on the grid's faces. An E or W section runs south from the cell holding (x, y) over
+    round(width / dx) cells (at least 1) and reads the x faces at that cell's column; an N or S
+    section runs east and reads the y faces at that cell's row. A section cell beyond the grid's
+    far edge has no face to read and is dropped, so a line that reaches past the edge measures
+    each face it crosses once (Boann audit #41: np.clip used to repeat the last in-grid face once
+    per such cell, and the fancy-indexed sum then reported up to k times the flux through that
+    face). fvdeck refuses a gauge whose line starts off the grid; one anchored on the east
+    (c == nx) or south (r == ny) boundary reads that boundary face, which is what the clip on
+    c / r below is for."""
+    ytop = yll + ny * dx
+    out = []
+    for gx, gy, dd, w in gauges:
+        k = max(1, int(round(w / dx)))
+        c = int(np.floor((gx - xll) / dx))
+        r = int(np.floor((ytop - gy) / dx))
+        if dd in ("E", "W"):
+            rows = np.arange(r, r + k)
+            rows = rows[(rows >= 0) & (rows < ny)]
+            out.append(("x", rows, int(np.clip(c, 0, nx)), 1.0 if dd == "E" else -1.0))
+        else:
+            cols = np.arange(c, c + k)
+            cols = cols[(cols >= 0) & (cols < nx)]
+            out.append(("y", int(np.clip(r, 0, ny)), cols, -1.0 if dd == "N" else 1.0))
+    return out
+
+
 def _run(d, bk, progress, cancel, say, limiter=False):
     eng = Engine(d, bk, limiter=limiter)
     a = eng.a
     ny, nx, dx = d.ny, d.nx, d.dx
     xll, yll = d.xll, d.yll
-    ytop = yll + ny * dx
     root = d.root
     sim, massint, saveint = d.sim, d.massint, d.saveint
 
-    gauge_cells = []
-    for gx, gy, dd, w in d.gauges:
-        k = max(1, int(round(w / dx)))
-        c = int(np.floor((gx - xll) / dx))
-        r = int(np.floor((ytop - gy) / dx))
-        if dd in ("E", "W"):
-            gauge_cells.append(("x", np.clip(np.arange(r, r + k), 0, ny - 1),
-                                np.clip(c, 0, nx), 1.0 if dd == "E" else -1.0))
-        else:
-            gauge_cells.append(("y", np.clip(r, 0, ny), np.clip(np.arange(c, c + k), 0, nx - 1),
-                                -1.0 if dd == "N" else 1.0))
+    gauge_cells = gauge_sections(d.gauges, ny, nx, dx, xll, yll)
 
     def gauge_q():
         fx = a["fxh"].reshape(ny, nx + 1)
@@ -693,10 +726,23 @@ def _run(d, bk, progress, cancel, say, limiter=False):
              "scheme": getattr(getattr(bk, "spec", None), "name", "fv"),
              "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "cells": nx * ny, "injected_m3": vin, "outflow_m3": vout,
-             "final_volume_m3": vol,
+             # Boann 14.14.1: report the starting volume, so post_run never has to infer it from
+             # the first .mass row -- an equation with no run-on term, which read a run-on run's
+             # soaked water as a negative starting volume and cried wolf at -100%.
+             "initial_volume_m3": vol0, "final_volume_m3": vol,
              "mass_error_m3": vol - (vol0 + vin - vout - loss_tot["runon"] + loss_tot["ret"]),
              "clipped_m3": clip, "rain_m3": vrain,
              "cell_steps": getattr(bk, "cells_run", None)}
+    if eng.is_dg2 and getattr(eng, "padapt", False):
+        # p-adaptivity snapshot from the last redraw's tile map (bit 0 = on, bit 1 = p1): how many
+        # on-tiles were full DG2 vs first order. Diagnostic only; no result depends on it. Count only
+        # the current window's tiles -- ton is sized for the whole grid but k_tgrow_dg2 writes just
+        # the window's, densely from 0, so entries past it are stale from an earlier (larger) window.
+        ntx = (int(eng.p.wc) + be.TILE - 1) // be.TILE
+        nty = (int(eng.p.wr) + be.TILE - 1) // be.TILE
+        ton = np.asarray(eng.a["ton"], np.uint32)[:ntx * nty]
+        stats["on_tiles"] = int(np.count_nonzero(ton & 1))
+        stats["p1_tiles"] = int(np.count_nonzero(ton & 2))
     # where the time went (backends.Profile); timing only, no result depends on it
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if br is not None:

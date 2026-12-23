@@ -543,7 +543,7 @@ function fillLosses() {
   $("lossOn").disabled = level === 0;
   $("lossOn").checked = !!q; $("lossBox").hidden = !q;
   $("lossNote").textContent = level === 0 ? "This copy of Boann has no losses (Boann 11.2.0 or newer)." :
-    (q ? "" : "Off: all rain runs off. Losses run on acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv except ponded water soaking in. Not on subfv.");
+    (q ? "" : "Off: all rain runs off. Losses run on acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv. Not on subfv.");
   if (!q) return;
   $("lossMethod").value = q.method; $("lossCn").value = q.cn ?? 75; $("lossCnLc").checked = !!q.cn_landcover;
   $("lossHsg").value = q.hsg || "C"; $("lossTexture").value = q.texture || "loam";

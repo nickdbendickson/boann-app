@@ -66,6 +66,7 @@ from . import structure as stc
 from . import breakline as bl_mod
 from . import restart
 from . import roughness
+from . import fvdeck
 from . import tracker
 
 NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
@@ -142,6 +143,7 @@ class Deck:
             par, wd, self.z, self.n, self.valid, self.dxf, self.xll, self.yll)
         roughness.refuse(self, "Boann NIT")
         roughness.refuse_visc(par, "Boann NIT")
+        fvdeck.refuse_padaptive(par, "NIT")
         self.h0 = None
         sf = path("startfile")
         if sf:

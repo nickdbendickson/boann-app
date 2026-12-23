@@ -111,7 +111,7 @@
               </label>
             </div>
             <div id="meshBox" hidden>
-              <p class="muted small">The quadtree runs acc and fv, including culverts, bridges and breaklines. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid. Weirs, roads, gates and pumps need the uniform grid. Losses run on the quadtree too, except ponded water soaking in.</p>
+              <p class="muted small">The quadtree runs acc and fv, including culverts, bridges and breaklines. Cells grow to 2, 4 or 8 times the cell size where the ground under them is flat; channels, breaklines, inflows, culverts and gauges keep the finest cell. Results come back on the finest grid. Weirs, roads, gates and pumps need the uniform grid. Losses run on the quadtree too; ponded water soaking in is approximate on the bigger cells.</p>
               <div class="row"><button id="meshPreview" class="small">Preview grid</button><button id="meshEdit" class="small">Edit cells on the map</button><label class="inline small"><input type="checkbox" id="meshShow" checked> Show on the map</label></div>
               <p id="meshEditNote" class="muted small" hidden>Click a tile to cycle its size: finest, then 2x, 4x and 8x. Preview grid rebuilds the map from the ground and clears the edit. Boann still refines inflows, channels, gauges and neighbours when it runs.</p>
               <div id="meshInfo" class="info"></div>

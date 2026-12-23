@@ -412,7 +412,10 @@ class Mesh:
 
 def gauge_faces(mesh, gauges, xll, yll):
     """[(sign, [(face, fine cells of overlap)])] of the deck's gauge lines (deckio gauges:
-    (x, y, direction, width)) on the mesh's faces, as engine_fv.py reads them on the grid."""
+    (x, y, direction, width)) on the mesh's faces, as engine_fv.gauge_sections reads them on the
+    grid: a section cell beyond the grid's far edge is dropped, not folded onto the last in-grid
+    cell (Boann audit #41: the repeated cell used to raise a face's overlap count n past its
+    length, overstating the gauge's discharge)."""
     dx, ny, nx = mesh.dx, mesh.ny, mesh.nx
     ytop = yll + ny * dx
     out = []
@@ -421,12 +424,14 @@ def gauge_faces(mesh, gauges, xll, yll):
         c = int(np.floor((gx - xll) / dx))
         r = int(np.floor((ytop - gy) / dx))
         if dd in ("E", "W"):
-            axis, line, lo = 0, int(np.clip(c, 0, nx)), np.clip(np.arange(r, r + k), 0, ny - 1)
+            axis, line, lo = 0, int(np.clip(c, 0, nx)), np.arange(r, r + k)
+            lo = lo[(lo >= 0) & (lo < ny)]
             sign = 1.0 if dd == "E" else -1.0
             sel = np.flatnonzero((mesh.axis == 0) & (mesh.fc == line))
             pos = mesh.fr
         else:
-            axis, line, lo = 1, int(np.clip(r, 0, ny)), np.clip(np.arange(c, c + k), 0, nx - 1)
+            axis, line, lo = 1, int(np.clip(r, 0, ny)), np.arange(c, c + k)
+            lo = lo[(lo >= 0) & (lo < nx)]
             sign = -1.0 if dd == "N" else 1.0
             sel = np.flatnonzero((mesh.axis == 1) & (mesh.fr == line))
             pos = mesh.fc

@@ -2,19 +2,12 @@
 
 ## 0.7.0
 
-- Ponded water soaking in (run-on) now runs on the quadtree acc and fv solvers, so the app no
-  longer stops that combination. `boann_app/checks.py` drops the pre-run refusal, and the study
-  and feature-matrix tests assert it is allowed; `docs/remaining-signoff.md` item 1 is done. On a
-  mesh of fine cells only the quadtree matches the uniform engine (depth field bit-for-bit); on
-  coarse leaves it soaks somewhat less, a one-level-per-leaf sub-grid closure, not a mass error.
-- Boann 14.14.0 (boann repo c6b3199), was 14.11.3. 14.14.0: run-on on the quadtree acc (accq)
-  and fv1 (fvq) engines -- each fine cell soaks at its own pour depth and the volume comes back
-  off the one leaf level; the mass check stays exact and `runon_m3` is reported; off by default,
-  so a deck without `runon` runs bit-for-bit as before. 14.13.0: `boann score` (new `score.py`)
-  scores a peak-depth map against a reference flood map (hit rate, CSI, F1, MCC, bias); no run
-  changes. 14.12.0: standalone-package completion (ensemble drop-fraction refusal, optional
-  external solver, embedder contract, release smoke, prebuilt HASHES writer). 14.13.1-14.13.3:
-  smaller culvert and packaging fixes; no earlier result moves.
+- Ponded water soaking in (run-on) now runs on the quadtree acc and fv solvers. The check that
+  stopped it now stops it only for a Boann older than 14.14.1 (one named by `BOANN_HOME`, say).
+  With the shipped Boann it warns instead: a coarse cell holds one water level, so more or less
+  water can soak in than on the uniform grid. `docs/remaining-signoff.md` item 1 has the figures.
+- Boann 14.15.1 (boann repo 1fb3c5c), was 14.11.3. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`.
 - NIT writes a fine DEM and a sub-grid factor, the same way sub-grid FV does, so the solver
   cells are the cell size asked for. Boann's own default of 4 is no longer left to coarsen
   the grid a second time. The factor is 1 to 16 (sub-grid FV stays 1 to 8).
@@ -35,8 +28,13 @@
   colours keep the original finest cell, tile edits do not race a settings save, the ensemble
   progress bar does not finish when the last member starts, and the QGIS dock loads the
   ensemble maps. An unreadable volume-error cell is flagged instead of shown as 0%.
-- `docs/remaining-signoff.md`: run-on on the quadtree, the DG2 sign-off, Mac signing, and a
-  signed Windows installer. What each one is, how to run what works today, and what a person
+- QGIS plugin fixes from the adversarial audit (#36, #37, #38): Processing > Run a flood study
+  always writes a new study folder (a name in use gets -2, -3, ... like the app and the dock)
+  instead of reusing an existing study's hidden solver, ensemble, losses and edges; the dock
+  keeps a rain series authored in the app whole (boxes greyed out, "Replace with the boxes" to
+  drop it) instead of rewriting it as a flat block or dropping a zero-start storm; Find
+  watershed refuses a DEM in degrees instead of reporting an area measured at 1 m per degree.
+- `docs/remaining-signoff.md`: the DG2 sign-off, Mac signing, and a signed Windows installer. What each one is, how to run what works today, and what a person
   still has to provide. No certificates are in the repository.
 
 - BOANN.lock re-pinned to boann 334e553: the boann repo's history was rewritten

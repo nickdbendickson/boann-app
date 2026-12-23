@@ -75,6 +75,9 @@ inline uint atomic_fetch_min_explicit(atomic_uint* a, uint v, mf_memory_order) {
 inline uint atomic_fetch_add_explicit(atomic_uint* a, uint v, mf_memory_order) {
     return __atomic_fetch_add(a, v, __ATOMIC_RELAXED);
 }
+inline uint atomic_fetch_or_explicit(atomic_uint* a, uint v, mf_memory_order) {
+    return __atomic_fetch_or(a, v, __ATOMIC_RELAXED);
+}
 // how many cores a dispatch uses; n > 0 sets it (DAMSAFETY_MF_THREADS), 0 only asks
 extern "C" int mf_threads(int n) {
     if (n > 0) omp_set_num_threads(n);
@@ -96,6 +99,11 @@ inline uint atomic_fetch_min_explicit(atomic_uint* a, uint v, mf_memory_order) {
 inline uint atomic_fetch_add_explicit(atomic_uint* a, uint v, mf_memory_order) {
     uint o = *a;
     *a = o + v;
+    return o;
+}
+inline uint atomic_fetch_or_explicit(atomic_uint* a, uint v, mf_memory_order) {
+    uint o = *a;
+    *a = o | v;
     return o;
 }
 extern "C" int mf_threads(int) { return 1; }

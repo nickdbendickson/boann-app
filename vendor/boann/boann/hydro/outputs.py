@@ -570,6 +570,29 @@ class NetcdfFrames(object):
 
 # -- mass balance as CSV ---------------------------------------------------------------------
 
+# The keys that make up a run's water budget: the water the run started with or Boann put in.
+# start_volume_m3 is the NIT engine's name for initial_volume_m3; an engine reports one or the
+# other, never both, so summing both is safe.
+WATER_BUDGET_KEYS = ("initial_volume_m3", "start_volume_m3", "injected_m3")
+
+
+def water_budget_m3(stats):
+    """The water a run held, in m3: the denominator of every "per cent of the water" gate Boann
+    applies to a statistics dict (the clipped-water warning, the run.json mass balance, the
+    ensemble member-drop test). It is NOT the denominator of the ">1% volume-error" manifest
+    warning, which reads mass_pct from the .mass log rather than this budget.
+
+    rain_m3 is deliberately NOT added. Every engine that can take rain already folds it into
+    injected_m3 -- acc9 and accq add tot["rain"] to it by name, fv and fvq add out["vrain"] to
+    vin, nit's tot["vin"] carries the rain and its own qin column subtracts it out again -- so
+    adding rain_m3 here would double the denominator of a rain-driven deck and halve every error
+    per cent measured against it. That is the understating direction: a run at the warning
+    threshold would report half its error and stay silent (Boann 14.14.1). rain_m3 stays in the
+    run record as its own figure; it is just not part of the budget.
+    """
+    return sum(float(stats.get(k) or 0.0) for k in WATER_BUDGET_KEYS)
+
+
 MASS_CSV_HEADER = ("time_s,time_step_s,min_time_step_s,steps,wet_area_m2,volume_m3,"
                    "inflow_m3s,outflow_m3s,volume_error_m3,rain_m3s,inflow_total_m3,"
                    "outflow_total_m3,rain_total_m3,cumulative_error_m3,cumulative_error_pct")
@@ -607,8 +630,15 @@ def _mass_series(m, initial_volume=None):
     vout = np.cumsum(qout * span)
     rain = np.diff(vrain, prepend=0.0) / np.where(span > 0.0, span, 1.0)   # the interval's mean rate
     cum = np.cumsum(verr)
+    # With no starting volume given (a foreign .mass log, an external solver), infer it from the
+    # first row. That equation carries no run-on or return-flow term, so on a log that has them it
+    # comes out negative -- which is impossible for a volume, and shrinks `held` below the water
+    # actually logged, inflating the error per cent (Boann 14.14.1: a correct run-on run reported
+    # -100%). Clamp it at zero: `held` then falls back to the inflow and rain the log itself
+    # records, and the clamp can only make the denominator smaller than the truth, never larger,
+    # so it cannot quieten a real error.
     v0 = float(initial_volume) if initial_volume is not None else (
-        float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0])) if len(vol) else 0.0)
+        max(0.0, float(vol[0] - verr[0] - (vin[0] + vrain[0] - vout[0]))) if len(vol) else 0.0)
     held = np.maximum(v0 + vin + vrain, 1e-9)
     pct = 100.0 * cum / held
     return {"t": t, "vol": vol, "qin": qin, "qout": qout, "verr": verr, "vrain": vrain,
@@ -863,8 +893,7 @@ def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
                  "usable")
     elif mass_pct is not None and abs(mass_pct) > 1.0:
         w.append("cumulative volume error {:.2f}% is over 1%".format(mass_pct))
-    held = float(stats.get("injected_m3") or 0.0) + float(stats.get("rain_m3") or 0.0) + float(
-        stats.get("initial_volume_m3") or 0.0)
+    held = water_budget_m3(stats)
     clip = float(stats.get("clipped_m3") or 0.0)
     if held > 0 and not math.isfinite(clip):
         w.append("the clipped-water total is not a finite number (the run diverged)")
@@ -906,6 +935,25 @@ def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
     ext = stats.get("external_unverified")
     if ext:
         w.extend(str(m) for m in ext)
+    # Boann 14.14.1: on a quadtree leaf run-on pours the leaf's one water level into its fine
+    # beds and soaks each at its own pour depth. That soaks LESS than the uniform grid only while
+    # the leaf's remaining capacity is one number; where the soil the deck gives it differs inside
+    # the leaf, or only some of its cells take run-on at all, the pour can land the water on the
+    # cells that drink fastest and the leaf soaks MORE, so peak depths come out lower than a
+    # uniform-grid run of the same deck. Say so: a quadtree run-on result is not conservative
+    # against the uniform engine by construction (losses.runon_subgrid records the count).
+    rs = stats.get("runon_subgrid")
+    if isinstance(rs, dict) and rs.get("varying_groups"):
+        w.append("run-on did not soak uniformly under {} of the {} coarse leaves it soaked "
+                 "({} fine cells): the soil the deck gives those leaves is not one soil inside "
+                 "the leaf (ga_ks, ga_psi x ga_dtheta or, on frozen ground, frozen_cap), or only "
+                 "some of their cells were dry at the start and the rest hold poured water they "
+                 "cannot soak. There the one-level-per-leaf pour can soak MORE than the uniform "
+                 "grid would, so these peak depths may be LOWER than the same deck on a uniform "
+                 "grid -- check against a uniform-grid run (solver acc or fv), or keep those "
+                 "leaves fine (lower qt_tol)".format(
+                     rs["varying_groups"], rs.get("coarse_groups"),
+                     rs.get("cells_in_varying_groups")))
     # Boann 14.13.3: a level trigger that never fired leaves the embankment uncut, so the run is
     # a no-breach run. Every engine records it in stats (ACC/ACCQ under breach_trigger, the
     # finite-volume solvers under breach); say so here, not only in a console line.
@@ -1049,9 +1097,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
             mass_csv(root + ".mass", root + "_mass.csv", v0)
             written.append(root + "_mass.csv")
     if mass_pct is None:
-        # injected_m3 already holds the rain in every engine, so rain_m3 is not added again
-        held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "start_volume_m3",
-                                                         "injected_m3"))
+        held = water_budget_m3(stats)
         if held > 0 and stats.get("mass_error_m3") is not None:
             mass_pct = 100.0 * float(stats["mass_error_m3"]) / held
     if "geojson" in want and ".max" in grids:
@@ -1079,8 +1125,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         if os.path.isfile(extra) and extra not in written:
             written.append(extra)
     now = datetime.datetime.utcnow().replace(microsecond=0)
-    held = sum(float(stats.get(k) or 0.0) for k in ("initial_volume_m3", "injected_m3",
-                                                     "rain_m3"))
+    held = water_budget_m3(stats)
     run = {
         "boann_version": stats.get("boann_version"),
         "solver": solver or stats.get("solver"),
@@ -1112,7 +1157,7 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         run["warnings"] = list(run["warnings"]) + grid_errors
     if stats.get("losses"):
         run["losses"] = dict(stats["losses"])
-        for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3"):
+        for k in ("rain_gross_m3", "loss_m3", "runon_m3", "melt_m3", "runon_subgrid"):
             if stats.get(k) is not None:
                 run["losses"][k] = stats[k]
     if stats.get("reservoir_mode"):

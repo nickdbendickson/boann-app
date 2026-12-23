@@ -31,7 +31,9 @@ Rainfall losses (1.3.0, Boann 13.8.0): losses.py on the fine grid; a leaf's shar
 the mean of its fine cells', return flow lands on the leaf over its fine cells. Run-on (1.4.0,
 Boann 14.14.0): each fine cell soaks the water standing on it at its own pour depth (h_fine spreads
 the leaf's one level over its fine beds), and the volume comes back off the one leaf level; exact
-on a fine mesh, a one-level-per-leaf sub-grid closure on coarse leaves.
+on a fine mesh, a one-level-per-leaf sub-grid closure on coarse leaves. Which way that closure
+errs depends on the ground under the leaf, so stats["runon_subgrid"] counts the leaves whose
+ground is not uniform and post_run warns that those depths may be low (Boann 14.14.1).
 
 No dry-tile skip, no restart files, no particle tracker (the deck's tracker words are ignored with
 a note). Runs on the CPU (float64, the reference; cpu32 the float32 build), Metal and OpenCL.
@@ -50,12 +52,13 @@ from . import bridge as br
 from . import culvert as cv
 from . import deckio as dio
 from . import engine_acc9 as e9
+from . import fvdeck
 from . import qtbuild
 from . import qtmesh
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC on a quadtree (local inertial, block quadtree)"
-VERSION = "1.4.0"     # 1.4.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
+VERSION = "1.4.1"     # 1.4.1 (Boann 14.14.1): reports runon_subgrid: how many coarse leaves run run-on over ground that is not uniform, where the one-level-per-leaf pour can soak MORE than the uniform grid and leave the result shallow (post_run warns); no computed result moves. 1.4.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
 
 G, H_DRY, H_VEL, H_MAX = e9.G, e9.H_DRY, e9.H_VEL, e9.H_MAX
 NODATA = e9.NODATA
@@ -67,6 +70,7 @@ def refuse(d):
     if getattr(d, "structures", None) is not None:
         raise EngineError("the .par file has a structurefile, which Boann's quadtree ACC does "
                           "not run yet. Use the uniform engine for weirs, gates and pumps.")
+    fvdeck.refuse_padaptive(d, "quadtree ACC")
 
 
 def _edge_codes(d, series_of):
@@ -816,6 +820,9 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         stats["loss_m3"] = tot["loss"]
         if lo.runon:
             stats["runon_m3"] = tot["runon"]
+            # Boann 14.14.1: whether the one-level-per-leaf run-on closure is the conservative
+            # one on this mesh and this ground (losses.runon_subgrid); post_run warns when not.
+            stats["runon_subgrid"] = lo.runon_subgrid(m.own, m.nc)
         if lo.returns:
             stats["return_m3"] = tot["ret"]
             stats["soil_store_m3"] = float(lo.store[d.valid].sum()) * dx2

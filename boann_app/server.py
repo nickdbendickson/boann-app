@@ -16,7 +16,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import basemap, checks, engine, fetch, raster, report, results, watershed
-from .study import PRESETS, Study, StudyError, breach_series, safe_name
+from .study import PRESETS, Study, StudyError, breach_series, new_study_id, safe_name
 from .version import APP_VERSION
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -62,11 +62,7 @@ class App(object):
         return out
 
     def new_study(self, name):
-        base = safe_name(name, "study").lower()
-        sid, k = base, 1
-        while os.path.exists(os.path.join(self.workspace, sid)):
-            k += 1
-            sid = "{}-{}".format(base, k)
+        sid = new_study_id(self.workspace, name)
         s = Study(os.path.join(self.workspace, sid))
         s.cfg["name"] = str(name or sid)[:120]
         s.save()
