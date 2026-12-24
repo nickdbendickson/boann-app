@@ -69,7 +69,8 @@ def solvers():
 def losses_level():
     """What this copy of Boann's losses can do: 0 none (before 11.2.0), 1 rain losses (curve
     number, Green-Ampt; 11.2.0), 2 also run-on, frozen ground, snowmelt, recovery and return flow
-    (13.3.0)."""
+    (13.3.0), 3 also run-on on the quadtree, with Boann's warning for coarse cells over mixed soil
+    (14.14.1; 14.14.0 ran it with no such warning)."""
     try:
         hydro = _hydro_dir()
     except Exception:
@@ -79,7 +80,9 @@ def losses_level():
         return 0
     with open(p, encoding="utf-8", errors="replace") as f:
         text = f.read()
-    return 2 if "def runon_capacity" in text and "def set_return" in text else 1
+    if "def runon_capacity" not in text or "def set_return" not in text:
+        return 1
+    return 3 if "def runon_subgrid" in text else 2
 
 
 def _env():

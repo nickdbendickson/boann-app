@@ -1,65 +1,47 @@
-# Four things still to do by hand
+# Three things still to do by hand
 
-The 0.7.0 app runs without these. Each one needs a person, a certificate, or a change
+Item 1 is done and stays here for its figures. The 0.7.0 app runs without the rest. Each one needs a person, a certificate, or a change
 inside Boann. Nothing in this repository holds a signing key. Do not commit a certificate,
 a `.p12`, a `.p8`, or a password.
 
 The files named below are already in the repository.
 
-## 1. Ponded water soaking in on the quadtree
-
-### What it is
+## 1. Ponded water soaking in on the quadtree (done)
 
 "Run-on" is Green-Ampt infiltration of water that is already standing on the ground, not
 only of rain as it falls. In the app it is Water, Losses, Green-Ampt, "Ponded water soaks
 in too". The case writes `runon = true`.
 
-On a uniform grid this already runs, on acc, fv, fv2, dg2 and nit. On the quadtree
-(Area and accuracy, Grid, quadtree) the acc and fv solvers refuse it. A coarse quadtree
-cell stores one water level over many fine cells, and those fine cells would each soak in
-at their own rate. Boann stops rather than pretend they are the same.
+It runs on the uniform grid (acc, fv, fv2, dg2, nit) and, from Boann 14.14.0, on the quadtree
+(acc and fv). The check in `boann_app/checks.py` stops it on the quadtree only when the Boann in
+use is older than 14.14.1. 14.14.0 ran it too, but without the warning described below.
 
-The refusal is in the vendored engine, which the app does not patch:
+### What to expect on coarse cells
 
-- `vendor/boann/boann/hydro/engine_accq.py`, `refuse` (`lo.runon`)
-- `vendor/boann/boann/hydro/engine_fvq.py`, `refuse` (`lo.runon`)
+A coarse cell stores one water level over many fine cells. Boann pours that water onto the
+lowest fine cells first, soaks each at its own depth, and takes the volume back off the one
+level. The volume check closes, but the amount that soaks in is not the uniform grid's.
 
-The app repeats that stop before the run, in `boann_app/checks.py` (the message
-"Ponded water soaking in (run-on) does not run on the quadtree").
+It can be less or more, at every tolerance the app offers. Ponded water soaked in on two small
+valleys (600 x 960 m, 4 m cells, Screen setting, soil at 20% wetness, Boann 14.15.1), in m3:
 
-### How to run it today
+| Study | Solver | Uniform | 10 cm | 25 cm | 50 cm |
+|---|---|---|---|---|---|
+| Rain, 40 mm/h for half an hour, silt loam | acc | 695 | 695 | 594 | 469 |
+| Rain, the same | fv | 635 | 635 | 583 | 513 |
+| Dam breach, 60 m3/s peak, sand, flatter valley | acc | 16497 | 17283 | 18230 | 18230 |
+| Dam breach, the same | fv | 14424 | 15132 | 15235 | 15000 |
 
-Use the uniform grid. That is the run Boann will accept.
+In the breach runs some cells peaked more than 5 cm lower than on the uniform grid and others
+more than 5 cm higher (68 and 93 of 36,000 cells on acc at 25 cm). Part of that is the coarser
+flow, not the run-on. These are two examples, not bounds: when the depths matter, compare with
+a uniform-grid run.
 
-1. Open the study. On Area and accuracy, set Grid to uniform.
-2. On Water, turn Losses on. Method: Green-Ampt. Pick a soil texture and a starting wetness.
-3. Tick "Ponded water soaks in too".
-4. Check, then Run.
-
-The same study on the quadtree is stopped by the check, with the red item above. Turning
-run-on off lets the quadtree run; rain losses, frozen ground, snowmelt and return flow
-still run on quadtree acc and fv.
-
-From a case file the same split is:
-
-```
-boann run model/case.toml
-```
-
-with `[mesh] kind = "uniform"` when `[losses]` has `runon = true`. The quadtree engines
-print the refusal and exit if both are set.
-
-### What is needed to allow it on the quadtree
-
-A change in the Boann repository, then a new vendored copy (`python tools/vendor_boann.py`
-and `BOANN.lock`). The app check can be dropped only after `engine_accq.refuse` and
-`engine_fvq.refuse` no longer raise on `runon`.
-
-The engine work is to soak each fine cell under a coarse leaf at that fine cell's own
-depth and soil, then put the volume lost back onto the one coarse level. Until that
-exists, do not remove the stop in `checks.py`: the run would fail inside Boann anyway.
-
-No extra file is required from this repository. The two `refuse` functions are the spec.
+Boann has its own warning, in the run log and the report, for coarse cells whose soil differs
+inside the cell or that were only partly dry at the start. The app writes one soil and a dry
+start, so its studies do not set that warning off: none of the runs above did. No warning from
+Boann does not mean the quadtree and the uniform grid agree. The app's own check says so
+before the run.
 
 ## 2. DG2 sign-off
 

@@ -445,16 +445,50 @@ class StudyTests(unittest.TestCase):
                       "losses": {"method": "none", "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
             self.assertFalse(any("nothing puts water" in t for t in checks.blocking(f)), f)
-            # quadtree acc/fv run losses; run-on is still refused
+            # quadtree acc/fv run losses; run-on there needs Boann 14.14.1 (level 3)
             s.update({"mesh": "quadtree"})
             f, _ = checks.run_checks(s)
             self.assertFalse(checks.blocking(f), f)
             s.update({"losses": {"method": "greenampt", "runon": True,
                                  "melt": [[0, 5], [10, 5]], "swe": 30}})
             f, _ = checks.run_checks(s)
-            self.assertTrue(any("run-on" in t for t in checks.blocking(f)), f)
+            self.assertTrue(any("14.14.1" in t for t in checks.blocking(f)), f)
+            engine.losses_level = lambda: 3
+            f, _ = checks.run_checks(s)
+            self.assertFalse(checks.blocking(f), f)
+            self.assertTrue(any(lv == "warn" and "coarse cells" in t for lv, t in f), f)
+            s.update({"mesh": "uniform"})
+            f, _ = checks.run_checks(s)
+            self.assertFalse(any("coarse cells" in t for _lv, t in f), f)
         finally:
             engine.losses_level = old
+
+    def test_losses_level_reads_the_engine(self):
+        """What losses_level reads out of each generation of Boann's losses.py; the copy the app
+        ships runs run-on on the quadtree."""
+        old = os.environ.get("BOANN_HOME")
+        root = os.path.join(self.tmp, "engine")
+        hydro = os.path.join(root, "boann", "hydro")
+        os.makedirs(hydro)
+        open(os.path.join(hydro, "cli.py"), "w").close()
+        try:
+            os.environ["BOANN_HOME"] = root
+            self.assertEqual(engine.losses_level(), 0)
+            text = ""
+            for add, level in (("def scs(): pass\n", 1),
+                               ("def runon_capacity(): pass\ndef set_return(): pass\n", 2),
+                               ("def runon_subgrid(): pass\n", 3)):
+                text += add
+                with open(os.path.join(hydro, "losses.py"), "w") as f:
+                    f.write(text)
+                self.assertEqual(engine.losses_level(), level, text)
+            os.environ["BOANN_HOME"] = engine.VENDOR
+            self.assertEqual(engine.losses_level(), 3)
+        finally:
+            if old is None:
+                os.environ.pop("BOANN_HOME", None)
+            else:
+                os.environ["BOANN_HOME"] = old
 
     def test_rain_depth(self):
         self.assertAlmostEqual(rain_depth_m([[0, 50], [1, 50], [1.01, 0]], 2), 0.05025)
@@ -539,8 +573,9 @@ class StudyTests(unittest.TestCase):
             "subfv", rain=rain, inflows=[], losses=losses)))
         self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=losses))
         self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=losses))
-        self.assertTrue(any("run-on" in t for t in stops(
-            "acc", mesh="quadtree", rain=rain, inflows=[], losses=runon)))
+        if engine.losses_level() >= 3:             # BOANN_HOME may name an older Boann
+            self.assertFalse(stops("acc", mesh="quadtree", rain=rain, inflows=[], losses=runon))
+            self.assertFalse(stops("fv", mesh="quadtree", rain=rain, inflows=[], losses=runon))
         self.assertFalse(stops("fv2", rain=rain, inflows=[], losses=runon))
         road = {"name": "rd", "kind": "road", "pts": [[x0 + 200, y0 - 30], [x0 + 200, y0 + 30]],
                 "culvert": "missing"}
@@ -1055,6 +1090,41 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(s.model, "results",
                                                         "run_infiltrated_depth.tif")))
             self.assertTrue(report.build(s).startswith(b"%PDF"))
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(engine.losses_level() >= 3, "this Boann has no quadtree run-on")
+    def test_runon_runs_on_the_quadtree(self):
+        """Ponded water soaking in on both quadtree solvers, on a mesh whose coarse cells really
+        soaked some up: the run finishes, reports the soaked volume and its volume check closes."""
+        tmp = tempfile.mkdtemp()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = tmp
+        try:
+            dem, _src = valley(tmp)
+            for solver in ("acc", "fv"):
+                s = Study(os.path.join(tmp, solver))
+                s.update({"dem": dem, "hours": 0.75, "preset": "screen", "solver": solver,
+                          "mesh": "quadtree", "mesh_tol": 0.5, "inflows": [],
+                          "rain": [[0, 40], [0.5, 40], [0.51, 0]],
+                          "losses": {"method": "greenampt", "texture": "silt loam",
+                                     "saturation": 0.2, "runon": True}})
+                f, summary = checks.run_checks(s)
+                self.assertFalse(checks.blocking(f), f)
+                run = engine.Run(s.write_model(), s.engine_solver, summary["cells"])
+                t0 = time.time()
+                while run.state in ("starting", "running") and time.time() - t0 < 300:
+                    time.sleep(0.2)
+                st = run.status()
+                self.assertEqual(st["state"], "done", (solver, st["log"]))
+                rec = results.record(s)
+                self.assertEqual(rec["solver"], s.engine_solver)
+                lo = rec["losses"]
+                self.assertGreater(lo["runon_subgrid"]["coarse_groups"], 0, solver)
+                self.assertGreater(lo["runon_m3"], 0.0, solver)
+                self.assertLess(abs(rec["mass_balance"]["error_m3"]), 1e-3 * lo["rain_gross_m3"])
         finally:
             if old is not None:
                 os.environ["HOME"] = old

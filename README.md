@@ -62,8 +62,8 @@ GPU (Metal).
    the cell size where the ground under them varies less than 10, 25 or 50 cm, while channels,
    breaklines, inflows, culverts and gauges keep the finest cell. The quadtree runs acc (as
    `accq`) and fv (as `fvq`, bridges included), and the results come back on the finest grid.
-   Losses run on it too, except ponded water soaking in. Weirs, roads, gates and pumps need
-   the uniform grid.
+   Losses run on it too; ponded water soaking in is approximate on the bigger cells (the checks
+   say so). Weirs, roads, gates and pumps need the uniform grid.
    *Preview grid* runs `boann mesh` and colours the bigger cells on the map with the cell count.
    *Edit cells on the map* cycles a tile through the finest size, 2x, 4x and 8x. Preview grid
    rebuilds from the ground and clears that edit. Boann still refines inflows, channels, gauges
@@ -80,8 +80,8 @@ GPU (Metal).
    starts from typical values and every value can be changed.
 3. **Water**: a dam breach (peak flow, time to peak, duration → a hydrograph), any flow
    hydrograph (hour, m3/s), and/or rain over the whole area (a total over hours, or a series).
-   **Losses** (off by default; acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv
-   except ponded water soaking in; not subfv): the ground soaks up part of
+   **Losses** (off by default; acc, fv, fv2, dg2 and nit, and on the quadtree for acc and fv;
+   not subfv): the ground soaks up part of
    the rain by curve number (one value, or from NLCD land cover and a soil group) or Green-Ampt
    (soil texture and starting wetness). Also: ponded water soaking in (Green-Ampt), frozen
    ground, snowmelt (a melt series and the snow water on the ground), soil recovery after a dry
@@ -183,9 +183,9 @@ All of the app's own code was written for this app. It has no third-party JavaSc
 Python dependency except numpy (pyproj optional), so the app's code carries no GPL code. The
 Boann copy in `vendor/boann` is a different matter. Up to Boann 11 its DG2 solver used a
 reconstruction that had to be rewritten clean-room; Boann 12.0.0 did that rewrite, so the DG2
-in the copy checked at 13.1.0 is the clean-room one. This copy is now Boann 14.11.3; its DG2 has
-had more work since (rain, structures, culverts, bridges, breaklines) that has not been through
-that check. Public builds still leave DG2 out (below) until that is signed off, and do not
+in the copy checked at 13.1.0 is the clean-room one. This copy is now Boann 14.15.1; its DG2 has
+had more work since (rain, structures, culverts, bridges, breaklines, p-adaptivity) that has not
+been through that check. Public builds still leave DG2 out (below) until that is signed off, and do not
 publish the bundles under an open licence before then.
 
 **Public builds leave DG2 out.** `build_bundle.py --no-dg2` and `build_qgis_plugin.py --no-dg2`
@@ -260,9 +260,6 @@ them all in one zip, tests it in a headless QGIS, and leaves the zip as the run'
 
 How to run each of these, and what it needs, is in [docs/remaining-signoff.md](docs/remaining-signoff.md).
 
-- Ponded water soaking in (run-on) on the quadtree. Boann's quadtree acc and fv solvers still
-  refuse it: a coarse cell holds one water level, so the app stops that combination. Use the
-  uniform grid for run-on.
 - A signed Windows installer. The Windows bundle is unsigned, and SmartScreen asks once.
 - A sign-off of the DG2 work since the clean-room check at Boann 13.1.0. Public builds leave
   DG2 out until then. Mac signing needs the six `MACOS_*` Actions secrets listed above.

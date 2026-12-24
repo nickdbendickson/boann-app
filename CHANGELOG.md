@@ -2,6 +2,12 @@
 
 ## 0.7.0
 
+- Ponded water soaking in (run-on) now runs on the quadtree acc and fv solvers. The check that
+  stopped it now stops it only for a Boann older than 14.14.1 (one named by `BOANN_HOME`, say).
+  With the shipped Boann it warns instead: a coarse cell holds one water level, so more or less
+  water can soak in than on the uniform grid. `docs/remaining-signoff.md` item 1 has the figures.
+- Boann 14.15.1 (boann repo 1fb3c5c), was 14.11.3. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`.
 - NIT writes a fine DEM and a sub-grid factor, the same way sub-grid FV does, so the solver
   cells are the cell size asked for. Boann's own default of 4 is no longer left to coarsen
   the grid a second time. The factor is 1 to 16 (sub-grid FV stays 1 to 8).
@@ -28,8 +34,7 @@
   keeps a rain series authored in the app whole (boxes greyed out, "Replace with the boxes" to
   drop it) instead of rewriting it as a flat block or dropping a zero-start storm; Find
   watershed refuses a DEM in degrees instead of reporting an area measured at 1 m per degree.
-- `docs/remaining-signoff.md`: run-on on the quadtree, the DG2 sign-off, Mac signing, and a
-  signed Windows installer. What each one is, how to run what works today, and what a person
+- `docs/remaining-signoff.md`: the DG2 sign-off, Mac signing, and a signed Windows installer. What each one is, how to run what works today, and what a person
   still has to provide. No certificates are in the repository.
 
 - BOANN.lock re-pinned to boann 334e553: the boann repo's history was rewritten
