@@ -263,6 +263,18 @@ def compact_deck(folder, ny=60, nx=90, dx=20.0, peak_cms=400.0, sim_s=3 * 3600.0
     return _inflow_deck(folder, z, dx, (ny // 2, nx // 2), peak_cms, sim_s, "", 0.05, extra)
 
 
+def slot_channel_deck(folder, ny=160, nx=60, dx=10.0, width=5, col=28, peak_cms=60.0,
+                      sim_s=2700.0, extra=()):
+    """A straight channel `width` cells wide running south between 30 m banks, the inflow at its
+    head and a FREE south edge. The flood is only a few cells wide and the grid is longer than the
+    run window's margin, so the water reaches the far end only if the kernels report every wet
+    cell. With the defaults (columns 26 to 30) no wet cell sits on a multiple of 8 columns."""
+    yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
+    z = 100.0 + 0.01 * (ny - yy) * dx
+    z[np.abs(xx - col) > width // 2] += 30.0
+    return _inflow_deck(folder, z, dx, (3, col), peak_cms, sim_s, "S", 0.03, extra)
+
+
 def read_asc(path):
     with open(path) as f:
         for _ in range(6):            # the header

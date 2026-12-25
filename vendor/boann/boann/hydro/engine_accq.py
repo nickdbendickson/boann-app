@@ -51,6 +51,7 @@ from . import breakline as bl
 from . import bridge as br
 from . import culvert as cv
 from . import deckio as dio
+from . import precision as pr
 from . import engine_acc9 as e9
 from . import fvdeck
 from . import qtbuild
@@ -275,8 +276,13 @@ class Engine:
         nty, ntx = qtmesh.tiles_of(d.ny, d.nx, tile)
         self.nt = nty * ntx
         self.loss = d.losses is not None and rain != 0
+        self.level_rows = e9.LevelRows(series, np.concatenate([
+            np.asarray(sers)[np.asarray(kinds) == ab.LEVEL] for kinds, sers in codes.values()]
+            + [s_ser[s_kind == ab.PLEVEL]]),
+            d.dt_max)
         lay = ab.accq_layout(nc, nf, m.cface.size, len(s_cell), len(series), real,
-                             n_cblock=cblock.size + bblock.size, nt=self.nt, loss=self.loss)
+                             n_cblock=cblock.size + bblock.size + self.level_rows.size, nt=self.nt,
+                             loss=self.loss)
         a = self.a = backend.allocate(lay)
         a["z"][:] = m.z
         a["nm"][:nc] = m.n
@@ -352,6 +358,9 @@ class Engine:
         self.bbase = 2 * len(series) + cblock.size
         if self.n_bface:
             a["ser_ab"][self.bbase:self.bbase + bblock.size] = bblock
+        self.lbase = self.bbase + bblock.size
+        if self.level_rows.size:
+            self.level_rows.pack(a["ser_ab"][self.lbase:self.lbase + self.level_rows.size])
         a["ust"][ab.U_NSTEP] = 2
         p = self.p = backend.params()
         p.nx, p.ny = d.nx, d.ny
@@ -363,6 +372,7 @@ class Engine:
         p.fric2d = 1 if d.fric2d else 0
         p.rain = rain
         p.loss = 1 if self.loss else 0
+        p.lbase, p.lrow = self.lbase, self.level_rows.lrow
         p.dx, p.dt_max, p.alpha, p.g = d.dx, d.dt_max, d.alpha, G
         p.h_dry, p.h_vel, p.h_max, p.theta = H_DRY, H_VEL, H_MAX, d.theta
         p.arr_depth = d.arr_depth
@@ -464,7 +474,7 @@ class Engine:
         """sum of the leaf depths spread over their fine cells, times a fine cell's area (on a
         mesh of fine cells only: the uniform engine's sum, in its order)"""
         return float(np.sum(self.mesh.to_fine(self.h_leaf()), dtype=np.float64)) * \
-            self.d.dx * self.d.dx
+            (self.d.dx * self.d.dx)
 
     def wet_area(self):
         return float(np.count_nonzero(self.mesh.to_fine(self.h_leaf()) > H_DRY)) * \
@@ -546,27 +556,23 @@ class Engine:
         self.bk.run_batch(p, 1)
         p.mode = 0
 
-    def set_series(self, t0, t1):
-        ab_ = self.bk.arrays["ser_ab"]
-        span = t1 - t0
-        for k, s in enumerate(self.series):
-            a = s.at(t0)
-            b = (s.at(t1) - a) / span if (s.series is not None and span > 0.0) else 0.0
-            ab_[2 * k] = a
-            ab_[2 * k + 1] = b
+    set_series, held_step, run_steps = (e9.Engine.set_series, e9.Engine.held_step,
+                                        e9.Engine.run_steps)
 
     def batch(self, t0, t_end, t_soft, nsteps):
         if not self.chunked:
             return e9.Engine.batch(self, t0, t_end, t_soft, nsteps)
-        if self.k_left <= 0:
+        if self.k_left <= 0 and float(self.bk.arrays["st"][ab.S_PART]) <= 0.0:
             self.redraw()
-        out = e9.Engine.batch(self, t0, t_end, t_soft, min(nsteps, self.k_left))
+        # past the chunk's end: the rest of the full step in hand first (15.0.0), step by step; its
+        # faces keep their discharges, so water goes no further than the chunk allowed for
+        out = e9.Engine.batch(self, t0, t_end, t_soft, max(1, min(nsteps, self.k_left)))
         self.k_left -= out[2]["steps"]
         return out
 
 
 def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", levels=None,
-            tile=None):
+            tile=None, precision=None):
     """Run a deck with the quadtree ACC; returns the stats dict. backend: auto, cpu (float64),
     cpu32, metal, opencl. levels / tile: a tile level map in place of the deck's (tests)."""
     def say(msg):
@@ -575,6 +581,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
     d = e9.Deck(par_path)
     dio.enforce_si(d.par, d.wd)                          # SI gate: not CLI-only (L1)
     refuse(d)
+    fvdeck.refuse_restart(d, "quadtree ACC", "accq", say)
     e9.roughness.refuse(d, "Boann quadtree ACC (accq)")
     for n in d.notes:
         say(n)
@@ -582,7 +589,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
         if w in d.par:
             say("'{}' is not run on the quadtree ACC yet (ignored).".format(w))
     try:
-        bk = ab.make(backend, log=say, quadtree=True)
+        bk = ab.make(backend, log=say, quadtree=True, prec=pr.wanted(precision, d.par))
     except Exception as e:  # noqa: BLE001 - backend errors carry their own message
         raise EngineError(str(e))
     try:
@@ -605,18 +612,18 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     dx2 = d.dx * d.dx
     nvalid = int(d.valid.sum())
     snaps = d.snapshot_times()
-    ev = [bc9.event_times(d.bounds, d.rain, d.breach, d.sim_time), snaps, [d.sim_time]]
+    ev = dict(series=bc9.event_times(d.bounds, d.rain), snaps=snaps,
+              bed=d.breach.update_times(d.sim_time) if d.breach is not None else ())
     lo = d.losses
     if lo is not None:
-        ev.append(lo.times(d.sim_time))       # the factors change only at these times
+        ev["losses"] = lo.times(d.sim_time)       # the factors change only at these times
         say("losses: {} (factors every {:g} s, each coarse cell the mean of its fine cells'{}{})"
             .format(lo.method, lo.lossint, "; frozen " + lo.frozen if lo.frozen else "",
                     "; snowmelt" if lo.melt is not None else "")
             + ("; return flow" if lo.returns else ""))
-    events = np.unique(np.concatenate([np.asarray(e, np.float64) for e in ev]))
-    events = events[(events > 0.0) & (events <= d.sim_time)]
-    snap_k = {round(float(t), 9): int(round(t / d.saveint)) for t in snaps}
-    bed_times = set(np.round(d.breach.update_times(d.sim_time), 9)) if d.breach else set()
+    events, on = e9.event_clock(ev, d.sim_time)
+    bed_times = set(on["bed"])
+    snap_k = {t: k + 1 for k, t in enumerate(on["snaps"])}
     pool = QtPoolLog(d.breach.pool_mask, m, d.dx) if (d.breach is not None and
                                                       d.breach.pool_mask.any()) else None
 
@@ -700,9 +707,9 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
             f = lo.plan(t, t_next)
             sumf = eng.set_rain_factor(f) if eng.loss else float(np.sum(f[d.valid]))
             loss_plan.update(t_next=t_next, sumf=sumf)
-        smax = float(bk.arrays["st"][ab.S_SMAX])
         stop = min(t_end, next_mass) if next_mass > t else t_end
-        est = (stop - t) / min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 1.0
+        step = eng.held_step()
+        est = (stop - t) / step if step > 0.0 else 1.0
         nst = int(min(BATCH_STEPS, math.ceil(est) + 2))
         if not eng.busy():
             t_new, landed, bt = t_end, True, dict(vin=0.0, vout=0.0, clip=0.0, rain=0.0,
@@ -727,11 +734,10 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
             lastdt, qin, qout = bt["lastdt"], bt["qin"], bt["qout"]
         t = t_new
         if landed:
-            key = round(t, 9)
-            if d.breach is not None and key in bed_times:
+            if d.breach is not None and t in bed_times:
                 apply_bed(t)
-            if key in snap_k and not d.depthoff:
-                dio._write_asc(e9._wd_name(root, snap_k[key]),
+            if t in snap_k and not d.depthoff:
+                dio._write_asc(e9._wd_name(root, snap_k[t]),
                                np.where(d.valid, eng.h_fine(), NODATA), d.xll, d.yll, d.dx)
         while t >= next_mass - 1e-9 * max(1.0, next_mass):
             write_row(t, qin, qout, lastdt)
@@ -803,6 +809,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     v_end = eng.volume()
     stats = {
         "engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+        "precision": pr.name(bk.real),
         "scheme": "accq", "cells": d.ny * d.nx, "leaf_cells": nc, "steps": tot["steps"],
         "sim_time_s": d.sim_time, "wall_s": round(time.time() - t_wall, 3), "cfl": d.alpha,
         "theta": d.theta, "initial_volume_m3": v_start, "final_volume_m3": v_end,
@@ -812,6 +819,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         - tot["ret"] + tot["runon"],
         "quadtree": dict(m.stats(), block_map=blocks, **eng.mesh_notes),
         "dry_skip": eng.skip_stats(),
+        "outflow_rounding_m3": e9.outflow_rounding(d, bk.kind, d.sim_time, bk.real),
     }
     if lo is not None:
         dio._write_asc(root + ".infil", np.where(d.valid, lo.lost, NODATA), d.xll, d.yll, d.dx,
@@ -825,7 +833,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
             stats["runon_subgrid"] = lo.runon_subgrid(m.own, m.nc)
         if lo.returns:
             stats["return_m3"] = tot["ret"]
-            stats["soil_store_m3"] = float(lo.store[d.valid].sum()) * dx2
+            stats["soil_store_m3"] = float(lo.stored()[d.valid].sum()) * dx2
         if lo.melt is not None:
             stats["melt_m3"] = tot["melt"]
             if lo.has_swe():

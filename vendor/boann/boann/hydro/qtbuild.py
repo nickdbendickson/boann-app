@@ -349,6 +349,7 @@ def case_crs(d):
 def mesh_command(par_path, log=print):
     """`boann mesh`: build the deck's quadtree, write its block map and say what it holds"""
     from .fvdeck import Deck
+    from . import deckwords
     d = Deck(par_path)
     d.boann_par_path = os.path.abspath(par_path)
     tile, lv, notes = levels_for_deck(d)
@@ -361,6 +362,8 @@ def mesh_command(par_path, log=print):
     if bw:
         st["breakline_warnings"] = bw
     if log:
+        for w in deckwords.unread(d.par):
+            log("warning: " + w)
         log("Quadtree: {:,} cells for {:,} fine cells ({}x fewer), {:,} faces".format(
             st["leaf_cells"], st["fine_cells"], st["reduction"], st["faces"]))
         log("  cells by side: " + ", ".join("{:g} m: {:,}".format(s * d.dx, n)

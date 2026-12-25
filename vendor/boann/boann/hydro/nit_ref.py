@@ -84,6 +84,21 @@ def series_at(series, t):
     return float(np.interp(t, ts, vs))
 
 
+def series_hat(series, c, w):
+    """The series' mean under a hat centred on c, w either side: each straight piece by Simpson, exactly."""
+    ts = np.asarray(series[0], np.float64)
+    p = np.unique(np.concatenate([[c - w, c, c + w], ts[(ts > c - w) & (ts < c + w)]]))
+    total = 0.0
+    for a, b in zip(p[:-1], p[1:]):
+        # the piece's line from two points inside it: a sudden step may stand at either end
+        x = a + (b - a) * np.array([0.25, 0.75])
+        v = [series_at(series, t) for t in x]
+        t = np.array([a, 0.5 * (a + b), b])
+        f = (1.0 - np.abs(t - c) / w) / w * (v[0] + (v[1] - v[0]) * (t - x[0]) / (x[1] - x[0]))
+        total += (b - a) / 6.0 * (f[0] + 4.0 * f[1] + f[2])
+    return total
+
+
 def next_knot(series, t, eps=1e-9):
     """The first knot after t, or None."""
     ts = np.asarray(series[0], np.float64)
@@ -337,8 +352,13 @@ class Model:
                 dt = k - t0
         return dt
 
-    def step(self, dt):
-        """One step of the spec's order ("One step, in order", items 2-10). dt is already cut."""
+    def step(self, dt, full=None, share=1.0, rest=False, part=0.0):
+        """One step of the spec's order ("One step, in order", items 2-10). dt is already cut.
+        15.0.0 (kernels_nit.metal nit_step): the faces are updated over full (default: dt) and the
+        volumes over dt; rest: the volumes move on with the discharges of the full step before, its
+        faces stand; share < 1: the state's discharges go only that share of the way to them; part: the
+        time of the full step still to go. Where events split the full step a level edge's faces see
+        the level's mean about its middle (series_hat), and a point level's cell goes straight to it."""
         t, ny, nx = self.t, self.ny, self.nx
         dx = t.dx
         tm = self.time + 0.5 * dt
@@ -347,28 +367,37 @@ class Model:
         levels = self.elev.copy()
         hv = self.ekind == HVAR
         if hv.any():
-            levels[hv] = [samp[k] for k in self.eser[hv]]
+            levels[hv] = [series_hat(self.series[k], tm + 0.5 * part, dt + part) if part > 0.0
+                          else samp[k] for k in self.eser[hv]]
+        if not rest:
+            self.full_from = self.time
         eta, ok = self.eta, self.ok
         # 3. inner faces from the old state (Jacobi)
+        full = dt if full is None else full
+        q0x, q0y = self.qx, self.qy
         qx = np.zeros_like(self.qx)
         qy = np.zeros_like(self.qy)
-        if nx > 1:
+        if nx > 1 and not rest:
             hk, _top = self._inner_x(eta)
             S = (eta[:, 1:] - eta[:, :-1]) / dx
             nf = 0.5 * (self.n[:, :-1] + self.n[:, 1:])
-            q = self._q(self.qx[:, 1:-1], hk, S, nf, dt, self.qx[:, :-2], self.qx[:, 2:])
+            q = self._q(self.qx[:, 1:-1], hk, S, nf, full, self.qx[:, :-2], self.qx[:, 2:])
             qx[:, 1:-1] = np.where(ok[:, :-1] & ok[:, 1:], q, 0.0)
-        if ny > 1:
+        if ny > 1 and not rest:
             hk, _top = self._inner_y(eta)
             S = (eta[1:, :] - eta[:-1, :]) / dx
             nf = 0.5 * (self.n[:-1, :] + self.n[1:, :])
-            q = self._q(self.qy[1:-1, :], hk, S, nf, dt, self.qy[:-2, :], self.qy[2:, :])
+            q = self._q(self.qy[1:-1, :], hk, S, nf, full, self.qy[:-2, :], self.qy[2:, :])
             qy[1:-1, :] = np.where(ok[:-1, :] & ok[1:, :], q, 0.0)
         # 4. open edge faces
-        qx[:, 0] = self._edge_faces(eta, self.qx[:, 0], "W", dt, levels)
-        qx[:, nx] = self._edge_faces(eta, self.qx[:, nx], "E", dt, levels)
-        qy[0, :] = self._edge_faces(eta, self.qy[0, :], "N", dt, levels)
-        qy[ny, :] = self._edge_faces(eta, self.qy[ny, :], "S", dt, levels)
+        if rest:
+            qx, qy = self.raw[0].copy(), self.raw[1].copy()
+        else:
+            qx[:, 0] = self._edge_faces(eta, self.qx[:, 0], "W", full, levels)
+            qx[:, nx] = self._edge_faces(eta, self.qx[:, nx], "E", full, levels)
+            qy[0, :] = self._edge_faces(eta, self.qy[0, :], "N", full, levels)
+            qy[ny, :] = self._edge_faces(eta, self.qy[ny, :], "S", full, levels)
+        self.raw = (qx.copy(), qy.copy())
         # 5. positivity limiter: available water = held + this step's point inflow and rain
         avail = np.where(ok, self.V, 0.0)
         src = np.zeros((ny, nx))
@@ -423,15 +452,25 @@ class Model:
         for (j, i, kind, si, v) in self.points:
             if kind == "QVAR":
                 continue
-            lev = samp[si] if kind == "HVAR" else v
+            lev = v
+            if kind == "HVAR":
+                lev = samp[si]
+                if rest or part > 0.0:
+                    w = self.time + dt + part - self.full_from
+                    lev = series_hat(self.series[si], self.full_from + 0.5 * w, w)
             vt = float(np.cumsum(np.maximum(max(lev, t.zbed[j, i]) - t.s[j, i], 0.0))[-1]
                        * t.asub)
+            if part > 0.0:
+                vt = self.V[j, i] + (vt - self.V[j, i]) * (dt / (dt + part))
             self.vol_in += vt - V[j, i]
             V[j, i] = vt
         # a cell whose volume did not change keeps its level bit for bit (so a lake at rest stays
         # exactly at rest: re-inverting an unchanged volume can move eta by one rounding)
         self.eta = np.where(ok, np.where(V != self.V, t.invert(V), self.eta), t.zbed)
         self.V = V
+        if share < 1.0:
+            qx = np.where(self.raw[0] != 0.0, q0x + share * (qx - q0x), qx)
+            qy = np.where(self.raw[1] != 0.0, q0y + share * (qy - q0y), qy)
         self.qx, self.qy = qx, qy
         self.time += dt
 

@@ -678,6 +678,16 @@ def relax(old, new, w=0.5):
     return new[0], mix
 
 
+def passes(par_path):
+    """The most passes `boann run` makes of this deck: 1 but for a pool with tailwater "grid"."""
+    from .deckio import read_par
+    rf = read_par(par_path).get("reservoirfile")
+    if not rf or rf is True:
+        return 1
+    res = load(os.path.join(os.path.dirname(os.path.abspath(par_path)), rf))
+    return res.passes if res.tail_grid else 1
+
+
 def prepare(par_path, sim_time=None, log=None, tw_series=None, table_now=True):
     """When the .par has reservoirfile: route the pool, write <stem>.reservoir.bci / .bdy / .par
     beside it (the deck's own lines, its bcifile / bdyfile swapped) and the routed table, and
@@ -780,7 +790,7 @@ def prepare(par_path, sim_time=None, log=None, tw_series=None, table_now=True):
                     f.write("{},{!r},{!r}\n".format(name.replace(",", " "), x, y))
             f.write("{},{!r},{!r}\n".format(TW_NAME, *res.tail_point))
         swap["pointfile"] = pts_out
-    with open(par_path, encoding="utf-8") as g, open(par_out, "w", encoding="utf-8") as f:
+    with open(par_path, encoding="utf-8-sig") as g, open(par_out, "w", encoding="utf-8") as f:
         for line in g:
             body = line.split("#", 1)[0].strip()
             k = body.split(None, 1)[0].lower() if body else ""

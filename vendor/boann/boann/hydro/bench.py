@@ -29,6 +29,7 @@ import time
 import numpy as np
 
 from . import backends as be
+from . import precision as pr
 from . import cli
 from . import score
 
@@ -40,18 +41,19 @@ SIZES = {"small": dict(ny=300, nx=500, dx=10.0, peak_cms=800.0, sim_s=7200.0),
 CASES = ("valley", "diagonal", "compact")
 
 
-def _spec(solver):
+def _spec(solver, precision="auto"):
     """The kernel Spec whose CPU library the solver runs on."""
     if solver == "subfv":
         from . import subfv_backend
-        return subfv_backend.SUBFV_SPEC
+        return be.double_spec(subfv_backend.SUBFV_SPEC) if precision == "double" else subfv_backend.SUBFV_SPEC
     if solver in ("nit", "subli"):
         from . import nit_backend
-        return nit_backend.NIT_SPEC
+        return nit_backend.NIT_SPEC_F32 if precision == "single" else nit_backend.NIT_SPEC
     if solver in ("acc", "acc9"):
         from . import acc9_backend
-        return acc9_backend.ACC9_SPEC
-    return {"fv": be.FV_SPEC, "fv2": be.FV2_SPEC, "dg2": be.DG2_SPEC}[solver]
+        return acc9_backend.ACC9_GPU_SPEC if precision == "single" else acc9_backend.ACC9_SPEC
+    spec = {"fv": be.FV_SPEC, "fv2": be.FV2_SPEC, "dg2": be.DG2_SPEC}[solver]
+    return be.double_spec(spec) if precision == "double" else spec
 
 
 def _deck(folder, size, case="valley"):
@@ -102,6 +104,8 @@ def main(argv=None):
     ap.add_argument("--case", choices=CASES, default="valley",
                     help="valley (default), diagonal (mostly dry window) or compact (mostly wet)")
     ap.add_argument("--solver", default="acc", help="acc (default), fv, fv2, dg2 or subfv")
+    ap.add_argument("--precision", default=None, type=str.lower, choices=("auto", "single", "double"),
+                    help="as for boann run")
     ap.add_argument("--profile", action="store_true",
                     help="print and save where each Boann run's time went (no result changes)")
     ap.add_argument("--ref-exe", default=None,
@@ -118,14 +122,18 @@ def main(argv=None):
     try:
         solver = cli.solver_key(args.solver)
         mod = cli.solver_module(solver)
-    except cli.CliError as e:
+        precision = pr.wanted(args.precision)
+    except (cli.CliError, ValueError) as e:
         ap.error(str(e))
     info = {"size": args.size, "case": args.case, "solver": solver,
             "boann": cli.BOANN_VERSION, "cells": s["ny"] * s["nx"], "cell_m": s["dx"],
+            "precision": precision,
             "sim_h": s["sim_s"] / 3600.0, "machine": platform.machine(),
             "system": platform.platform(), "python": sys.version.split()[0],
             "engine": mod.VERSION, "runs": {}}
     ok, why = be.metal_available()
+    if ok and precision == "double":
+        ok, why = False, be.NO_METAL_DOUBLE
     info["metal"] = why
     print("GPU flood engine speed test: {} {} ({:,} cells of {:g} m, {:g} h of flood), solver {}"
           .format(args.size, args.case, info["cells"], s["dx"], info["sim_h"], solver))
@@ -136,7 +144,7 @@ def main(argv=None):
         runs.append("metal")
     # Boann 6.8.1: a prebuilt library counts as well as a compiler (a Windows install has the
     # first and not the second)
-    if not args.no_cpu and (args.size != "large" or args.cpu) and be.cpu_available(_spec(solver)):
+    if not args.no_cpu and (args.size != "large" or args.cpu) and be.cpu_available(_spec(solver, precision)):
         runs.append("cpu")
     ref_exe = args.ref_exe
     if ref_exe and solver == "acc":
@@ -158,7 +166,8 @@ def main(argv=None):
                                       "threads": args.ref_threads or os.cpu_count(),
                                       "exit": r.returncode}
             else:
-                st = cli.run(par, solver=solver, backend=name, quiet=True, profile=args.profile)
+                st = cli.run(par, solver=solver, backend=name, quiet=True, profile=args.profile,
+                             precision=args.precision)
                 wall = time.time() - t0
                 info["runs"][name] = {"wall_s": round(wall, 2), "device": st["device"],
                                       "steps": st["steps"],

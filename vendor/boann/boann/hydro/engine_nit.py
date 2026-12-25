@@ -52,6 +52,8 @@ import time
 import numpy as np
 
 from . import deckio as dio
+from . import precision as pr
+from . import deckwords
 from . import nit_tables as ntab
 from . import nit_ref as nref
 from . import nit_terrain as nterr
@@ -106,6 +108,7 @@ class Deck:
         self.par_path = os.path.abspath(par_path)
         wd = os.path.dirname(self.par_path)
         par = self.par = dio.read_par(par_path)
+        deckwords.check(par)                    # a misspelt or valueless word stops first (14.16.0)
         notes = self.notes = []
 
         def path(key):
@@ -504,7 +507,8 @@ class Model:
         a = self.a = bk.allocate(nb.layout(nyc, nxc, r, len(points) + n_cp, len(d.series),
                                            n_values + cblock.size + bblock.size + sblock.size,
                                            real=real,
-                                           loss=self.loss, nlev=d.conv_levels))
+                                           loss=self.loss, nlev=d.conv_levels,
+                                           rain=d.rain_index is not None))
         a["s"][:] = t.s.reshape(-1)
         if d.conv_levels:          # each face: its r sills, then its ladder (kernels_nit.metal)
             a["sx"][:] = np.concatenate([t.sx, t.cx], axis=-1).reshape(-1)
@@ -591,6 +595,8 @@ class Model:
         if d.slope_gate is not None:
             cst[C["GLO"]], cst[C["GHI"]] = d.slope_gate
         cst[C["FLOOR"]] = 1.0 if d.depth_floor else 0.0
+        # float32 rain: a power of two of some 2^-34 m on the cell, the spacing at a millimetre
+        cst[C["GRAIN"]] = 2.0 ** (math.floor(math.log2(dxc * dxc)) - 34)
         cst[C["MINDT"]] = 1e30
         # the start state: speeds for the first step, maxima and arrival at t = 0
         self._start_track()
@@ -702,15 +708,21 @@ class Model:
         up = np.repeat(np.repeat(ratio, r, axis=0), r, axis=1)[:self.d.nyf, :self.d.nxf]
         return dep * up
 
-    def batch(self, t, t_end, nsteps):
+    def batch(self, t, t_end, nsteps, more=False, soft=math.inf):
+        """nsteps steps from t, none past t_end and none that starts at or after soft (a .mass row is
+        due). more: go on with the batch before, its totals too."""
         a = self.a
         cst = a["cst"]
         C = nb.C
         cst[C["T"]] = t
         cst[C["TEND"]] = t_end
-        for k in ("VIN", "VOUT", "VRAIN", "VCLIP", "STEPS", "RAIND"):
-            cst[C[k]] = 0.0
-        cst[C["MINDT"]] = 1e30
+        s = self.real(min(soft, 1e30))
+        s = s if float(s) >= min(soft, 1e30) else np.nextafter(s, self.real(np.inf))
+        cst[C["SOFT"]], self.soft = s, float(s)
+        if not more:
+            for k in ("VIN", "VOUT", "VRAIN", "VCLIP", "STEPS", "RAIND"):
+                cst[C[k]] = 0.0
+            cst[C["MINDT"]] = 1e30
         self.b.run_batch(self.p, nsteps)
         # look the state words up again: with OpenCL copies on demand the lookup is what reads
         # them back from the GPU (the array held from before the batch is the host's old copy,
@@ -753,7 +765,8 @@ def _gauge_cells(m, gauges):
 
 def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", precision=None):
     """Run a .par deck with Boann NIT. backend 'auto' (Metal on a Mac with a GPU, else the float64
-    CPU build), 'cpu', 'metal' or 'opencl'. precision='f32' runs the float32 CPU build (tests)."""
+    CPU build), 'cpu', 'metal' or 'opencl'. precision: 'single' ('f32') or 'double' on any
+    of them (precision.py); None is double on the CPU build and single on a GPU."""
     def say(msg):
         if log:
             log(msg)
@@ -763,8 +776,8 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", prec
     for n_ in d.notes:
         say(n_)
     try:
-        bk = nb.make_backend(backend, log=say, precision=precision)
-    except be.BackendError as e:
+        bk = nb.make_backend(backend, log=say, precision=pr.wanted(precision, d.par))
+    except (be.BackendError, ValueError) as e:
         raise EngineError(str(e))
     try:
         return _run(d, bk, progress, cancel, say)
@@ -795,6 +808,20 @@ def _run(d, bk, progress, cancel, say):
 
     mass_f = dis_f = trk = None     # cleanup paths below must never see an unbound name
     try:
+        # the restart file and the NetCDF it counts are read, or refused, before a log is emptied
+        ck = resumed = None
+        if getattr(d, "boann_par_path", None):
+            ck = restart.for_run(d.boann_par_path, root, "nit", (nyc, nxc), m.real)
+            resumed = ck.load() if ck is not None else None
+            trk = tracker.for_run(d.boann_par_path, d.nyf, d.nxf, xll, yll, dxf,
+                                  m.dem[:d.nyf, :d.nxf], d.valid, sim, saveint,
+                                  restart.frame_sums(resumed[4]) if resumed else ())
+        if trk is not None:
+            try:                                # may stop on a flow line: before the logs open
+                trk.set_face_grid(nyc, nxc, dxc)
+            except BaseException:
+                trk.abort()
+                raise
         mass_f = open(root + ".mass", "w")
         mass_f.write("Time         Tstep      MinTstep   NumTsteps    Area         Vol         "
                      "Qin         Hds        Qout          Qerror         Verror       "
@@ -861,11 +888,6 @@ def _run(d, bk, progress, cancel, say):
             mass_f.flush()
             last.update(t=tt, vin=tot["vin"], vout=tot["vout"], vrain=tot["vrain"], err=err)
 
-        trk = None
-        if getattr(d, "boann_par_path", None):
-            trk = tracker.for_run(d.boann_par_path, d.nyf, d.nxf, xll, yll, dxf,
-                                  m.dem[:d.nyf, :d.nxf], d.valid, sim, saveint)
-
         def track(tt):
             # depth on the fine grid; velocity = the coarse cell's face discharges over its mean
             # depth (volume / cell area), spread over its fine cells
@@ -877,18 +899,16 @@ def _run(d, bk, progress, cancel, say):
             trk.sample(tt, m.fine_depth(m.eta()), upf(uc), upf(vc), faces=(qx, qy))
 
         if trk is not None:
-            trk.set_face_grid(nyc, nxc, dxc)
-            track(0.0)
+            if not resumed:
+                track(0.0)
         snap_k = 0
         next_snap = 0.0 if 0.0 < saveint <= sim else None
         next_mass = massint
         t = 0.0
         mean_dt = d.dt_max
         last_prog = time.time()
-        ck = restart.for_run(d.boann_par_path, root, "nit", (nyc, nxc), m.real) \
-            if getattr(d, "boann_par_path", None) else None
-        if ck is not None and ck.resume_path:
-            t, saved, rs, logs, tstate = ck.load()
+        if resumed:
+            t, saved, rs, logs, tstate = resumed
             restart.restore_arrays(a, saved)
             snap_k, next_snap, next_mass, mean_dt, vol0 = (rs[k] for k in (
                 "snap_k", "next_snap", "next_mass", "mean_dt", "vol0"))
@@ -898,7 +918,7 @@ def _run(d, bk, progress, cancel, say):
                 # the interval's factors as they were, so the resumed run is the uninterrupted one
                 lo.restore(rs["losses"]["state"])
                 loss_plan["t_next"] = rs["losses"]["t_next"]
-                loss_plan["fc"] = m.set_rain_factor(lo.factor)
+                loss_plan["fc"] = m.set_rain_factor(lo.factor) if m.loss else None
             last.update(rs["last"])
             mass_f.seek(0)
             mass_f.truncate()
@@ -907,8 +927,10 @@ def _run(d, bk, progress, cancel, say):
                 dis_f.seek(0)
                 dis_f.truncate()
                 dis_f.write(logs.get("discharge", ""))
-            if trk is not None and tstate:
-                trk.restore(tstate)
+            culvert_rows[:] = rs["culvert_rows"]
+            struct_rows[:] = rs["struct_rows"]
+            if trk is not None and not trk.restore(tstate, t):
+                track(t)
             say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
 
         def checkpoint(tt):
@@ -919,9 +941,25 @@ def _run(d, bk, progress, cancel, say):
                 logs["discharge"] = open(root + ".discharge", encoding="utf-8").read()
             ck.save(tt, a, {"snap_k": snap_k, "next_snap": next_snap, "next_mass": next_mass,
                             "mean_dt": mean_dt, "vol0": vol0, "tot": tot, "st": st, "last": last,
+                            "culvert_rows": culvert_rows, "struct_rows": struct_rows,
                             "losses": {"state": lo.state(), "t_next": loss_plan["t_next"]}
                             if lo is not None else None},
                     logs=logs, tracker=trk)
+
+        # the times a step ends on inside a batch, once each (the kernels' own tolerance)
+        eps = float(a["cst"][nb.C["EPS"]])
+        knots = np.unique(np.concatenate([np.zeros(0)] + [np.asarray(ts, float)
+                                                          for ts, _v in d.series]))
+        knots = knots[np.diff(knots, prepend=-math.inf) > eps]
+
+        end = 1e-9 * max(1.0, sim)
+        gates = np.unique(stc.sudden_times(m.structures))
+
+        def aim(t0, t1, dt):
+            """Steps from t0 that stop short of t1 or end on it: 80 % of the way at steps of dt,
+            and as many as the knots on the way, for every one of them ends a step."""
+            return max(int(0.8 * (t1 - t0) / max(dt, 1e-6)),
+                       int(np.diff(np.searchsorted(knots, [t0 + eps, t1], "right"))[0]))
 
         while t < sim - 1e-9:
             if cancel and cancel():
@@ -930,7 +968,7 @@ def _run(d, bk, progress, cancel, say):
                 dio._write_asc("{}-{:04d}.wd".format(root, snap_k), np.where(
                     d.valid, m.fine_depth(m.eta()), NODATA), xll, yll, dxf)
                 snap_k += 1
-                next_snap = snap_k * saveint if snap_k * saveint <= sim + 1e-9 else None
+                next_snap = snap_k * saveint if snap_k * saveint <= sim + end else None
             # the step is cut only at a snapshot and at sim_time (and, inside the kernel, at
             # series knots): spec "Time step". The .mass / .discharge rows are written at the
             # first step end at or after each massint, so they do not shorten a step.
@@ -944,12 +982,27 @@ def _run(d, bk, progress, cancel, say):
                     fc = m.set_rain_factor(f) if m.loss else None
                     loss_plan.update(t_next=t_next, fc=fc)
                 t_event = min(t_event, loss_plan["t_next"])
-            # aim short (80 % of the way at the larger of the last and the mean step) and top
-            # up, so the row lands on the first step end past massint
-            want = int(0.8 * (min(t_event, next_mass) - t) / max(mean_dt, st["last_dt"], 1e-6))
-            n = max(1, min(BATCH_STEPS, want))
-            out = m.batch(t, t_event, n)
-            st["batches"] += 1
+            kg = int(np.searchsorted(gates, t + 1e-9 * max(1.0, t), "right"))
+            gate = float(gates[kg]) if kg < gates.size else math.inf
+            t_event = min(t_event, gate)
+            t_there = min(t_event, float(m.real(t_event)))      # the kernels' clock when it is there
+            # aim short, at the largest of the last, the mean and the held full step (an event
+            # splits a full step, so the first two can be a sliver of the next one), and top up, so
+            # the row lands on the first step end past massint
+            dt = max(mean_dt, st["last_dt"], float(a["cst"][nb.C["FULL"]]))
+            n = max(1, min(BATCH_STEPS, aim(t, min(t_event, next_mass), dt)))
+            # a batch may be far longer than sampleint: it halts for each product sample due on its
+            # way and goes on, its totals running, so the engine's own files stay as without one
+            out, done = {"t": t, "steps": 0}, 0
+            while out["steps"] == done < n and math.isfinite(out["t"]):
+                if done and trk.due(out["t"]):
+                    track(out["t"])
+                k = n - done
+                if trk is not None:
+                    k = max(1, min(k, aim(out["t"], trk.next_t, dt)))
+                out = m.batch(out["t"], t_event, k, more=done > 0, soft=next_mass - 1e-6)
+                done += k
+                st["batches"] += 1
             if out["steps"]:
                 for k in ("vin", "vout", "vrain", "clip"):
                     tot[k] += out[k]
@@ -966,23 +1019,39 @@ def _run(d, bk, progress, cancel, say):
                     tot["loss"] += gross - out["vrain"]
                     tot["melt"] += mel * dxf * dxf
                 st["steps"] += out["steps"]
+                # a step cut to land on a knot or an event says nothing of the next one: keep the
+                # estimate, or the next batch runs past the rows due after it
+                mean_dt = max((out["t"] - t) / out["steps"],
+                              max(mean_dt, st["last_dt"]) if out["t"] >= t_there - 1e-9 or
+                              np.diff(np.searchsorted(knots, [out["t"] - 1e-6, out["t"] + 1e-6]))
+                              [0] > 0 else 0.0)
                 st["min_dt"] = out["min_dt"] if st["min_dt"] is None else min(st["min_dt"],
                                                                               out["min_dt"])
                 st["last_dt"] = out["last_dt"]
                 st["hmax"] = max(st["hmax"], out["hmax"])
                 st["vmax"] = max(st["vmax"], out["vmax"])
-                mean_dt = (out["t"] - t) / out["steps"]
-            elif out["t"] < t_event - 1e-6:
+            elif out["t"] < min(t_there - 1e-9, m.soft):
                 raise EngineError("Boann NIT made no progress at t = {:.1f} s".format(t))
             if not np.isfinite(out["t"]):
                 raise EngineError("Boann NIT went unstable at t = {:.1f} s".format(t))
             t = out["t"]
-            if t >= t_event - 1e-9:
+            if t >= t_there - 1e-9:
                 t = t_event
-            if t >= next_mass - 1e-6:
+                if gate <= t + 1e-9 * max(1.0, t):      # the tolerance that passes it by above
+                    # a gate opens or shuts at once: the full step ends here, and the faces are
+                    # updated anew, or water would pass a shut gate for the rest of it. They read its
+                    # opening at the clock's time, which an event a rounding before it (a snapshot at
+                    # 3 x 33.3 s, the gate at 99.9 s) left on the wrong side; so too for a second gate
+                    # a rounding after the first, which the next pass would take as done
+                    while kg < gates.size and gates[kg] <= t + 1e-9 * max(1.0, t):
+                        t = max(t, float(gates[kg]))
+                        kg += 1
+                    a["cst"][nb.C["PART"]] = 0.0
+            if t >= next_mass - 1e-6 or out["t"] >= m.soft:     # the clock, or the kernels' own
                 write_mass(t)
                 if dis_f:
                     dis_f.write(gauge_row(t))
+                next_mass += massint
                 while next_mass <= t + 1e-6:
                     next_mass += massint
             if trk is not None and trk.due(t):
@@ -1004,7 +1073,7 @@ def _run(d, bk, progress, cancel, say):
                 d.valid, m.fine_depth(m.eta()), NODATA), xll, yll, dxf)
     except BaseException:
         # any failure or a cancel: the NetCDF frame file is not a finished product, so drop
-        # its handle and remove it rather than leave one that looks complete.
+        # its handle and remove it (kept only once a restart file counts its frames).
         if trk is not None:
             trk.abort()
         raise
@@ -1071,7 +1140,7 @@ def _run(d, bk, progress, cancel, say):
     vol = m.volume()
     wall = time.time() - t_start
     stats = {"engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
-             "precision": "float64" if m.real == np.float64 else "float32",
+             "precision": pr.name(m.real),
              "scheme": "nit", "subgrid_r": r, "face_rule": d.rule, "theta_min": d.theta_min,
              "slope_gate": list(d.slope_gate) if d.slope_gate else None,
              "conv_levels": d.conv_levels, "depth_floor": bool(d.depth_floor), "coarse_cells": nyc * nxc,
@@ -1096,7 +1165,7 @@ def _run(d, bk, progress, cancel, say):
             stats["runon_m3"] = tot["runon"]
         if lo.returns:
             stats["return_m3"] = tot["ret"]
-            stats["soil_store_m3"] = float(lo.store[d.valid].sum()) * dxf * dxf
+            stats["soil_store_m3"] = float(lo.stored()[d.valid].sum()) * dxf * dxf
         if lo.melt is not None:
             stats["melt_m3"] = tot["melt"]
             if lo.has_swe():
@@ -1114,6 +1183,8 @@ def _run(d, bk, progress, cancel, say):
                  for k in range(len(m.structures.rows))]
         stats["structures"] = stc.summary(m.structures, peaks, say)
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
+    if ck is not None:
+        stats.update(ck.stats())
     if trk is not None:
         stats.update(trk.finish(root))
     say("Boann NIT ({}, {}): r = {}, {} coarse cells ({}x fewer), {} steps, {:.2f} h in {:.1f} min; "

@@ -52,11 +52,15 @@ its reconstruction had to be rewritten clean-room. Boann 12.0.0 did that rewrite
 in this app was checked at Boann 13.1.0, at DG2 engine version 0.4.0. Since then DG2 has
 gained, in order: FREE-edge reconstruction (Boann 14.0.0), culverts and bridges (14.4.0),
 breaklines (14.5.0), Wu eddy viscosity and depth-varying n with ice (14.6.0, both off by
-default), rainfall (14.8.0), and weirs, roads, gates and pumps (14.9.0) — see `CHANGELOG.md`
-and the engine's own version log in `engine_dg2.py`. The FREE-edge change moves existing
-results at FREE edges; the rest are new-input-only. That later work has not been through the
-same check. `docs/dg2-signoff-technical-record.md` is a technical characterization of exactly
-what changed since 13.1.0, prepared to support (not replace) the sign-off below.
+default), rainfall (14.8.0), weirs, roads, gates and pumps (14.9.0), p-adaptivity (14.15.0,
+off by default), a GPU wet-window fix (14.16.4), a breakline weir coefficient (14.17.0, off
+by default), a point-inflow time-step rule (15.0.1), rain kept on deep water (16.0.0), and
+optional single or double precision (16.1.0) — see `CHANGELOG.md` and the engine's own
+version log in `engine_dg2.py`. FREE edges, the GPU wet-window fix, the point-inflow rule
+and rain on deep water move existing results; the rest are new-input-only or off by default.
+That later work has not been through the same check. `docs/dg2-signoff-technical-record.md`
+is a technical characterization of the 13.1.0 → 14.11.3 delta, prepared to support (not
+replace) the sign-off below; DG2 has changed further since that record.
 
 Until someone signs that off, public builds leave DG2 out. A public build is a `v*` tag,
 a hand run of the bundle workflow with "public" ticked, and every pull-request build.
@@ -112,8 +116,10 @@ A person who did not write the post-13.1.0 DG2 changes reads the three files abo
 against the 12.0.0 clean-room rewrite and records, in the repository:
 
 - that the features added since 13.1.0 — FREE edges, culverts, bridges, breaklines, Wu eddy
-  viscosity, depth-varying n with ice, rainfall, and weirs/roads/gates/pumps — are the same
-  clean-room code, or
+  viscosity, depth-varying n with ice, rainfall, weirs/roads/gates/pumps, and the later DG2
+  work through Boann 16.1.0 (p-adaptivity, the GPU wet-window fix, breakline weir
+  coefficients, the point-inflow time-step rule, rain kept on deep water, and optional
+  precision) — are the same clean-room code, or
 - what was rewritten and where.
 
 `docs/dg2-signoff-technical-record.md` sets this out per feature and leaves a concrete

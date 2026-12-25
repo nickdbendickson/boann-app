@@ -43,6 +43,14 @@ def available():
     ok, why = metal_available()
     if ok:
         return True, "Apple GPU ({})".format(why)
+    import os
+    import sys
+    if sys.platform == "win32" and \
+            (os.environ.get("DAMSAFETY_MF_BACKEND") or "auto").lower() in ("auto", "opencl"):
+        from .opencl_backend import arc_available
+        arc, name = arc_available()
+        if arc:
+            return True, "{} through OpenCL (acc, fv, fv2, dg2, subfv; the CPU build for the rest)".format(name)
     if prebuilt_available():
         return True, "CPU build of the GPU kernels, shipped with the plugin (no Metal GPU: {})".format(why)
     if find_compiler():

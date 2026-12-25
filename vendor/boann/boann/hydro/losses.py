@@ -95,6 +95,7 @@ import os
 
 import numpy as np
 
+from .bc9 import side_values
 from .deckio import EngineError, _load, _read_asc, _time_scale
 
 METHODS = ("scs", "greenampt", "none")
@@ -196,14 +197,17 @@ def degree_day_melt(ts, temp, ddf, tbase):
 
 def add_series(a, b):
     """The sum of two series (t, rate), each linear between its knots and held past its ends, on
-    the union of their knots (exact: the sum of two such series is linear between those knots).
-    Either may be None."""
+    the union of their knots (exact: the sum of two such series is linear between those knots). A
+    sudden step in either (two or more knots at one time) is one in the sum. Either may be None."""
     if a is None:
         return b
     if b is None:
         return a
     t = np.union1d(np.asarray(a[0], np.float64), np.asarray(b[0], np.float64))
-    return t, np.interp(t, a[0], a[1]) + np.interp(t, b[0], b[1])
+    left, right = (side_values(t, a[0], a[1], r) + side_values(t, b[0], b[1], r)
+                   for r in (False, True))
+    keep = np.stack([np.ones(t.size, bool), left != right], axis=1)
+    return np.repeat(t, 2)[keep.ravel()], np.stack([left, right], axis=1)[keep]
 
 
 def from_par(par, wd, shape, valid, has_rain=True):
@@ -328,15 +332,16 @@ def from_par(par, wd, shape, valid, has_rain=True):
 
 def rain_depth(ts, rate, t0, t1):
     """Depth (m) of a rain series (times s, rate m/s, linear between the times, held past the
-    ends) over [t0, t1]: the trapezoid sum over the knots inside."""
+    ends) over [t0, t1]: the trapezoid sum over the knots inside, each piece between its own
+    end values where the series steps."""
     if t1 <= t0:
         return 0.0
     ts = np.asarray(ts, np.float64)
     rate = np.asarray(rate, np.float64)
     inner = ts[(ts > t0) & (ts < t1)]
     tt = np.concatenate([[t0], inner, [t1]])
-    rr = np.maximum(np.interp(tt, ts, rate), 0.0)
-    return float(np.sum(0.5 * (rr[1:] + rr[:-1]) * np.diff(tt)))
+    before, after = (np.maximum(side_values(tt, ts, rate, r), 0.0) for r in (False, True))
+    return float(np.sum(0.5 * (before[1:] + after[:-1]) * np.diff(tt)))
 
 
 def scs_q(P, Ia, S):
@@ -395,7 +400,7 @@ def ga_interval(F, i, dt, K, S):
 
 _STATE_GRIDS = ("lost", "factor", "w", "wm", "P", "E", "F", "Ffz", "dry", "swe", "runon_lost",
                 "runon_seen_ga", "runon_seen_fz", "F_start", "store", "ret_cum",
-                "lost_seen")
+                "lost_seen", "owed")
 
 
 class Losses:
@@ -444,6 +449,7 @@ class Losses:
         self.store = np.zeros(shp)             # water waiting to come back (m)
         self.ret_cum = np.zeros(shp)           # water that came back (m)
         self.lost_seen = np.zeros(shp)         # lost when the store last took its share
+        self.owed = np.zeros(shp)              # water the store gave that has yet to land (m)
         self.sumw = float(self.valid.sum())
         self.sumf = float(self.valid.sum())
 
@@ -504,7 +510,9 @@ class Losses:
 
     def next_time(self, t):
         """The first factor-update time after t (the thaw is one)."""
-        k = math.floor(t / self.lossint + 1e-9) + 1
+        # t a rounding of the clock before one is that one, or the next interval had no length, and
+        # its shares (all of the rain) held for the whole of the one after
+        k = math.floor((t + 1e-9 * max(1.0, t)) / self.lossint + 1e-9) + 1
         nt = k * self.lossint
         if t + 1e-9 * max(1.0, t) < self.thaw < nt:
             nt = self.thaw
@@ -725,7 +733,10 @@ class Losses:
     def release(self):
         """Return flow over the interval [t0, t1] just ended (call after any run-on, before
         end_interval): the store takes its share of what soaked in since the last call and gives
-        back S (1 - exp(-dt / K)). Returns the depth (m per cell) to put on the grid, or None."""
+        back S (1 - exp(-dt / K)). Returns the depth (m per cell) to put on the grid, or None: with
+        it goes what the grid did not take before. A float32 cell under deep water rounds the
+        few micrometres of one interval away, or up, the same way each time, and up to 14.19.1 that
+        water was lost and booked nowhere (15.0.0)."""
         if self.ret_frac is None:
             return None
         dt = self.t1 - self.t0
@@ -735,16 +746,21 @@ class Losses:
         self.lost_seen = self.lost.copy()
         self.store = self.store + self.ret_frac * new
         out = self.store * (1.0 - math.exp(-dt / self.ret_k))
-        if not np.any(out > 0.0):
-            return None
         self.store = self.store - out
-        return out
+        self.owed = self.owed + out
+        return self.owed.copy() if np.any(self.owed > 0.0) else None
 
     def book_return(self, added):
-        """The engine put `added` (m per cell) on the grid: it came back."""
+        """The engine put `added` (m per cell) on the grid: it came back; the rest is still owed."""
         added = np.where(self.valid, np.maximum(np.asarray(added, np.float64), 0.0), 0.0)
         self.ret_cum += added
+        rest = self.owed - added               # under 1e-12 m it is float64's own rounding: let it go
+        self.owed = np.where(np.abs(rest) > 1e-12, rest, 0.0)
         return float(added.sum())
+
+    def stored(self):
+        """Water (m per cell) that has not come back yet."""
+        return self.store + self.owed
 
     def end_interval(self, h=None):
         """After the interval [t0, t1] and any run-on: the dry cells' soil recovers."""
@@ -807,7 +823,7 @@ class Losses:
             out["return_k_s"] = self.ret_k
             out["mean_return_frac"] = float(self.ret_frac[v].mean()) if lost.size else 0.0
             out["mean_return_depth_m"] = float(self.ret_cum[v].mean()) if lost.size else 0.0
-            out["mean_store_left_m"] = float(self.store[v].mean()) if lost.size else 0.0
+            out["mean_store_left_m"] = float(self.stored()[v].mean()) if lost.size else 0.0
         return out
 
     def wants_depth(self):

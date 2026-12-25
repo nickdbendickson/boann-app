@@ -25,15 +25,37 @@ lowest point, and a gap in the fill (a bridge opening, a low spot) narrower than
 wider than the point spacing stays open. A face where two lines meet takes the higher crest. A
 face whose crest is not above both its cells' ground changes nothing and is dropped.
 
-Engines: ACC (`a9_face`, the face's flow depth is measured from the crest), FV1 and DG2
-(hydrostatic reconstruction on the crest, Audusse et al. 2004) and sub-grid FV (Boann 14.11.0: the
-lines placed on the coarse grid, each sub-edge sill of a crest face raised to the crest). FV2 and
-NIT stop with a message on a deck with a breakline file. A deck without one runs bit for bit as
+Engines: ACC (`a9_face`, the face's flow depth is measured from the crest), FV1, FV2 and
+DG2 (hydrostatic reconstruction on the crest, Audusse et al. 2004) and sub-grid FV (Boann 14.11.0: the
+lines placed on the coarse grid, each sub-edge sill of a crest face raised to the crest). NIT
+stops with a message on a deck with a breakline file. A deck without one runs bit for bit as
 before.
 
 Deck words: `breaklinefile <path>` (GeoJSON LineString / MultiLineString features, or text lines
 `name x1 y1 x2 y2 ...`), `breaklinedem <path>` (optional crest source), `breakline_width <m>`,
-`breakline_heights metres` (Units, below).
+`breakline_heights metres` (Units, below), `breakline_weir_c <C>`.
+
+Weir coefficient (Boann 14.17.0). A crest face passes at most q = C H^1.5 (drowned past 0.67 H),
+C = 1.7046 m^0.5/s: critical flow over a broad crest without loss. A rough or grassed levee passes
+less. A `weir_c` property on a feature, or `breakline_weir_c` for every line without one, sets C
+(0.5 to 2.3; a US customary value such as 2.6 stops, times 0.552 it is metric). Where two lines
+share a face the higher crest keeps its own C. ACC, FV1, FV2, DG2 and sub-grid FV take it; the
+quadtree engines stop. Without it every result is bit for bit as before. It is a cap: where the
+solver's own flux is already smaller (a drowned crest), it changes nothing. On FV1, FV2, DG2 and
+sub-grid FV a line with its own C also keeps the full water pressure on its upstream side where the
+cap binds (mf_crest_push), so the pool stands at the level that C gives. Any value but exactly
+1.7046 switches that on, so between no weir_c and 1.705 the pool steps up about 2 cm (1 m2/s over a
+1 m crest, 2 m cells): compare runs that all give a weir_c, or all give none. A C above 1.7046 is
+more than critical flow without loss and warns, since a US customary 2.0 looks the same.
+
+H is the water level over the crest, not the energy level, so a river running along a levee does
+not raise the flow over it. That is the difference from a weir in the structurefile, whose head
+includes the speed along the line: use a weir across the flow, a breakline with weir_c beside it.
+
+Set it only where the cells are wider than the embankment. There a steady flow over a rough levee
+(6 m top, n 0.035) gives back the C that was set to about 3 % on FV1, FV2 and DG2 (10 and 20 m
+cells). On 5 m cells the terrain already holds part of the bank, whose friction then counts too:
+the default gives 1.34 to 1.53 there, and a line with C 1.4 passes only 1.1 to 1.3.
 
 Units (Boann 14.1.0, the DEM unit contract): the deck's z_units / xy_units cover the breaklines
 too. Crest heights (vertex z, crest_z, the breaklinedem) are metres on the DEM's datum and the
@@ -101,7 +123,7 @@ under it in the median, whatever the crest's source (its own heights or the brea
 whether or not the line gives faces; the warning names the source, and vertex z that are all 0
 (placeholders, which come before crest_z). Every engine that runs the deck puts the warnings in the
 run's stats (breaklines.warnings): ACC, FV1, DG2 and sub-grid FV, ACC and FV1 on the quadtree,
-and FV2 when the lines give no crest face (it stops on one). outputs.post_run puts them in
+and the quadtree's ACC and FV1. outputs.post_run puts them in
 run.json's warnings, and `boann mesh` prints them.
 
 Not caught: a line in decimetres on ground below about 11 m (less under a high fill): a crest in
@@ -136,8 +158,11 @@ import warnings
 import numpy as np
 
 KEY_BASE = 4096.0          # face keys are stored as hi, lo = divmod(2 f + axis, KEY_BASE), as bridges
-BLOCK = 4                  # reals per crest face in the kernel block: key hi, key lo, crest, pad
+BLOCK = 4                  # reals per crest face in the kernel block: key hi, key lo, crest, and
+                           # 0 or minus the line's own weir coefficient
 OK_CX, OK_CY = 32, 64      # cell bits: the x face east of / the y face south of the cell has a crest
+WEIR_C = 1.7046            # m^0.5/s: the cap on a crest face, critical flow over a broad crest
+WEIR_C_RANGE = (0.5, 2.3)  # a line's own coefficient; above it is a US customary one (2.6 to 3.3)
 WIDTH_DEFAULT = 6.0        # m: transect across the line on the breakline DEM
 # the unit checks (load). A crest in feet read as metres stands 2.28 times the ground plus 3.28
 # times its own height above the ground; converted back (x 0.3048) it sits on the ground. A face
@@ -176,18 +201,63 @@ class BreaklineError(ValueError):
 
 
 class Line:
-    """One breakline: vertices (x, y) and optional per-vertex z (None where absent)."""
+    """One breakline: vertices (x, y), optional per-vertex z and weir coefficient (None: absent)."""
 
-    def __init__(self, name, xy, z=None, crest_z=None):
+    def __init__(self, name, xy, z=None, crest_z=None, weir_c=None):
         self.name = name
         self.xy = np.asarray(xy, float)
         self.z = None if z is None else np.asarray(z, float)
         self.crest_z = None if crest_z is None else float(crest_z)
+        self.weir_c = weir_c
+
+
+class CrestFaces(dict):
+    """{(axis, f): crest}, with weir_c {(axis, f): C} for the faces whose line (or the deck's
+    breakline_weir_c) sets its own weir coefficient; every other face has WEIR_C."""
+
+    def __init__(self, other=()):
+        dict.__init__(self, other)
+        self.weir_c = dict(getattr(other, "weir_c", {}))
+
+    def put(self, key, zc, c=None):
+        """The higher crest wins the face, with its coefficient; of two equal crests the one that
+        passes more water, so the order of the lines never matters."""
+        c = None if c == WEIR_C else c                    # the default in words is the default
+        old = self.get(key, -np.inf)
+        if zc < old or (zc == old and (c or WEIR_C) <= self.weir_c.get(key, WEIR_C)):
+            return
+        self[key] = zc
+        self.weir_c.pop(key, None)
+        if c is not None:
+            self.weir_c[key] = c
+
+    def word(self, key):
+        """The kernel block's word 3 for a plain crest face: 0, or minus its own coefficient."""
+        c = self.weir_c.get(key)
+        return 0.0 if c is None else -c
+
+
+def weir_number(v, what):
+    """A weir coefficient in m^0.5/s, None when absent; stops on one out of range."""
+    if v is None:
+        return None
+    try:
+        c = _number(v, True)
+    except ValueError:
+        raise BreaklineError("{} ({!r}) is not a number".format(what, v))
+    lo, hi = WEIR_C_RANGE
+    if not lo <= c <= hi:                                 # NaN fails too
+        raise BreaklineError(
+            "{} {:g} is outside {:g} to {:g} m^0.5/s, the range of an overtopped road or levee "
+            "(q = C H^1.5 in metres; 1.7046 is the default){}".format(
+                what, c, lo, hi, ". It reads as a US customary coefficient (feet): times 0.552 it "
+                "is {:.3f}".format(0.5521 * c) if hi < c < 4.5 else ""))
+    return c
 
 
 def read_lines(path):
     """[Line] from GeoJSON (LineString / MultiLineString; z from a third coordinate when every
-    vertex has one; `name`, `crest_z` properties) or text lines `name x1 y1 x2 y2 ...`."""
+    vertex has one; `name`, `crest_z`, `weir_c` properties) or text lines `name x1 y1 x2 y2 ...`."""
     try:
         with open(path, encoding="utf-8-sig") as f:  # -sig: a byte-order mark, as some writers add
             text = f.read()
@@ -221,6 +291,8 @@ def read_lines(path):
                 parts = [g["coordinates"]] if gt == "LineString" else list(g["coordinates"])
                 cz = props.get("crest_z")
                 cz = None if cz is None else _number(cz, True)
+                wc = weir_number(props.get("weir_c"),
+                                 "{}: feature {} ({}) weir_c".format(path, i + 1, name))
                 for j, part in enumerate(parts):
                     pts = [_position(c) for c in part]
                     if len(pts) < 2:
@@ -228,7 +300,7 @@ def read_lines(path):
                     xy = [(c[0], c[1]) for c in pts]
                     z = [c[2] for c in pts] if all(len(c) >= 3 for c in pts) else None
                     out.append(Line(name if len(parts) == 1 else "{}_{}".format(name, j + 1), xy,
-                                    z, cz))
+                                    z, cz, wc))
             except (TypeError, ValueError, IndexError, KeyError, AttributeError,
                     OverflowError) as e:
                 if isinstance(e, BreaklineError):
@@ -384,15 +456,16 @@ def _crest_points(line, spacing, fine, width):
     return pts, zz
 
 
-def place(lines, grid, z, fine=None, width=WIDTH_DEFAULT):
+def place(lines, grid, z, fine=None, width=WIDTH_DEFAULT, weir_c=None):
     """{(axis, f): crest} for every face the lines run along whose crest stands above both of its
     cells' ground (z: the model DEM, row 0 north). f is the face index the kernels use: x face
-    r (nx + 1) + c, y face r nx + c. grid: bc9.Grid."""
+    r (nx + 1) + c, y face r nx + c. grid: bc9.Grid. weir_c: the coefficient of the lines that give
+    none (None: WEIR_C). Returns a CrestFaces."""
     nx, ny, dx = grid.nx, grid.ny, grid.dx
     ytop = grid.ytop
     valid = grid.valid
     spacing = min(dx, fine.dx if fine is not None else dx) / 4.0
-    crest = {}
+    crest = CrestFaces()
     for ln in lines:
         if len(ln.xy) < 2:
             continue
@@ -428,7 +501,7 @@ def place(lines, grid, z, fine=None, width=WIDTH_DEFAULT):
             if lo[k] <= max(z.flat[L], z.flat[R]):
                 continue
             key = (ax, f)
-            crest[key] = max(crest.get(key, -np.inf), float(lo[k]))
+            crest.put(key, float(lo[k]), weir_c if ln.weir_c is None else ln.weir_c)
     return crest
 
 
@@ -1000,13 +1073,14 @@ def load(path, grid, z, par, wd, notes=None):
             width = float(w)
         except ValueError:
             raise BreaklineError("breakline_width ({!r}) is not a number".format(w))
+    wc = weir_number(par.get("breakline_weir_c"), "breakline_weir_c")
     ext = _extent(grid)
-    crest, low, zero, fromdem, high = {}, [], False, False, []
+    crest, low, zero, fromdem, high = CrestFaces(), [], False, False, []
     for ln in lines:
         if len(ln.xy) < 2 or not _touches(ln.xy, ext):
             continue                     # no face; check_on_grid has spoken for it
         src = "vertex z" if ln.z is not None else "crest_z" if ln.crest_z is not None else None
-        one = place([ln], grid, z, fine, width)
+        one = place([ln], grid, z, fine, width, wc)
         if feet:
             _feet_stop(ln, one, z, grid, src, None if src else str(dem))
             _vertex_feet_stop(ln, grid, z)
@@ -1025,7 +1099,7 @@ def load(path, grid, z, par, wd, notes=None):
                 ln.name, -dz, src or "the breaklinedem",
                 ", every vertex z 0" if nil else "", len(one)))
         for key, v in one.items():
-            crest[key] = max(crest.get(key, -np.inf), v)
+            crest.put(key, v, one.weir_c.get(key))
     if low:
         said.append(
             "{} breakline(s) lie more than {:.0f} m below the model ground under them in the "
@@ -1043,6 +1117,11 @@ def load(path, grid, z, par, wd, notes=None):
             "warn. Otherwise these heights may be in decimetres or centimetres, which Boann "
             "reads as metres: divide them by 10 or 100.".format(
                 len(high), DATUM_STOP, ", ".join(high[:5]), ", ..." if len(high) > 5 else ""))
+    top = max(crest.weir_c.values(), default=0.0)
+    if top > WEIR_C:
+        said.append(
+            "a weir coefficient of {:g} passes more than critical flow without loss ({:g}); if it is "
+            "a US customary value, times 0.552 it is {:.3g}".format(top, WEIR_C, 0.552 * top))
     if notes is not None:
         notes.extend(said)
     else:
@@ -1053,11 +1132,13 @@ def load(path, grid, z, par, wd, notes=None):
 
 def kernel_pack(crest, nx, zshift=0.0):
     """(block, ok_bits): BLOCK reals per crest face sorted by key = 2 f + axis (key hi, key lo,
-    crest - zshift, 0), and [(cell, bit)] marking each face on the cell west / north of it."""
+    crest - zshift, 0 or minus the face's own weir coefficient), and [(cell, bit)] marking each
+    face on the cell west / north of it."""
+    crest = CrestFaces(crest)
     rows, bits = [], []
     for (ax, f), zc in crest.items():
         hi, lo = divmod(2 * f + ax, int(KEY_BASE))
-        rows.append([hi, lo, zc - zshift, 0.0])
+        rows.append([hi, lo, zc - zshift, crest.word((ax, f))])
         L, _R = face_cells((ax, f), nx)
         bits.append((L, OK_CX if ax == 0 else OK_CY))
     rows.sort(key=lambda r: r[0] * KEY_BASE + r[1])
@@ -1074,8 +1155,12 @@ def summary(crest, z, nx, dx):
         L, R = face_cells(key, nx)
         rise.append(zc - max(z.flat[L], z.flat[R]))
     rise = np.asarray(rise)
-    return {"faces": len(crest), "length_m": round(len(crest) * dx, 1),
-            "rise_m_mean": round(float(rise.mean()), 3), "rise_m_max": round(float(rise.max()), 3)}
+    out = {"faces": len(crest), "length_m": round(len(crest) * dx, 1),
+           "rise_m_mean": round(float(rise.mean()), 3), "rise_m_max": round(float(rise.max()), 3)}
+    wc = getattr(crest, "weir_c", None)
+    if wc:                               # only with a coefficient given: other run records keep
+        out["weir_c"] = {"faces": len(wc), "min": min(wc.values()), "max": max(wc.values())}
+    return out
 
 
 def refuse(par, engine):

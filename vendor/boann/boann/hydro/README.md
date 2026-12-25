@@ -19,8 +19,30 @@ It reads a `.par` deck (`.par`, `.dem.asc`, `.bci`, `.bdy`, optional `.n.asc`, `
 `.inittm`, `.maxtm`, `.mxe`, `-NNNN.wd`) plus `.mass`, `.discharge` and, only when a breach file is
 set, `.bed` and `.pool`.
 
-On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of the same kernels
-(a C++ compiler, or a prebuilt library). `DAMSAFETY_MF_BACKEND=metal|opencl|cpu` forces one.
+On a Mac with a Metal GPU it runs there. On Windows with an Intel Arc, ACC, FV1, FV2, DG2 and
+sub-grid FV run on the Arc through OpenCL (Boann 14.19.0). Everything else runs on the CPU build of
+the same kernels (a C++ compiler, or a prebuilt library); another OpenCL GPU runs when asked for.
+`--backend` or `DAMSAFETY_MF_BACKEND=metal|opencl|cpu` forces one: `cpu` brings back the
+float64 ACC, which can differ by more than round-off where ACC rings at a wet-dry front (theta 1).
+
+`--precision single|double` (Boann 16.1.0; `precision` in the deck, `DAMSAFETY_MF_PRECISION`) sets the
+numbers any solver computes in, on the CPU or a GPU:
+
+| Solver | CPU, `auto` | GPU, `auto` | `single` | `double` |
+|---|---|---|---|---|
+| `acc`, `accq`, `nit` | double | single | CPU, Metal, OpenCL | CPU, OpenCL |
+| `fv`, `fv2`, `dg2`, `fvq`, `subfv` | single | single | CPU, Metal, OpenCL | CPU, OpenCL |
+
+Single is right for most flood maps. Double is for a small inflow or light rain on deep water, for a
+mass balance that must close, and for checking whether a result depends on rounding. It needs an OpenCL
+GPU with double precision (`boann check` says which has it); no Apple GPU has, so there `--backend metal`
+stops and `auto` runs the CPU build. On Windows `auto` keeps to the Intel Arc in double as in single. A run never falls back to single by itself, and `run.json` records
+what ran.
+
+What double costs, on a valley of 1.1 million cells: next to nothing on the CPU (ACC 1.09, FV2 0.96, DG2 1.02
+times the single run). On an Intel Arc 140T: ACC 1.25, `accq` 1.4, FV1 1.7,
+`fvq` 1.9, NIT 2.1, sub-grid FV 3.0, FV2 3.6 and DG2 3.7 times, and its kernels take about twice as long to
+compile. (Measured with other programs running: take them as a guide.)
 
 ## Files
 
@@ -30,6 +52,7 @@ On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of
 | `kernels_fv.metal` | The shock-capturing HLLC finite-volume scheme (FV1/FV2/DG2), as Metal kernels. |
 | `mf_shim.h`, `cpu_kernels_fv.cpp` | The CPU build of `kernels_fv.metal`, compiled as C++, and the fast ASCII grid writer. |
 | `backends.py` | `MetalBackend` / `CpuBackend`, parameterised by a `Spec`: one Metal/`ctypes` and one C++ build path. |
+| `precision.py` | `--precision`: the words, and the double text of the finite-volume kernels, made from their float source. |
 | `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
 | `breach_trigger.py` | The breach file's optional level-and-duration start (`trigger_level_m`, `trigger_duration_s`), shared by every solver that cuts the notch. |
 | `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
@@ -39,6 +62,7 @@ On a Mac with a Metal GPU it runs there; elsewhere on OpenCL or the CPU build of
 | `hazard.py` | ARR 2019 hazard classes H1-H6 from a run's peak depth, speed and depth x speed (`<resroot>_hazard_arr.tif`, and the ensemble's hazard maps). |
 | `case_template.py` | `boann init`: a commented starting TOML case with the recommended settings (everyday = ACC on 4 m cells, final = FV1 on 4 m cells for a result you sign, screen = ACC on 10 m cells). |
 | `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. |
+| `deckwords.py` | The words of a `.par` deck: stops on a misspelt one, names the others a run did not use. See the deck words section below. |
 | `bc9.py` | The boundary loader (edges, points, series, gauges, breach notch), written fresh from the Boann 9 spec. |
 | `cases.py` | Synthetic valley decks for the tests and the speed test. |
 | `bench.py` | The speed test (GPU, CPU build, and another program with `--ref-exe`), with `--profile`. |
@@ -57,6 +81,7 @@ compile smoke so a PATH stub without headers is skipped); it is compiled once in
 ```
 python3 boann.py run DECK.par [--solver acc|accq|fv|fv2|fvq|dg2|subfv|nit]
                               [--backend auto|metal|cpu|opencl]
+                              [--precision auto|single|double]
                               [--no-limiter] [--progress] [--quiet] [--stats-json stats.json]
                               [--profile]
 python3 boann.py run CASE.toml [--solver ...] [--backend ...]   # a TOML case (Boann 10.1.0)
@@ -65,6 +90,7 @@ python3 boann.py init [CASE.toml] [--preset everyday|final|screen]   # a comment
 python3 boann.py check        # the device a run would use here
 python3 boann.py solvers      # the solvers and the Runner engine words that pick each
 python3 boann.py version      # Boann's version (version.py) and each solver's
+python3 boann.py DECK.par [--solver ...] [--backend ...] [-v]   # the old short form of run: no other option
 ```
 
 From a Boann checkout use the repo-root `boann.py`, `python -m boann.hydro`, or after
@@ -93,11 +119,11 @@ library only). The engine's own files do not change.
 | File | What it holds |
 |---|---|
 | `<resroot>_peak_depth.tif`, `_peak_speed.tif`, `_peak_depth_x_velocity.tif`, `_arrival_time.tif`, `_time_of_peak.tif`, `_peak_wse.tif` (and `_final_bed.tif`, `_coarse_*.tif` when the run writes those grids) | Tiled, deflate-compressed float32 GeoTIFF with the coordinate system, nodata -9999 and units; BigTIFF past 4 GB. |
-| `<resroot>_mass.csv` | The mass log with headers, running inflow / outflow / rain totals and the cumulative volume error in per cent. |
+| `<resroot>_mass.csv` | The mass log with headers, running inflow / outflow / rain totals (from the rates at the rows, so rough where the flow changes fast) and the cumulative volume error, in per cent of all the water the run held. |
 | `<resroot>_extent.geojson` | Polygons of the peak depth by class (`extent_depths`, default 0.001 0.3 0.6 1 2 3 m). |
 | `<resroot>_arrival.geojson` | Polygons of arrival-time bands (`arrival_bands`, default 0.25 0.5 1 2 4 8 12 24 48 h). |
 | `<resroot>_results.nc` | Only when asked for (`nc`): the peak grids in one CF-1.8 NetCDF (classic, 64-bit offsets). |
-| `<resroot>_run.json` | Always: Boann and solver versions, device, command, the case's settings, every input file with its SHA-256, every output with its SHA-256, the CRS, the mass balance, the smallest time step and when, and warnings (volume error over 1 %, clipped water over 0.1 %, no coordinate system). |
+| `<resroot>_run.json` | Always: Boann and solver versions, device, command, the case's settings, every input file with its SHA-256, every output with its SHA-256, the CRS, the mass balance, the smallest time step and when, and warnings (volume error over 1 % of the water, or over 5 % of the rain that fell and 0.01 % of the water, clipped water over 0.1 %, no coordinate system). |
 
 Case keys: `crs` (`EPSG:26914`, `26914`, `ESRI:102003`, WKT, or a path to a .prj; without it a `.prj` beside the
 DEM is used), `outputs` (`tif`, `csv`, `geojson`, `nc`, `all` or `none`; default
@@ -107,12 +133,42 @@ separate polygons; every ring is simple) in the case's own coordinates, named in
 member. The NetCDF names its CRS with WKT, built in for WGS 84 / NAD83 geographic and their UTM
 zones, or taken from the `crs` key's WKT or .prj.
 
+A run in a folder that already holds results of the same `resroot` writes over the files it makes
+and leaves the rest (it deletes nothing). The ones it did not write are an earlier run's: `run.json`'s
+`warnings` and the console name them, and none goes into this run's products or its list of outputs.
+A resumed run does the same (Boann 14.19.1). The files its own earlier sessions left are its own and are
+not named: the restart file records the depth snapshots written before it, and `run.json` (its
+`run_sha256`) the products of a run that had finished, also those a later resume with fewer products
+does not write again. Of these, the ones made under another coordinate system (a `.prj` corrected since)
+are named as not this result, and the ones that miss the time before a restart keep their warning; their
+entry in `run.json`'s `outputs` has `begins_s`, the time their samples start.
+
 ## Units and the coordinate system (Boann 12.5.0, more .prj texts 13.5.1, the deck's declaration 14.1.0)
 
 Boann computes in SI and reads every number of a case as SI: the DEM's cell size and heights in
 metres, depths in metres, flows in m3/s (a `.bdy` series in m2/s, per metre of width), Manning's
 n in s/m^(1/3), times in seconds in the deck and hours in the arrival grids. Its GeoTIFFs name
 their unit (`m`, `m/s`, `m2/s`, `h`).
+
+A series (`.bdy`, `.rain`, snowmelt or temperature file, a gate's opening) is linear between its
+knots and held at its end values outside them. Two knots at one time are a sudden step: the first
+value holds up to that time and the last from then on. Every solver ends a time step there.
+
+ACC, `accq` and NIT take a series' exact integral over each step. FV1, FV2, DG2, `fvq` and `subfv`
+read it once per time step (at the step's start, `subfv` at its end), so on a ramp they are off by up
+to half a step of the change. On dry ground a step is `initial_tstep` long (shorter where a point
+inflow enters it: FV2 and DG2 from 15.0.1, the others from 16.0.2): a 10 minute storm in
+one-minute rain data lost 4 % of its rain with `initial_tstep` 60, 1.6 to 1.9 % with 30, and 0.2 % or
+less with the default 10. Give these solvers an `initial_tstep` well under the spacing of the data,
+and write a sudden change as two knots at one time. They land on both knots of a lone jump written
+over a moment too (0 to 60 mm/h between 1800 and 1801 s), and on those of blocks with such edges: the
+jump shorter than `initial_tstep` and at most a tenth of its block, the block at least `initial_tstep`
+or 10 s long, whichever is less. Any other burst shorter than `initial_tstep`, such as one of 5 s with
+edges of 1 s, can fall between two steps and be missed whole.
+The knots of a series that is fine throughout, such as a flume's 100 Hz record, do not set the time
+step. `run.json` warns when the rain or the inflow that a run took differs from its series' exact
+integral by more than 1 % (and by more than 0.01 % of the run's water; the inflow only without
+water-level edges, whose water is counted with it).
 
 `boann run` therefore stops before the solver starts when the case's coordinate system is in
 feet (a State Plane system in feet, for example EPSG:2265) or in degrees (EPSG:4326, EPSG:4269):
@@ -147,6 +203,57 @@ and the system is assigned to them before use (`gdal_edit.py -a_srs ESRI:102003 
 The GeoJSON files name it (`urn:ogc:def:crs:ESRI::102003`). A case with no `crs` and no `.prj` cannot be judged and runs with the "no
 coordinate system" warning; a height in feet under a `.prj` that says nothing of heights is not
 detected either, so check the DEM's vertical unit yourself.
+
+**The deck's words (Boann 14.16.0, `deckwords.py`).** A `.par` word that is a slip of one Boann
+reads stops the run, in every engine, in `boann mesh` and in `boann run` before anything is solved,
+and the stop names the word it takes it for: `rainfal` or `rain_fall` for `rainfall`, `breach` for
+`breachfile`, `cfl=0.5` for `cfl 0.5`, the short names some programs take (`bci`, `bdy`, `nfile`,
+`nfp`, `simtime`, `start`) and TOML names such as `rain` and `roughness`. So does a word
+standing alone without the value it needs: every input file, and every number but the few whose
+default is then used, which is said in a warning (`crs`, the units, the `culvert_` options,
+`bridge_rules`, `outputs`, `lossint`, `restartint` and the lists of map depths). Flags such as `padaptive` and `runon` stand alone as before. Before 14.16.0 most such lines did nothing, in silence. Any other word that no Boann
+solver reads is named in `run.json`'s `warnings` and on the console, and the run goes on: words of
+other programs that can change the water (sub-grid channels, weirs, infiltration), words Boann does
+not know, a line commented out with a mark other than `#`, and `fv1`, `fv2` or `dg2` in a deck run
+with another solver (the solver comes from `--solver` or the TOML case, never from the deck). Other
+programs' output, logging and GPU switches pass in silence. To keep a line the check stops on, put a
+`#` before it. Not covered: a word Boann reads that the chosen solver has no use for (`qt_tol`
+without a quadtree), a word given twice (the last line counts), and a deck run with
+`--solver external`. `boann ensemble` stops on a `--vary` or `--dist` key Boann does not read and on
+a misspelt `--members` column, and on a blank cell under a deck word, `nscale`, `qscale` or a `res_` key, and `ensemble.json`'s `warnings` name the deck's unused words, the
+members file's other columns, an ensemble whose members all came out the same, and what the members' own
+`run.json` files warn of: one line for each kind, with the members and the words of the worst; each
+member's own list is under `members`.
+
+**Outflow of the FV family where little water passes a cell.** FV1, FV2, DG2, `fvq` and `subfv` add up
+the outflow over an open edge in steps of 1e-4 m3/s per cell face. Where a face passes less than about
+1e-3 m3/s (cells of 1 to 5 cm, or a thin sheet of rain water on cells of about 1 m), `outflow_m3`,
+the `.mass` outflow and the volume error can be well off, up to 90 % and more in tests. Depths and speeds
+do not use that sum. `run.json` warns when the error passes 1 % of the water. ACC on the CPU does not have
+this limit; on a GPU it adds the outflow up in the same steps. Since 16.0.0 FV1, FV2, DG2 and `fvq` add in
+steps of 6e-8 m3/s where rain or melt falls, and plots of 1 to 10 m cells whose volume error read up to 18 % close
+to 0.02 %. Cells of 1 to 5 cm still read 2 to 100 % under rain. Without rain they add as before, so that no `.mass` file moves. There the sum also
+begins again from 0 past 429,000 m3/s of outflow, in FV2 and DG2 past 215,000: a dam break past that has
+`outflow_m3` far too low and a warning of a volume error (35 % in a test), and right depths.
+
+**0 for an interval.** An interval in the deck is in seconds of simulated time. A negative one, or
+one that is not a number, stops the run. `sampleint` and `ncint` longer than the run, or `inf`, count as 0;
+0 means:
+
+| Word | 0 | Left out |
+|---|---|---|
+| `saveint` | no depth snapshots (`-NNNN.wd`) | no snapshots |
+| `massint` | one row of `<resroot>.mass`, at the end of the run | 300 s; NIT one row, at the end |
+| `restartint` | no restart files | no restart files |
+| `sampleint` | the default, with a warning in `run.json` | 60 s; a 96th of a run shorter than that |
+| `ncint` | the default, with a warning in `run.json` | `saveint`, else about 96 frames |
+
+FV1, FV2, DG2 and `fvq` pass over up to 2 ms of simulated time before each `saveint`, `massint` or
+`lossint` event and each bed update of a breach (`update_s`), with its inflow and rain. That is
+nothing at ordinary intervals. An interval under 0.003 s stops the run, and `run.json` warns, naming
+the interval, when the time passed over is more than 0.1 % of the run, or the water due in it more than
+0.1 % of the run's inflow and rain (a short surge in a long run). Nothing is passed over at a sudden
+step of a series, however close the steps come.
 
 **The deck's declaration (Boann 14.1.0, the DEM unit contract).** `z_units` and `xy_units` in the
 `.par` (`[domain] z_units` / `xy_units` in a TOML case) say what the DEM's heights and coordinates
@@ -189,10 +296,13 @@ for no gain in accuracy.
 ## Time-sampled products (Boann 10.3.0)
 
 While `boann run` writes products, the ACC, FV1 / FV2 / DG2 and NIT engines hand their state to
-`tracker.py` at the first batch end at or after every `sampleint` seconds (default 60). Sampling
-never shortens a step or a batch, so the engine's own files are byte for byte the same; the times
-below are good to the larger of `sampleint` and one batch (at most 64 steps), and run.json gives
-the largest gap. Sub-grid FV does not sample.
+`tracker.py` every `sampleint` seconds (default 60). Sampling never shortens a step, so the engine's
+own files are byte for byte the same. ACC and NIT halt inside a batch of steps for each sample, so
+their times are good to `sampleint` and the step that reaches it. FV1, FV2 and DG2 sample at the
+first batch end after it, so theirs are good to the larger of `sampleint` and one batch (at most 64
+steps). run.json gives the largest gap. On 160 000 cells (PoCL) a sample took ACC about 10 ms:
+nothing to notice at the default, and 60 % more time where `sampleint` 1 sampled nearly every step.
+The quadtree engines (`accq`, `fvq`) and the sub-grid FV do not sample.
 
 | File | What it holds |
 |---|---|
@@ -210,13 +320,50 @@ spread over its fine cells, while depths are the fine grid's.
 every that many simulated seconds (written whole, then renamed, so a crash never leaves half a
 file). `boann run CASE --restart results/run.restart.npz` (or `restartfile` in the case) picks the
 run up there: the result files, the logs and the time-sampled products are byte for byte those of
-an uninterrupted run. The file records Boann's version, the solver, the grid and the SHA-256 of
-the case file, and is refused for anything else. Runs with a breach file do not write one.
+an uninterrupted run. The file records Boann's version, the solver, the grid, DG2's limiter setting
+(`--no-limiter`) and the SHA-256 of the case's lines and of every input file it names (also those a
+reservoir file names, and a `.prj` or WKT file the `crs` key names; not the `.prj` beside the DEM,
+which moves no water), and is refused, with the name of what differs,
+for anything else: a run that has begun cannot take a new inflow, DEM or structure. It is also refused
+when a member is missing. Where the files lie does not count, so a case folder that has moved, `.par`
+or TOML, resumes, and a `restartfile` line may be added to the case. A run started from a depth snapshot in its own
+results folder (`startfile results/run-0002.wd`) writes over that file when it gets to its own snapshot of
+that number and cannot be resumed after that; it warns. Start from a copy under another
+name instead. A reservoir case with tailwater `"grid"` stops on such a start file, because its first pass
+would write over it. Runs with a breach file do not
+write one. Sub-grid
+FV and the quadtree solvers (`accq`, `fvq`) have no restart files: they stop on `restartfile` or
+`--restart`, and say on the console and in `run.json` that `restartint` does nothing. A reservoir
+case with tailwater `"grid"` is run in several passes, which write over the restart file, so it
+cannot be resumed either (`passes` 1 can).
+A reservoir case may be begun with `boann run` and resumed through `reservoir.prepare` and an engine's
+`run_par`, or the other way round. The resumed run does not write the depth snapshots from before the
+restart again: the restart file holds their checksums, and run.json warns when one is no longer in the
+results folder or is another run's (Boann 14.19.1).
+A resume that writes the NetCDF product needs the first run's `<resroot>_results.nc` in the results
+folder: a cancelled run keeps it once a restart file counts its frames, and the resume stops if it is
+missing, short or laid out differently (Boann 14.16.2), or holds another run's frames (their checksums
+are in the restart file). If the run before it wrote no NetCDF there is
+nothing to go on from: the resume starts a new file, without the frames before the restart, and
+run.json warns of it. Until a run finishes it, the file reads as
+zero time steps with peak grids of no data. The other time-sampled products need their samples from the
+start too: when the first run was asked for none (`--outputs none`, or an engine called without
+`boann run`), a resume that is asked for them samples from the restart on, and run.json warns that the
+arrival, duration and recession maps, points and flow lines miss the time before (arrivals read late).
+The engine's own grids, `<resroot>.max` and `<resroot>.inittm` among them, are always whole.
 
 `boann ensemble CASE --vary nscale=0.8,1,1.2 --vary qscale=0.75,1,1.25 --solver fv` runs every
 combination (or the rows of `--members members.csv`), each member in `<out>/<name>/` with its own
-case file. `nscale` multiplies every Manning n (fpfric and the manningfile grid), `qscale` every
-QVAR inflow series; any other key replaces that case key. Then, with every member weighted the
+case file. `nscale` multiplies every Manning n (fpfric, the manningfile grid, and the n of `ndepth` and the
+ndepthfile table), `qscale` every
+QVAR inflow series; any other key replaces that case key. The case's input files are
+read as the case names them. A file a member's own value names is read from the member's folder
+`<out>/<name>/` when you put it there, else from the case's folder (a TOML case's is the folder of the
+`.toml`). When both folders hold one of that name and they differ, or a file they name in turn does (a
+reservoir's tables, a breach's `pool_mask`), the ensemble stops and names both. What
+an ensemble writes in a member's folder (`member.*` and `results/`) is never taken for its input, so
+`startfile=results/run-0002.wd` is the case's own snapshot however often the command is run. Then,
+with every member weighted the
 same:
 
 | File | What it holds |
@@ -335,7 +482,9 @@ command buffers, and the wet look reads the window (it is skipped while it would
 mostly dry ground) and `--case compact` (a breach on a closed plain: the window is mostly water)
 are the two ends.
 
-`DAMSAFETY_MF_TG=WxH` sets the Metal threadgroup size of every kernel in place of the default
+`DAMSAFETY_MF_METAL_MEM=private` keeps the grids in the GPU's own memory (`auto`: only on a GPU
+that has its own, such as an Intel Mac's AMD card; default `shared`); no result changes, and
+`tools/mac_gpu_profile.py` times the two. `DAMSAFETY_MF_TG=WxH` sets the Metal threadgroup size of every kernel in place of the default
 (the execution width by up to 8 rows), for A/B speed tests. The kernels use no threadgroup
 memory, so the grids do not change; the outflow and clipped totals are summed per SIMD group
 before rounding, so the `.mass` file's totals can move by a rounding unit.
@@ -357,12 +506,185 @@ in Boann 9.0.0, when the 8.x ACC kernels were deleted. `acc9` still names it.
   the mass-balance *diagnostic*; the per-step atomic can still saturate past roughly 4295 m³ of
   clip in one step. Prefer the CPU build when you need an exact mass ledger (see
   [docs/EMBEDDING.md](../../docs/EMBEDDING.md)).
-- **Step** (spec order): dt from the last state, alpha dx / max(sqrt(g h) + |u|), cut to land
-  on the next knot, snapshot, bed update or sim_time; every series at mid-step; every face from the
-  old state ([A12] weighting, Manning friction on the new discharge, no flow up the surface gradient,
-  FREE / HFIX / HVAR edges); the positivity limiter with the step's point inflow and rain counted
-  as the cell's water; continuity; point inflows in deck order; rain; the clamp at 0 (reported);
-  point levels; maxima and arrival.
+- **Step** (spec order): dt from the last state, alpha dx / max(sqrt(g h) + |u|) (at most 0.98 of the
+  limit at cfl 0.7), held as the next item says; a step lands on every knot (a gate
+  opening's too), snapshot, bed update and sim_time; every series at mid-step; every face from the old state ([A12] weighting, Manning
+  friction on the new discharge, no flow up the surface gradient, FREE / HFIX / HVAR edges); the
+  positivity limiter with the step's point inflow and rain counted as the cell's water; continuity;
+  point inflows in deck order; rain; the clamp at 0 (reported); point levels; maxima and arrival.
+- **Deep water and the wave limit (Boann 15.0.0; ACC, ACC quadtree and NIT).**
+  *What was wrong.* Up to 14.19.1 (seen in 10.3.0, the oldest version tried, and in 14.16.2; the ACC
+  quadtree since it exists) these three solvers could set a deep pool ringing, mostly at the default cfl, and
+  the peak depths then read metres too high, with no sign of it in the mass balance. The scheme carries
+  every wave on the grid while 2 g h dt^2 / dx^2 < 1; cfl 0.7 is 2 % inside that, and at theta 1 nothing
+  damps a wave at rest. At a constant step that is enough, but every change of the step feeds the short
+  waves, and the step was cut to land on each snapshot, series knot and bed update, and followed the
+  pool's own ripples. Runoff into a 5 m pool (level 9 m) read 18 m; a 10 m pool of 90 m cells with
+  rain knots every 10 s and a snapshot a minute read 14 m too high; and a breach with a
+  `trigger_level_m` 0.6 m above the pool fired at 993 s in a run where the pool rises 3 cm. A lower cfl
+  did not rule it out: at cfl 0.3, with a snapshot a minute, 14.19.1 let that 10 m pool rise 5.30 m
+  (rain knots every 10 s) or 1.81 m (every 20 s) instead of 0.17 m, and a 5 m pool of 30 m cells 0.34 m
+  instead of 0.20 m. FV1, FV2, DG2 and `subfv` are not concerned.
+  *What the step does now* (`a9_step`, `nit_step`). (1) The faces are always updated once over one held
+  full step, and from its start to its end the state goes in a straight line: the volumes move at the
+  step's discharges, and the discharges go from the old to the new in the same proportion. An event
+  inside it only stops it on the way; the rest follows, and at its end the state is the same as without
+  the event. So the waves see a constant step however many events there are, or how close together.
+  (2) The held step changes only when the wave limit falls below it or rises 1.2 times above it, and the
+  step before a change ends half way, once per change. That takes more energy out of a short wave than
+  the change can put in. While the held step stays, nothing is damped. (3) The rest of a full step is
+  dropped if the limit falls below it on the way, which takes energy out too. (4) ACC and its quadtree:
+  a theta below 1 lowers the wave limit to 2 g h dt^2 / dx^2 < theta, so a face's weight stays above
+  2.2 g h dt^2 / dx^2 (1 in the deepest water at cfl 0.7, theta as given in shallow water). (5) A level
+  edge's faces, too, are updated once a full step. Where knots split it they see the level's mean about
+  the step's middle, under a triangle two steps wide (`a9_hat`, `nit_hat`), and a point level's cell goes
+  straight to that mean, so swell finer than the step averages out instead of folding into slow waves.
+  With 0.5 m of swell of 5 to 15 s, a reading a second, on a 1.5 m surge at the end of a
+  10 m deep channel of 90 m cells, ACC's highest level is within 7 cm of FV1's (11.55 to 11.59 m). Such a
+  swell itself is not on the grid: add its run-up separately. Random noise in a gauge's record does not
+  average out, as part of it is slower than the step: 0.2 m of it (standard deviation, a reading a second)
+  on that surge raised the highest level by 0.38 to 0.53 m in ACC, at cfl 0.3 too, by 0.38 to 0.51 m in
+  NIT and by 0.15 to 0.20 m in FV1. Smooth such a record before the run. (6) The full step ends where a
+  gate moves suddenly, by over a tenth of its largest opening within 10 s (`structure.sudden_times`), and the faces
+  are updated anew. A gate that moves slower acts from the next full step.
+  *What moves.* Pools that rang: the three above now read 9.1 m, 0.17 m of rise (as cfl 0.3 does), and
+  no breach. On the six standard cases (cases.py) peak depths move as follows, against 14.16.2:
+
+  | Setting | Largest change | Cells moved over 1 cm |
+  |---|---|---|
+  | theta 1 (ACC, NIT), cfl 0.7 and 0.3, five cases | 7 mm | none |
+  | theta 1, `level_pool_lake`: first splash on a dry bed | -0.06 m | 4 to 8 round the source |
+  | theta 0.7, cfl 0.7: cell, lake, diagonal | -0.18 m | 1 to 9, nearly all round the source |
+  | theta 0.7, valley, cfl 0.7 and 0.3 | -0.11 m at the source | 97 and 122, the rest within 3 cm, more up than down |
+  | theta 0.7, cfl 0.7: `compact` | -0.13 m | 275 (RMSE to FV1 0.015 -> 0.013 m) |
+  | theta 0.7, cfl 0.7: `nested`, which rang | -0.49 m | 216 (RMSE to FV1 0.049 -> 0.002 m) |
+  | theta 0.7, cfl 0.3, the other five | -0.13 m | 0 to 6, nearly all round the source |
+
+  Peak speed (`.maxVc`, m/s) and peak depth x speed (`.maxDV`, m2/s) move more, against 14.19.1 at cfl
+  0.7. They fall at the first splash of a source on a dry bed, and in the basin that rang:
+
+  | Setting | Largest change of `.maxVc` | Largest change of `.maxDV` |
+  |---|---|---|
+  | ACC, theta 1 | lake 5.44 -> 3.18, nested 6.33 -> 5.42, valley 5.27 -> 4.98, the others under 0.01 | lake 5.67 -> 4.44, nested 1.62 -> 0.93, valley 1.39 -> 1.29, the others under 0.01 |
+  | ACC, theta 0.7 | lake 3.78 -> 2.32, nested 1.72 -> 0.36, the others under 0.3 | nested 9.32 -> 0.08, lake 5.67 -> 4.44, diagonal 10.71 -> 9.98, valley and compact 0.44, cell 0.09 |
+  | NIT | 0.05 (diagonal), the others under 0.01 | 0.06 (diagonal), the others under 0.01 |
+
+  At theta 1 14 to 25 cells of the lake, the nested basin and the valley move by over 0.1 m/s.
+
+  The lower peaks round a source at theta 0.7 were the depth of the one step cut short at an event: in
+  the diagonal valley 3.08 m for a step or two amid 2.86 m, now 2.90 m amid 2.87 m.
+  Behind a dam-break front at theta 1 the peaks are near the solver's own small-step ones, and mostly a
+  little below 14.16.2's: 200 m down from 6 m on a dry bed ACC reads 5.44 m (5.82 before, 5.67 at cfl
+  0.1, FV1 2.84); down a rough valley of 30 m cells, 10 m behind the dam, NIT reads 7.21 and 5.45 m
+  (7.59 and 5.62 before, 7.48 and 5.54 at cfl 0.1, FV1 5.08 and 4.43).
+  Not every such run is that tame. Where a sudden dam break several metres deep runs over rough ground
+  with a low n (11.6 m of water, n 0.04 and 10.5 m, n 0.03, on a dry bed with 0.1 m of roughness, 10 m
+  cells), the snapshot interval alone moves ACC's theta 1 peaks by over a metre in 5 to 11 % of the
+  wet cells (up to 5.7 m; 3 to 5 % of them before) and NIT's by up to 1 m (4.5 m before). ACC's mean
+  peak over the flooded land is then not its own cfl 0.1 run's either: 0.6 to 1.1 m lower in a channel, 0.4
+  to 0.5 m lower down a 0.3 % slope, up to 0.2 m lower through a gap or from a round pool, and from
+  0.2 m lower to 0.5 m higher where the roughness is normally distributed (sd 0.1 m). Against 14.19.1 the
+  peaks behind such fronts come down by 0.35 to 0.8 m in the channel, 0.4 to 0.5 m on the slope and 0.2 m
+  through the gap, and go up by 0.1 to 0.35 m in the other two. All of these peaks are far too high (12 to
+  14 m where FV1 reads 5.8 m). With n 0.06 no cell moved by a metre. Use FV1 for a sudden dam break.
+  *Rain and inflow in float32* (ACC, its quadtree and NIT on a GPU, and the float32 CPU builds). Up to
+  14.19.1 a depth was rounded at each step, and at a constant step a cell rounds the same few micrometres
+  the same way each time. Rain of which a step is less than half the spacing of float32 numbers at the depth
+  was lost whole, with no warning: a reservoir 90 m deep rose 0 m in 300 mm of rain, and its breach waiting
+  on `trigger_level_m` never fired. A pool that also takes the runoff of its banks lost 41 % of the rain at
+  theta 1 (10 m cells; up to 20 mm/h on 70 m of water, up to 5 mm/h on 20 m), up to 88 % on 300 m, and
+  gained 39 % in one case; at theta 0.7 it lost up to 87 % on 150 m and 95 % on 300 m. ACC and its quadtree
+  now keep, for each cell, what rounding left over of its depth, and add it at the next step (`a9_add`:
+  rain, the flow between cells and inflows alike; one more number a cell, saved in restart files). Measured
+  over two hours of rain in float32:
+
+  | Case | Error of the rain or inflow booked |
+  |---|---|
+  | still pools 0 to 300 m deep, 2 to 100 mm/h, 10 and 90 m cells | 0.1 % at most |
+  | pools 5 to 300 m deep with runoff, 1 to 100 mm/h, theta 1 | 0.01 % at most |
+  | the same, theta 0.7 and 0.5 | 0.12 % at most, under 0.02 mm on the pool |
+  | 1 to 10 m3/s for an hour into a closed lake of 13 km2, 20 to 70 m deep, 90 m cells, theta 1 and 0.7 | 0.2 % at most |
+  | the same, 0.1 m3/s | 2 % at most (all of it lost at theta 0.7 in 14.19.1, and 89 to 99 % of 1 m3/s) |
+  | the same, 0.01 m3/s (36 m3 in all) | 1 % at theta 1, up to 71 % at 0.7 |
+
+  What is left is under half the spacing of float32 numbers per cell (4 micrometres at 70 m), which a cell
+  still keeps when the run ends. The mass balance shows it. Every float32 result of ACC and its quadtree
+  moves by a rounding for it, with or without rain; the float64 ones do not. NIT keeps a volume per coarse
+  cell and had it too: 5 mm/h on 17 m of water was lost whole at 5 m coarse cells and came out two thirds
+  too much at 10 m, and on 40 m or more it was lost whole. There each cell now takes its rain in parcels its
+  volume adds without rounding, and keeps the rest, less than one parcel (under 0.03 mm of rain on 100 m of
+  water), for its next step: still pools up to 300 m deep, and one with runoff and losses, hold all the rain
+  booked to 1 part in 10^5. The float64 CPU engines did not have this and add rain as before.
+  NIT's inflows are not kept so. In float32 it still loses a small one into a large deep lake (13 km2, 90 m
+  coarse cells, an hour): of 0.1 m3/s 5 % at 40 m, 8 % at 70 m and all at 150 m; of 0.01 m3/s (36 m3 in all)
+  all from 40 m on. 1 m3/s came within 1.5 % and 10 m3/s within 0.15 %.
+  Return flow (`return_frac`) was lost too, in every float32 solver, and nothing showed it: what comes back in
+  one `lossint` is a few micrometres, and on 150 m of water 10 and 15 mm of it came to 0, on 70 m 44 mm
+  to 17 (ACC). Each cell is now owed what has not landed, and gets it with the next interval's: 1 to
+  12.5 mm/h on 5 to 300 m come back to 0.02 mm in ACC, `accq` and NIT, and FV1 no longer loses it on deep water.
+  *The finite-volume solvers (Boann 16.0.0).* FV1, FV2, DG2 and `fvq` compute in float32 on every backend, the
+  CPU included, and up to 15.0.0 lost rain on deep water, or made it, and not only a light one. What a flat
+  closed pool gained of half an hour's rain then, on cells of 10, 30 and 90 m (FV2 and `fvq` as FV1):
+
+  | Rain | FV1, 15.0.0 | DG2, 15.0.0 | all four, 16.0.0 |
+  |---|---|---|---|
+  | 2 mm/h on 5 m of water | 134, 89, 104 % | 180, 120, 100 % | 100.0 % |
+  | 5 mm/h on 20 m | 0, 143, 95 % | 0, 192, 128 % | 100.0 % |
+  | 20 mm/h on 70 m | 0, 0, 89 % | 0, 0, 120 % | 100.0 % |
+  | 100 mm/h on 70 m | 160, 107, 107 % | 0, 72, 96 % | 100.0 % |
+  | 100 mm/h on 90 m | 181, 121, 101 % | 0, 82, 109 % | 100.0 % |
+
+  Of 300 mm in a day the 90 m deep reservoir rose 0 m on 30 m cells in FV1 and DG2; it now rises 0.300 m in all
+  four, on 30 and 90 m cells, and a breach waiting on `trigger_level_m` fires. In a run where rain falls each
+  cell keeps what rounding leaves over of its depth and adds it at the next step (`mf_add`; `mf_add_rk` through
+  FV2's and DG2's two stages): rain, its share under `losses`, the flow between cells and inflows alike. On
+  still pools 0 to 300 m deep, cells of 2 to 90 m and 1 to 200 mm/h for up to half an hour, with and without losses
+  and run-on, the CPU build and OpenCL were off by no more than half the spacing of float32 numbers a cell
+  (4 micrometres at 70 m), which a cell still keeps when the run ends, and 0.1 % of the rain. The runoff of a pool's
+  banks, of which FV1 lost up to 94 %, and an inflow while it rains are kept too. On rain decks
+  without deep water peak depths move by up to 1 mm and speeds by up to 0.001 m/s. With a pool 20 or 90 m deep in
+  the grid (1 to 300 mm/h for 15 minutes, cells of 5 and 30 m) the pool's level moved by the rain regained or no
+  longer made, up to 0.05 m, depths elsewhere by a few mm, and speeds by up to 0.02 m/s, in DG2 0.04 m/s. It
+  takes one more number a cell in FV1 and `fvq`, two in FV2 and DG2 (2 to 9 % of the grids' memory), and no run
+  time that could be measured. Restart files hold them.
+  *Without rain*, in runs whose rain or melt series is never above 0, these four compute as before, bit for bit
+  (a melt series above 0 counts even where there is no snow to melt), and so *still lose a small inflow, or thin
+  runoff, into deep water*. FV1 kept, of an hour's inflow at one cell of a closed lake of 3.2 km2 (90 m cells): of
+  0.1 m3/s 5 % at 20 m and none at 70 m; of 1 m3/s 95 % at 20 m, 2 % at 70 m and 1 % at 150 m; of 10 m3/s 101, 105
+  and 72 %. FV2 kept 62 % of 1 m3/s at 20 m and 2 % of 10 m3/s at 150 m. Of 12 hours' inflow into
+  the same lake:
+
+  | Inflow | FV1, `fvq` | FV2 | DG2 | ACC |
+  |---|---|---|---|---|
+  | 1 m3/s, 20 m deep | 94.9 % | 57.9 % | 42.8 % | 100.0 % |
+  | 3 m3/s, 20 m | 97.6 % | 106.8 % | 98.1 % | 100.0 % |
+  | 1 m3/s, 70 m | 0.2 % | 0.1 % | 0.1 % | 100.0 % |
+  | 3 m3/s, 70 m | 4.5 % | 0.5 % | 0.3 % | 100.0 % |
+
+  Use ACC for these. `run.json` and the console warn where the volume error is over 5 % of the rain, or since
+  16.0.0 of the inflow (and over 0.01 % of all the water: 9 mm on 90 m), in any solver. They cannot where the
+  pool is a small part of a grid whose other cells keep their water, and an inflow under 0.01 % of the water is
+  too small to be named.
+  *NIT in float32* also keeps its clock to the time the steps add up to: it rounded each constant step the
+  same way and ran up to 1.6 % fast or slow over days, and an inflow's volume with it (now under 0.001 %
+  over 72 h). And it lands on snapshots and a `sim_time` float32 cannot hold exactly, 600.1 s say, where
+  it stopped with "made no progress".
+  *Cost.* Up to 11 % more steps on the standard cases and one-hour dam breaks (a quarter fewer where the
+  old run rang); up to 30 % more on dam breaks of a minute or two; and up to about 90 % more where events
+  are closer together than the step, since each one stops it.
+  *What is still not cured.* Where a second, fast and uneven flow on the same grid makes the wave limit
+  flutter, the held step keeps changing, and each change takes something out of a short wave elsewhere: a
+  hump 3 cells wide that ran 120 cells down a 10 m deep lake beside a steep stream rose 0.70 m at the far
+  wall in ACC and 0.75 m in NIT (0.82 and 0.87 in 14.19.1; 0.85 and 0.92 without the stream), and after 300
+  cells 0.56 and 0.63 m (0.66 and 0.75; 0.72 and 0.84). At cfl 0.3 it is 0.75 and 0.80, and 0.60 and 0.68 m.
+  A hump 8 cells wide lost 4 %. For a landslide wave or a short surge on a lake use cfl 0.3 and put the
+  stream on a grid of its own, or use FV1. Behind a dam-break front the scheme itself overshoots at theta 1, at any
+  cfl (it has no advection term): use FV1 there. At theta below 1 the depth of an inflow cell still
+  depends on the step (2.0 m at cfl 0.7, 2.7 m at cfl 0.3, FV1 2.6 m in `breach_inflow_cell`). A shock
+  over rough ground at theta 1 can still grow a rounding to decimetres, and in the cases above to metres:
+  a run with a series that varies can differ so from the same run cut into
+  other batches. And a true breach is found when ACC's own runoff fills the pool, which over a flat
+  plateau is 9 to 14 % later than FV1's, as it was.
 - **Friction on the new discharge (Boann 13.0.0; ACC and NIT).** The face update
   `q (1 + c |q|) = q_old - g h dt S`, `c = g dt n^2 h^(-7/3)` (NIT: `g dt n^2 h / K^2`), is solved
   exactly, `q = 2 num / (1 + sqrt(1 + 4 c |num|))`; with 2-D friction a second pass takes the
@@ -416,7 +738,9 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
   [length=end-to-end] [n=0.013] [ke=from inlet] [inlet=box_wingwall_30_75|...] [wall=0.15]
   [br=0] [tr=0] [bm=area|energy]`
   (metres, map coordinates; the ends are just outside the embankment toes; `rise` is the pipe
-  diameter). An empty file changes nothing. Optional .par keys: `culvert_coupling patch|cell`
+  diameter). Every number must be finite, `length` and `n` above 0, `ke` and `wall` 0 or more; any
+  other value stops the run with the file, the line and the key (16.0.1). An empty file changes
+  nothing. Optional .par keys: `culvert_coupling patch|cell`
   (default patch; cell = one cell each end, for comparison only), `culvert_sense` (m from each
   patch to the cells the levels are read on; default the rise, at least one cell; 0 = the
   patches themselves), `culvert_relax` (s, default 10), `culvert_drawcap` (default 0.5),
@@ -478,8 +802,9 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
     at rest; flat channel (FV1, 3.3, 1 and 0.37 m cells: the opening 1 to 9.5 cells wide) within 1 mm of the HDS-5 headwater; road-fill
     valley (2.4 x 1.8 m box, 25 m3/s): peak culvert Q / pool NIT 2 m r = 1 and r = 4 11.27 /
     11.058 m, NIT 4 m r = 2 11.32 / 11.058, FV1 4 m 11.28 / 11.053, ACC 2 m 11.27 / 11.058
-    (an independent 2-D model's culvert, 4 m cells: 11.23 / 11.060; see docs/CHANGELOG.md). NIT on the flat 0.008-n channel rings (as ACC does at theta 1; NIT
-    has no theta), so its pool there is 8-14 cm above HDS-5: use the valley numbers for NIT.
+    (an independent 2-D model's culvert, 4 m cells: 11.23 / 11.060; see docs/CHANGELOG.md). On the flat 0.008-n
+    channel NIT's pool is 1.5 cm (r = 1) and 4.6 cm (r = 2) above HDS-5 and ACC's at theta 1 1.1 cm; up
+    to 14.19.1, where the channel rang, 14, 10 and 14 cm.
     Every output of decks without culverts is byte-identical to the base on NIT (float64 and
     float32), FV1, FV2 and DG2.
 - **DG2 (Boann 14.4.0).** The same culvert file, keys, tables, limits and blockage as FV1.
@@ -616,8 +941,9 @@ the area to float32 rounding and is FV1's volume bit for bit; on the 200 m kinem
 1 % DG2 drains 0.952 / 0.928 of the rain against FV1's 0.955 / 0.930 and the exact kinematic plane's
 0.964 / 0.942, its peak depths within 2 mm of FV1's; a zero rain writes the same files as none; a
 rain run with losses resumes from a restart bit for bit; the losses and return-flow tests pass on
-DG2. A deck without rain runs as before on FV1, FV2 and DG2 (byte-identical to 14.7.0). FV2 and
-sub-grid FV still stop with a message on a rain deck.
+DG2. Since 16.0.0 rain on deep water is kept (see "Rain and inflow in float32"). A deck without rain
+runs as before on FV1, FV2 and DG2 (byte-identical to 14.7.0). Only sub-grid FV still stops with a
+message on a rain deck.
 
 ## Ice cover, depth-varying n and DG2 eddy viscosity (Boann 14.6.0)
 
@@ -877,11 +1203,38 @@ every solver that cuts the notch (FV1 / FV2 / DG2, ACC, `fvq`, `accq`):
 
 Without `trigger_level_m` nothing changes. With it, `start_s` becomes the earliest time the
 breach may start, and the level is checked at `start_s`, `start_s + update_s`, ... (the bed-update
-times the run already lands on). The level read is the highest water surface over the wet cells
-among the breach cells and their four neighbours, so it sees the pool against the embankment
-before it overtops; a level at the crest means "fail once overtopped". The breach starts at the
-first check where the level has stood at or above `trigger_level_m` for `trigger_duration_s`
-(resolved to `update_s`; a dip below resets the clock), then forms exactly as a fixed-start
+times the run already lands on). The level read is the highest water surface at the breach cells
+and their four neighbours, so it sees the pool against the embankment before it overtops; a level
+at the crest means "fail once overtopped".
+
+Once rain or snowmelt starts to fall every cell is wet, and the film on a dry crest or abutment used
+to start the breach. From then on only standing water counts (Boann 14.16.2). Neighbouring cells with
+0.05 m of water or more, the surface of each above the bed of the other, make a body of water; it is
+standing water where it is 0.3 m deep or covers 1000 m2 (and 5 cells), counted within 200 m of the
+breach cells (5 cells if that is more). Its level is read where it reaches the breach cells or their
+neighbours, whatever their bed. A body that covers 1000 m2 or is 1 m deep is also followed over the
+sheet it runs onto, 0.01 m deep or more, at a level that never rises on the way, so shallow
+overtopping of a wide crest is seen. The breach starts early in three cases: rain ponded 0.3 m deep in
+a hollow at the breach; a pond of 1000 m2 or more, however shallow (0.05 m, such as a rutted crest
+road holds in a heavy storm), or 1 m deep, within 200 m and joined to the breach by water 0.01 m
+deep or more; and, for a trigger below the crest, rain ponded on the land side. It starts late, or
+never where the water stays under these depths, in three:
+
+- the water over the crest is under 0.01 m deep;
+- the pool covers less than 1000 m2 (on cells over 14 m, less than 5 cells) and is under 0.3 m deep, or
+  is under 1 m deep with less than 0.05 m over the crest;
+- the flood beside the bank is under 0.3 m deep (1 m where no breach cell touches it) and runs down ground that drops more from cell to cell
+  than the water is deep (0.25 m of water on 20 m cells: slopes over about 1.2 %). Each step then counts
+  as a body of its own, however large the flood is.
+
+List every cell higher than `invert_final_m` that the notch has to cut: the crest and the slopes on
+both sides of it. Only listed cells are lowered, with no warning for one left out. Those on the river
+side meet the pool itself, which avoids most late starts.
+Look in `run.json`: it warns when a trigger never fired. For the third case use smaller cells, or a breach
+without a trigger that starts at a set time.
+
+The breach starts at the first check where the level has stood at or above `trigger_level_m` for
+`trigger_duration_s` (resolved to `update_s`; a dip below resets the clock), then forms exactly as a fixed-start
 breach from that time. A check that falls on `sim_time` counts in every solver (the FV family
 makes it after its last step). A level never reached leaves the bed alone; the run record's breach entry
 (FV family) or `breach_trigger` (ACC family) gives `triggered_at_s` (null when never met) and the
@@ -991,6 +1344,7 @@ breaklinefile fills.geojson     # LineString / MultiLineString features, or text
 breaklinedem lidar1m.asc        # optional: where crests come from when the lines carry no z
 breakline_width 6               # m: the transect across the line searched for the top (default 6)
 breakline_heights metres        # optional: keep heights that are metres but read as feet (Units)
+breakline_weir_c 1.35           # optional: C of the lines that give no weir_c (default 1.7046)
 ```
 
 - **Snapping.** The line becomes a staircase of cell edges from corner to corner (the walk the
@@ -1028,6 +1382,16 @@ breakline_heights metres        # optional: keep heights that are metres but rea
   pool within 2.9 cm of the 1 m grid's, arrival 14 % early.
 - **Sub-grid FV (14.11.0)**: the crest raises its coarse face's sub-edge sills (see "Structures,
   culverts, bridges and breaklines on sub-grid FV").
+- **Weir coefficient (14.17.0).** A `weir_c` property on a feature, or `breakline_weir_c` for every
+  line without one, replaces 1.7046 (the 1.705 above) in the cap: metric, 0.5 to 2.3. A rough 6 m
+  levee passes about 1.35 at 0.35 m of head. Set it where the cells are wider than the embankment;
+  on finer cells the terrain already holds part of the bank. A value above 2.3 (US customary road
+  weirs) stops, one above 1.7046 warns. Where two lines share a face the higher crest keeps its own.
+  ACC, FV1, FV2, DG2 and sub-grid FV run it; `boann mesh` and the quadtree engines stop. On the FV
+  family the upstream cell then keeps the full water pressure where the cap binds
+  (`mf_crest_push`), so any value but exactly 1.7046 also moves the pool up about 2 cm (1 m2/s over
+  a 1 m crest, 2 m cells). H is the water level, not the energy level, so a river along a levee does
+  not raise the flow over it as it does over a `weir` in the structurefile.
 - **Other engines.** NIT stops with a message on a breakline deck.
 - **Units** (Boann 14.1.0, the DEM unit contract). The deck's `z_units` / `xy_units` cover the
   breaklines. Crest heights (vertex z, `crest_z`, the `breaklinedem`) are metres on the DEM's
@@ -1134,7 +1498,8 @@ breakline_heights metres        # optional: keep heights that are metres but rea
   1000 m channel on a 10 m grid holds the pool within 5 cm of the 1 m grid (ACC 0-5 cm, flood at
   x = 700 m on time; FV1 3-4 cm, 21 % early, which the cap does not change), where the 10 m grid without the line drains it
   half a metre too low.
-- TOML: `[sources] breaklines` and `breakline_dem`; `breakline_width` goes in `[solver]`.
+- TOML: `[sources] breaklines` and `breakline_dem`; `breakline_width` and `breakline_weir_c`
+  go in `[solver]`.
 
 ## Weirs, roads, gates and pumps (`structurefile`; ACC, NIT and FV1, Boann 14.3.0; DG2, Boann 14.9.0; FV2, Boann 14.10.0)
 
@@ -1151,7 +1516,7 @@ structurefile works.geojson
 |---|---|---|
 | `weir` | `crest_z` (or line z, or `breaklinedem`), `c` (1.705), `n` (1.5) | q = C H^1.5 (1 - (Hd/H)^n)^0.385, linear to 0 past Hd/H 0.95 |
 | `road` | as weir, `c` 1.656 (HDS-5 Cr in SI), `culvert` (name in the culvert file) | the weir law; reported with its culvert as one crossing |
-| `gate` | `sill` (or the face bed), `opening` (m, or [[hours, m], ...]), `cc` / `cs` (0.61), `width` | the sill weir while H <= a; above it the smaller of the weir and the gate: free Cc a sqrt(2gH)/sqrt(1+Cc a/H), submerged Cs a sqrt(2g(H-Hd)), blended over 5 % of a |
+| `gate` | `sill` (or the face bed), `opening` (m, or [[hours, m], ...]; two entries at one time are a sudden step, in the order written), `cc` / `cs` (0.61), `width` | the sill weir while H <= a; above it the smaller of the weir and the gate: free Cc a sqrt(2gH)/sqrt(1+Cc a/H), submerged Cs a sqrt(2g(H-Hd)), blended over 5 % of a |
 | `pump` | line from intake to outlet; `on`, `off`, `curve` [[lift m, Q m3/s], ...] or `q`, `radius` | Q from the curve at the static lift while running |
 
 - **Head.** H is on the upstream energy level (level + approach velocity head, at most half the
@@ -1335,9 +1700,10 @@ DEM cells.
   0.537, 90 m 0.441 -> 0.465; Soukup 16 m 0.476 -> 0.501, 32 m 0.390 -> 0.428; depth RMSE 20-30 %
   lower. A small gain: the coarse run's cell size matters far more (NIT at 30 m 0.73 against ACC
   at 30 m 0.54 on Absaraka), and NIT's `.max` is already drawn on the fine terrain.
-- **Time step** `alpha dx / max(sqrt(g h) + |u|)`, alpha = min(cfl, 0.7), also held by each wet
-  face's storage; the step's inflow counts as available water, so a breach cell's depth does not
-  depend on cfl. Not for in-terrain breaches (`breachfile` is refused).
+- **Time step** `alpha dx / max(sqrt(g h) + |u|)`, alpha = min(cfl, 0.7), also held by each wet face's
+  storage. The full step is held through events, which only stop it on the way (15.0.0; see "Deep
+  water and the wave limit" under the ACC engine). The step's inflow counts as available water, so a
+  breach cell's depth does not depend on cfl. Not for in-terrain breaches (`breachfile` is refused).
 - One kernel source (`kernels_nit.metal`) runs float32 on the Apple GPU and float64 on the CPU
   (`cpu_kernels_nit.cpp`; `cpu_kernels_nit_f32.cpp` is the float32 CPU build the tests compare).
   Reductions run row by row, so the CPU build equals one core bit for bit at any thread count.
@@ -1432,8 +1798,8 @@ forward Euler in time:
   a dam-break film's momentum at the front.
 - **Rainfall on FV2 (Boann 14.10.0)**: FV1's single-rate series, sampled at the step start, adds
   rate x dt of depth to every valid cell at each SSP-RK2 stage (so the blend books rate x dt),
-  times each cell's share under `losses`. A flat closed box matches ACC within 1e-6 m. DG2 and
-  sub-grid FV stop with a message on a rainfall deck.
+  times each cell's share under `losses`. A flat closed box matches ACC within 1e-6 m. Only
+  sub-grid FV stops with a message on a rainfall deck.
 - **FV2 friction inside each RK2 stage (Boann 8.11.0)**: `U* = F(U^n + dt L(U^n))`,
   `U^{n+1} = ½ U^n + ½ F(U* + dt L(U*))`. With friction only on the blended step, the frictionless
   predictor drove a thin sheet on a slope 10–20× past its steady speed and the corrector's fluxes
@@ -1445,14 +1811,31 @@ forward Euler in time:
   depths go to HLLC; its bed terms enter only the element-average momentum equation; the slope
   (first-moment) equations take the Audusse form `½ g (h_edge² − s²)` with the reconstructed face
   depth `s`, so the reconstruction never forces a uniform sheet's discharge slope. `k_faces_dg2`
-  stores each face's four bed terms in the face buffer `fs` (the last free Metal slot), so
+  stores each face's four bed terms, with its normal-momentum flux added, in the face buffer `fs` (the last free Metal slot), so
   `k_cont_dg2` never reads a neighbour's state while the neighbours are being updated. Manning
   friction acts inside each SSP-RK2 stage, piecewise planar (as FV2). An inflow-fed sheet on 2 %
   and 30 % planes sits within 0.45 % of normal depth with the default limiter (was −45 % to
   +266 %); without the limiter the 5 and 10 m cases hold too, while 1 m cells and 50 mm sheets hit
   unlimited DG2's float32 slope noise, as before.
 - `dt = min(initial_tstep, cfl · dx / max_cell(|u|+c, |v|+c))`, `cfl` capped at 0.45 (the 2-D
-  explicit stability limit), computed on the GPU every step. FREE edges let water out only, and
+  explicit stability limit), computed on the GPU every step. That is the speed of the water already
+  there. Where a point source would more than double the depth of its cell in the step, the wave
+  speed of the depth it reaches counts too (`mf_src_dt`; FV2 and DG2 from 15.0.1, FV1, `fvq` and
+  sub-grid FV from 16.0.2): the first step of an inflow on dry ground used to be `initial_tstep`
+  long whatever the inflow. The peak in the source cell was then too high (22 m for 5.3 m on FV1 in
+  `test_boann_first_step.py`'s case at `initial_tstep` 10), and the depth clip could make water: on
+  FV2 and DG2 with any large sudden inflow, on FV1 and `fvq` less, and most where it then fell at
+  once. Where the source cell is on a FREE edge whose ground falls outward, FV1 and `fvq` count the
+  outflow speed too, also after the inflow stops (several times the steps on a steep edge); on FV2
+  and DG2 keep a point inflow a cell or more inside such an edge, or they can make water there.
+  Sub-grid FV
+  takes the rule by volume, on the wet part of the cell, and for the largest inflow in the step
+  (`mf_src_dt_sub`, `mf_series_max`); while its source cell is still dry it takes short steps from
+  up to `initial_tstep` before the inflow starts. A peak shorter than its step can still be missed
+  (the run warns). On steep ground its later
+  steps can still be coarse: on a 20 % slope under 40 and 80 m cells (r = 4 and 8) peaks well below
+  the source were 0.8 and 1.6 m off; `cfl` 0.2 or `initial_tstep` 1 brought both within 0.4 m.
+  FREE edges let water out only, and
   (14.0.0) the ground and the water go on past them: the edge face is solved like an interior face
   against a ghost one cell out whose bed keeps the bed's fall to the edge and whose surface falls
   by that or by the surface's own fall into the edge cell, whichever is more; the edge cell keeps

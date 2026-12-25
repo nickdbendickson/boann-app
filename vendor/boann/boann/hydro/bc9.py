@@ -147,9 +147,29 @@ def write_asc(path, data, grid, fmt="%.3f", nodata=-9999.0):
 # ---------------------------------------------------------------------------------------------
 # time series
 
+def side_values(t, ts, vs, right, tol=0.0):
+    """The series (times ts, values vs) at time(s) t: np.interp, but where two or more knots lie
+    within tol of t (a sudden step) the value after the step (right) or before it. np.interp
+    itself gives the value after, so a line drawn to a step's time would ramp into the step."""
+    t = np.asarray(t, np.float64)
+    lo = np.searchsorted(ts, t - tol, "left")
+    hi = np.searchsorted(ts, t + tol, "right")
+    out = np.interp(t, ts, vs)
+    step = hi - lo > 1
+    if np.any(step):
+        k = np.where(step, hi - 1 if right else lo, 0)
+        out = np.where(step, np.asarray(vs, np.float64)[k], out)
+    return out
+
+
+def side_tol(t):
+    """How far a run may be from a knot and still count as on it (s), as the engines' event loops."""
+    return 1e-9 * max(1.0, abs(t))
+
+
 class Series:
     """A piecewise-linear time series, held at its end values outside its knots (spec, "Time
-    series, sources and step order")."""
+    series, sources and step order"). Two knots at one time are a sudden step there."""
 
     def __init__(self, name, t, v):
         self.name = name
@@ -164,6 +184,12 @@ class Series:
 
     def sample(self, t):
         return float(np.interp(float(t), self.t, self.v))
+
+    def ends(self, t0, t1):
+        """The values at the ends of [t0, t1] as seen from inside it: after a sudden step (two
+        knots at one time) at t0, before one at t1."""
+        return (float(side_values(t0, self.t, self.v, True, side_tol(t0))),
+                float(side_values(t1, self.t, self.v, False, side_tol(t1))))
 
     def sample_mid(self, t, dt):
         """The value at the step midpoint t + dt/2. With every step ending on a knot, this times
@@ -591,7 +617,7 @@ class Breach:
     rows, cols, offset: the listed cells and their signed distance along the crest from the notch
     centre (m). pool_mask: bool (ny, nx), True inside the reservoir."""
 
-    def __init__(self, spec, grid, rows, cols, offset, pool_mask, path):
+    def __init__(self, spec, grid, rows, cols, offset, pool_mask, path, rain=math.inf):
         self.path = path
         self.grid = grid
         self.start_s = float(spec["start_s"])
@@ -610,20 +636,20 @@ class Breach:
         except btr.TriggerError as e:
             raise DeckError("{}: {}".format(path, e))
         if self.trigger is not None:
-            self.watch_rows, self.watch_cols = btr.watch_cells(rows, cols, grid.valid)
+            self.watch = btr.Watch(rows, cols, grid.valid, grid.dx, rain)
+            self.watch_rows, self.watch_cols = self.watch.rows, self.watch.cols
 
     def waiting(self):
         """True while a level trigger has not started the breach (the bed is not touched)."""
         return self.trigger is not None and self.trigger.fired_at is None
 
     def check(self, t, h, z):
-        """At a bed-update time t, before apply: feed the level trigger the highest water
-        surface on the watch cells (h, z: depths and beds at watch_rows, watch_cols). Once it
+        """At a bed-update time t, before apply: feed the level trigger the water
+        level at the breach (h, z: depths and beds at watch_rows, watch_cols). Once it
         fires the breach starts at t and forms as a fixed start_s breach from there."""
         if not self.waiting():
             return
-        from . import breach_trigger as btr
-        if self.trigger.observe(t, btr.surface(h, z)):
+        if self.trigger.observe(t, self.watch.surface(h, z, t)):
             self.start_s = float(t)
 
     def stats(self):
@@ -682,8 +708,10 @@ def refuse_breach(solver):
                         "the start (use acc, fv1, fv2 or dg2)".format(solver))
 
 
-def load_breach(path, grid, solver=None):
-    """Breach from a <name>.breach.json; the pool_mask ASC is read from the JSON's folder."""
+def load_breach(path, grid, solver=None, rain=math.inf):
+    """Breach from a <name>.breach.json; the pool_mask ASC is read from the JSON's folder.
+    rain: when rain or snowmelt starts to fall (s; what a level trigger then reads:
+    breach_trigger.falls_from)."""
     if solver is not None:
         refuse_breach(solver)
     try:
@@ -741,7 +769,7 @@ def load_breach(path, grid, solver=None):
             mask_path, m.shape, (grid.ny, grid.nx)))
     nod = float(head.get("nodata_value", -9999))
     pool = (m == 1.0) & (m != nod) & grid.valid
-    return Breach(spec, grid, rows, cols, arr[:, 2].copy(), pool, path)
+    return Breach(spec, grid, rows, cols, arr[:, 2].copy(), pool, path, rain)
 
 
 class PoolLog:

@@ -25,12 +25,19 @@ result changes with it on or off.
 DAMSAFETY_MF_TG=WxH (Metal only, for speed tests) sets the threadgroup size of every kernel in
 place of the default execution width x up to 8 rows. The grids do not change with it; the
 outflow and clipped totals are summed per SIMD group before rounding, so they can move by a
-rounding unit."""
+rounding unit.
+
+DAMSAFETY_MF_METAL_MEM (Metal only; Boann 14.18.0) says where the grids live: shared (the default)
+is one copy the host and the GPU both use; private keeps them in the GPU's own memory, with a host
+copy moved on demand; auto is private on a GPU with its own memory (an AMD card in an Intel Mac),
+shared elsewhere. On such a card shared grids stay in the computer's memory and every kernel
+reads and writes them across the PCIe bus. The kernels and their order are the same."""
 import ctypes
 import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +45,8 @@ import tempfile
 import time
 
 import numpy as np
+
+from . import precision
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHIM = os.path.join(HERE, "mf_shim.h")
@@ -86,6 +95,11 @@ class BackendError(RuntimeError):
     pass
 
 
+class AutoGPUError(BackendError):
+    """The Intel Arc that 'auto' picked cannot hold this run's grids. Raised before a run writes
+    anything; the engines answer it by starting again on the CPU build."""
+
+
 class Params(ctypes.Structure):
     """struct Params of the FV-family kernels, field for field."""
     _fields_ = [(n, ctypes.c_uint32) for n in (
@@ -121,7 +135,7 @@ def _wl_counts(ny, nx, n_src, n_wl):
 
 
 def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
-                     loss=False, ndep=False):
+                     loss=False, ndep=False, rain=False):
     """[(name, dtype, count)] in the order of kernels_fv.metal's buffer indices 0..27.
     fxs / fys are the normal momentum flux + bed term seen by the face's + side cell (Boann 8.9.0,
     Xia et al. 2017 surface reconstruction: fxhu / fyhv carry the - side's), one float per face;
@@ -130,7 +144,8 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
     water-level faces in s_cell (plus one header word), one float each at the end of src, and the
     culvert block (n_cblock floats) after the series values in ser_q. loss (FV1 rainfall losses,
     Params.rain = 2): n2 carries a second grid, each cell's share of the rain (losses.py). ndep
-    (Boann 14.6.0): five more grids, the depth-varying n curves (roughness.kernel_grids)."""
+    (Boann 14.6.0): five more grids, the depth-varying n curves (roughness.kernel_grids). rain
+    (Boann 16.0.0): vmax carries a third grid, what rounding left over of each depth (mf_add)."""
     cells = ny * nx
     ndep_cells = 5 * cells if ndep else 0
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
@@ -141,7 +156,7 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
     f, u = np.float32, np.uint32
     return [("z", f, cells), ("n2", f, cells * (2 if loss else 1) + ndep_cells), ("h", f, cells),
             ("hu", f, cells), ("hv", f, cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
-            ("arr", f, cells), ("vmax", f, 2 * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:) peak depth x speed
+            ("arr", f, cells), ("vmax", f, (3 if rain else 2) * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:2 cells) peak depth x speed; then the leftovers (rain)
             ("s_cell", u, n_src), ("s_series", u, n_src), ("ser_off", u, n_series + 1),
             ("ser_t", f, n_values), ("ser_q", f, n_values + n_cblock), ("cursor", u, n_series),
             ("st", u, S_WORDS), ("fxh", f, xf), ("fxhu", f, xf), ("fxhv", f, xf),
@@ -151,7 +166,7 @@ def fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_
 
 
 def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
-                      split=False, loss=False):
+                      split=False, loss=False, rain=False):
     """[(name, dtype, count)] in the order of kernels_fv2.metal's buffer indices 0..29: the FV1
     layout without its tile buffers (0..23), the previous-step state h0/hu0/hv0 and the
     stage-start depth hs, then tseed/ton. Params is bound at 30 (30 buffers + Params = 31 slots,
@@ -162,10 +177,13 @@ def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n
     (bridges, breaklines and structures, Boann 14.10.0): hs carries one more float per x face then
     per y face past the cells, the + side's normal momentum surplus at a capped bridge or
     structure face (kernels_fv2.metal mf_fsplit). loss (rainfall losses, Boann 14.10.0): n2
-    carries FV1's second grid, each cell's share of the rain (Params.rain 2)."""
+    carries FV1's second grid, each cell's share of the rain (Params.rain 2). rain (Boann 16.0.0):
+    vmax carries a third and a fourth grid, what rounding left over of the depth in h and of the
+    one in h0 (mf_add_rk)."""
     cells = ny * nx
     f, u = np.float32, np.uint32
-    base = [b for b in fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl,
+    base = [("vmax", f, (4 if rain else 2) * cells) if b[0] == "vmax" else b
+            for b in fv_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl,
                                         n_culv_src=n_culv_src, n_cblock=n_cblock, loss=loss)
             if b[0] not in ("tseed", "ton", "fxs", "fys")]
     nhs = cells + (ny * (nx + 1) + (ny + 1) * nx if split else 0)
@@ -174,20 +192,21 @@ def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n
 
 
 def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
-                      loss=False, ndep=False):
+                      loss=False, ndep=False, rain=False):
     """[(name, dtype, count)] in the order of kernels_dg2.metal's buffer indices 0..29. The three
     conserved variables (Uh, Uhu, Uhv) and their previous-step RK2 copy (Uh0, Uhu0, Uhv0) are stored
     packed, three modal coefficients per cell (3*cells floats): [3 i + 0] element average, [3 i + 1]
     x-slope, [3 i + 2] y-slope. The bed z is piecewise constant (one float per cell). fs holds each
-    face's surface-reconstruction bed terms (Boann 12: four runs over the x faces, then four over the
-    y faces), written by k_faces_dg2 and read by k_cont_dg2. tseed and ton are the dry-tile skip.
+    face's surface-reconstruction bed terms plus its normal-momentum flux (Boann 12: four runs over
+    the x faces, then four over the y faces), written by k_faces_dg2 and read by k_cont_dg2. tseed and ton are the dry-tile skip.
     30 buffers plus Params at 30 fill Metal's 31-slot cap. Culverts (Boann 14.1.0) as FV1's:
     n_culv_src entries (plus one header word) after the sources and water-level faces in s_cell,
     one float each at the end of src, the culvert block (n_cblock floats) after the series values
     in ser_q; without them the layout is the one before. loss (Boann 14.8.0, rainfall losses,
     Params.rain = 2): n2 carries a second grid, each cell's share of the rain, as FV1's. ndep
     (Boann 14.6.0): five more grids after those, the depth-varying n curves
-    (roughness.kernel_grids)."""
+    (roughness.kernel_grids). rain (Boann 16.0.0): vmax carries FV2's two grids of leftovers, of
+    the averages in Uh and Uh0."""
     cells = ny * nx
     nsrcb, n_src = _wl_counts(ny, nx, n_src, n_wl)
     if n_culv_src:
@@ -199,7 +218,7 @@ def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n
     return [("z", f, cells), ("n2", f, cells * n2_grids), ("Uh", f, 3 * cells),
             ("Uhu", f, 3 * cells),
             ("Uhv", f, 3 * cells), ("src", f, nsrcb), ("hmax", f, cells), ("tmax", f, cells),
-            ("arr", f, cells), ("vmax", f, 2 * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:) peak depth x speed
+            ("arr", f, cells), ("vmax", f, (4 if rain else 2) * cells), ("ok", np.uint8, cells),  # vmax: [0:cells) peak speed; [cells:2 cells) peak depth x speed; then the leftovers (rain)
             ("s_cell", u, n_src), ("s_series", u, n_src), ("ser_off", u, n_series + 1),
             ("ser_t", f, n_values), ("ser_q", f, n_values + n_cblock), ("cursor", u, n_series),
             ("st", u, S_WORDS), ("fxh", f, xf), ("fxhu", f, xf), ("fxhv", f, xf),
@@ -217,8 +236,13 @@ class Spec:
     Spec; the default is this flood engine, so existing callers are unchanged."""
 
     def __init__(self, name, kernel_source, shim, cpu_source, kernels, params_cls, plan,
-                 tile_plan=None):
+                 tile_plan=None, real=np.float32, ocl_prelude=""):
         self.name = name
+        # the numbers the kernels compute in, and the #define that makes the OpenCL build double
+        # (ACC, accq, NIT); made_from: the spec a double one was made from (double_spec)
+        self.real = real
+        self.ocl_prelude = ocl_prelude
+        self.made_from = None
         # tile_plan(params) -> the dispatches that redraw the dry-tile skip's tiles, run before
         # the first step of every chunk (the ACC engine only; None = no skip on the GPU)
         self.tile_plan = tile_plan
@@ -228,6 +252,50 @@ class Spec:
         self.kernels = tuple(kernels)
         self.params_cls = params_cls
         self.plan = plan
+
+    @property
+    def base(self):
+        """The scheme's own spec: the one a double one was made from, else this one."""
+        return self.made_from or self
+
+    @property
+    def generated(self):
+        """True when the kernels' text is made from the float source (precision.to_double)."""
+        return self.made_from is not None
+
+    def text(self, path):
+        """A kernel or cpu_kernels file as this spec builds it, with LF line ends."""
+        with open(path, encoding="utf-8") as f:
+            s = f.read()
+        return precision.to_double(s) if self.generated else s
+
+
+_DOUBLE = {}
+
+
+def double_spec(spec):
+    """The double-precision twin of a finite-volume spec (precision.py), or spec when it is double."""
+    if spec.real == np.float64:
+        return spec
+    if spec.name not in _DOUBLE:
+        params = type("Params64", (ctypes.Structure,), {
+            "__doc__": "the same struct, its reals double",
+            "_fields_": [(n, ctypes.c_double if t is ctypes.c_float else t)
+                         for n, t in spec.params_cls._fields_]})
+        d = Spec(spec.name + "64", spec.kernel_source, spec.shim, spec.cpu_source, spec.kernels,
+                 params, spec.plan, tile_plan=spec.tile_plan, real=np.float64)
+        d.made_from = spec
+        _DOUBLE[spec.name] = d
+    return _DOUBLE[spec.name]
+
+
+def real_layout(spec, layout):
+    """The layout a backend allocates: the engine's, with float64 grids for a spec made by
+    double_spec, and room after the state words for the ones that hold a real (precision.to_double)."""
+    if not spec.generated:
+        return layout
+    return [(n, np.float64 if np.dtype(t) == np.float32 else t,
+             3 * int(c) if n == "st" else c) for n, t, c in layout]
 
 
 def _tiles_on(spec, params, chunk):
@@ -334,12 +402,13 @@ class FvqParams(ctypes.Structure):
 
 
 def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_cblock=0,
-                      nt=1, loss=False):
+                      nt=1, loss=False, rain=False):
     """[(name, dtype, count)] in the order of kernels_fvq.metal's buffer indices 0..29 (Params
     at 30, Metal's last buffer slot). Dry-tile skip (Boann 13.7.0): tsk = 2 nt + nc words, the
     tiles' run and held-water flags, then each cell's tile (tsk_cells). Cells nc, faces nf,
     cell-side list entries nside. loss: n2 carries a second list, each leaf's rainfall factor
-    (Params.rain 2). Culverts (Boann 12.4.0): n_culv_src
+    (Params.rain 2). rain (Boann 16.0.0): vmax carries a third list, what rounding left over of
+    each depth (mf_add). Culverts (Boann 12.4.0): n_culv_src
     entries after the point sources and one header word in s_cell, one float each after the
     cells in src; their block (n_cblock floats) after the series values in ser_q."""
     f, u = np.float32, np.uint32
@@ -347,7 +416,7 @@ def fvq_buffer_layout(nc, nf, nside, n_src, n_series, n_values, n_culv_src=0, n_
     return [("z", f, nc), ("n2", f, nc * (2 if loss else 1)), ("h", f, nc), ("hu", f, nc),
             ("hv", f, nc),
             ("src", f, nc + n_culv_src), ("hmax", f, nc), ("tmax", f, nc), ("arr", f, nc),
-            ("vmax", f, 2 * nc), ("cs", f, nc), ("s_cell", u, n_src + n_ce),
+            ("vmax", f, (3 if rain else 2) * nc), ("cs", f, nc), ("s_cell", u, n_src + n_ce),
             ("s_series", u, n_src), ("ser_off", u, n_series + 1), ("ser_t", f, n_values),
             ("ser_q", f, n_values + n_cblock),
             ("cursor", u, n_series), ("st", u, S_WORDS), ("fh", f, nf), ("fml", f, nf),
@@ -384,6 +453,9 @@ def _source_hash(spec):
     built from LF files on Linux, must still match there. An LF file hashes as before."""
     h = hashlib.sha256()
     for p in (spec.kernel_source, spec.shim, spec.cpu_source):
+        if spec.generated and p != spec.shim:
+            h.update(spec.text(p).encode("utf-8"))
+            continue
         with open(p, "rb") as f:
             h.update(f.read().replace(b"\r\n", b"\n"))
     h.update(" ".join(CPU_FLAGS).encode())
@@ -843,19 +915,38 @@ def openmp_flag_sets():
     return sets
 
 
+def cpu_source_file(spec):
+    """The C++ file the CPU build compiles. For a double_spec that is a pair of files made in the
+    build cache, in a folder named by their hash, so the kernels a build used can be read."""
+    if not spec.generated:
+        return spec.cpu_source
+    d = os.path.join(_cache_dir(), "{}_src_{}".format(spec.name, _source_hash(spec)))
+    os.makedirs(d, exist_ok=True)
+    for p in (spec.kernel_source, spec.cpu_source):
+        fd, tmp = tempfile.mkstemp(dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(spec.text(p))
+        try:
+            os.replace(tmp, os.path.join(d, os.path.basename(p)))
+        except OSError:                 # another run is compiling the same text (Windows)
+            os.remove(tmp)
+    return os.path.join(d, os.path.basename(spec.cpu_source))
+
+
 def cpu_build_command(spec, cxx, out, openmp=True, extra=(), omp_flags=None):
     """The compiler command for the CPU build of spec (tools/build_boann_cpu.py uses it too).
     omp_flags: one (compile, link) pair of openmp_flag_sets(); default plain -fopenmp."""
     inc = []
+    source = cpu_source_file(spec)
     for d in dict.fromkeys(os.path.dirname(p) for p in
-                           (spec.cpu_source, spec.shim, spec.kernel_source)):
+                           (source, spec.shim, spec.kernel_source)):
         inc += ["-I", d]
     cmd = [cxx] + list(CPU_FLAGS) + ["-shared", "-fPIC"]
     link = []
     if openmp:
         cflags, link = omp_flags or (["-fopenmp"], [])
         cmd += list(cflags)
-    return cmd + inc + ["-x", "c++", spec.cpu_source] + list(extra) + list(link) + ["-o", out]
+    return cmd + inc + ["-x", "c++", source] + list(extra) + list(link) + ["-o", out]
 
 
 def cpu_available(spec=FV_SPEC):
@@ -1124,6 +1215,8 @@ class CpuBackend:
             self.threads = max(1, int(self.lib.mf_threads(threads_wanted())))
         self.device = ("CPU ({} cores, C++ build of the Metal kernels)".format(self.threads)
                        if self.threads > 1 else "CPU (one core, C++ build of the Metal kernels)")
+        if spec.generated:
+            self.device += ", double precision"
         self.arrays = {}
         self.prof = Profile(self)
 
@@ -1131,6 +1224,7 @@ class CpuBackend:
         return self.prof.report()
 
     def allocate(self, layout):
+        layout = real_layout(self.spec, layout)
         self.arrays = {}
         ptrs = (ctypes.c_void_p * len(layout))()
         for k, (name, dtype, count) in enumerate(layout):
@@ -1174,6 +1268,8 @@ class _MTLSize(ctypes.Structure):
 
 
 _MTL_STORAGE_SHARED = 0
+_MTL_STORAGE_PRIVATE = 2 << 4        # MTLResourceStorageModePrivate
+METAL_MEM_ENV = "DAMSAFETY_MF_METAL_MEM"
 _MTL_CB_COMPLETED = 4
 _MTL_CB_ERROR = 5
 
@@ -1257,11 +1353,21 @@ def metal_available():
         return False, "Metal could not be loaded ({})".format(e)
 
 
+def metal_mem_wanted():
+    """'shared', 'private' or 'auto' from DAMSAFETY_MF_METAL_MEM; BackendError on anything else."""
+    v = os.environ.get(METAL_MEM_ENV, "").strip().lower() or "shared"
+    if v not in ("shared", "private", "auto"):
+        raise BackendError("{} must be shared, private or auto (got {!r})".format(METAL_MEM_ENV, v))
+    return v
+
+
 class MetalBackend:
     kind = "metal"
 
     def __init__(self, spec=FV_SPEC, log=None):
         self.spec = spec
+        if spec.real == np.float64:
+            raise BackendError(NO_METAL_DOUBLE)
         if sys.platform != "darwin":
             raise BackendError("Metal needs macOS")
         try:
@@ -1276,9 +1382,17 @@ class MetalBackend:
             if not self.dev:
                 raise BackendError("this Mac reports no Metal GPU")
             self.device = o.text(o(self.dev, "name"))
+            # a Mac that cannot say (before macOS 10.15) counts as unified: shared, as before
+            self.unified = (not o(self.dev, "respondsToSelector:", o.sel("hasUnifiedMemory"),
+                                  restype=ctypes.c_bool, argtypes=[ctypes.c_void_p])
+                            or bool(o(self.dev, "hasUnifiedMemory", restype=ctypes.c_bool)))
+            mem = metal_mem_wanted()
+            self.private = mem == "private" or (mem == "auto" and not self.unified)
             self.queue = o(self.dev, "newCommandQueue")
             with open(spec.kernel_source, encoding="utf-8") as f:
                 src = f.read()
+            # the buffers no kernel writes (device const in the argument list): never read back
+            self.read_only = {int(i) for i in re.findall(r"device const \w+\* *\w+ B\((\d+)\)", src)}
             opts = o(o(o.cls("MTLCompileOptions"), "alloc"), "init")
             # IEEE math (no fast-math), so the GPU follows the CPU build closely
             if o(opts, "respondsToSelector:", o.sel("setMathMode:"), restype=ctypes.c_bool,
@@ -1319,38 +1433,100 @@ class MetalBackend:
                     self.tg[name] = _MTLSize(tw, max(1, min(tg_env[1], mx // tw)), 1)
         finally:
             o.lib.objc_autoreleasePoolPop(pool)
-        self.buffers = []
+        self.buffers = []           # what the kernels see
+        self.staging = []           # private grids: the host's side of each, else empty
+        self.copied_bytes = 0
         self.arrays = {}
         self.cells_run = 0
         self.prof = Profile(self)
         self._gpu_clock = None      # whether command buffers report GPUStartTime (asked once)
         if log:
-            log("Metal GPU: {}".format(self.device))
+            log("Metal GPU: {}{}".format(self.device, ", grids in the GPU's own memory"
+                                         if self.private else ""))
             if tg_env:
                 log("Threadgroup size from DAMSAFETY_MF_TG: {}".format(
                     ", ".join(sorted({"{}x{}".format(t.width, t.height)
                                       for t in self.tg.values()}))))
 
+    def _release_buffers(self):
+        for b in self.buffers + self.staging:
+            self.o.release(b)
+        self.buffers = []
+        self.staging = []
+
+    def _new_buffer(self, name, nbytes, mode):
+        buf = self.o(self.dev, "newBufferWithLength:options:", nbytes, mode,
+                     argtypes=[ctypes.c_ulong, ctypes.c_ulong])
+        if not buf:
+            raise BackendError("the GPU could not allocate {} ({:,} bytes)".format(name, nbytes))
+        return buf
+
     def allocate(self, layout):
         o = self.o
-        for b in self.buffers:
-            o.release(b)
-        self.buffers = []
+        self._release_buffers()
         self.arrays = {}
+        host = {}
+        self._names = [name for name, _dtype, _count in layout]
+        self._nbytes = []
         for name, dtype, count in layout:
             nbytes = max(int(count), 1) * np.dtype(dtype).itemsize
-            buf = o(self.dev, "newBufferWithLength:options:", nbytes, _MTL_STORAGE_SHARED,
-                    argtypes=[ctypes.c_ulong, ctypes.c_ulong])
-            if not buf:
-                raise BackendError("the GPU could not allocate {} ({:,} bytes)".format(
-                    name, nbytes))
-            ptr = o(buf, "contents")
-            raw = (ctypes.c_char * nbytes).from_address(ptr)
+            size = -(-nbytes // 4) * 4          # a copy between buffers moves whole 4-byte words
+            buf = self._new_buffer(name, size, _MTL_STORAGE_SHARED)
+            (self.staging if self.private else self.buffers).append(buf)
+            raw = (ctypes.c_char * nbytes).from_address(o(buf, "contents"))
             a = np.frombuffer(raw, dtype=dtype)
             a[:] = 0
-            self.buffers.append(buf)
-            self.arrays[name] = a
+            host[name] = a
+            self._nbytes.append(size)
+            if self.private:
+                self.buffers.append(self._new_buffer(name, size, _MTL_STORAGE_PRIVATE))
+        if self.private:
+            # copies on demand, as the OpenCL backend's on a card with its own memory: a grid the
+            # host looks up is read back if the GPU wrote it since, and goes up before the next batch
+            from .opencl_backend import HostArrays
+            self._writable = {n for k, n in enumerate(self._names) if k not in self.read_only}
+            self._always = {n for n in ("st", "ton") if n in host}
+            self._stale = set()
+            self._touched = set(self._names)
+            self._host = host
+            self.arrays = HostArrays(self, host)
+        else:
+            self.arrays = host
         return self.arrays
+
+    def _blit(self, names, up):
+        """One committed command buffer copying these grids host -> GPU (up) or GPU -> host. The
+        command buffer is autoreleased: use it inside the caller's pool."""
+        o = self.o
+        cb = o(self.queue, "commandBuffer")
+        enc = o(cb, "blitCommandEncoder")
+        for k, name in enumerate(self._names):
+            if name not in names:
+                continue
+            src, dst = self.staging[k], self.buffers[k]
+            if not up:
+                src, dst = dst, src
+            o(enc, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", src, 0, dst, 0,
+              self._nbytes[k], restype=None,
+              argtypes=[ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                        ctypes.c_ulong])
+            self.copied_bytes += self._nbytes[k]
+        o(enc, "endEncoding", restype=None)
+        o(cb, "commit", restype=None)
+        return cb
+
+    def _host_wants(self, name):
+        """Private grids: the engine looks grid `name` up (HostArrays)."""
+        if name in self._stale:
+            pool = self.o.lib.objc_autoreleasePoolPush()
+            try:
+                cb = self._blit((name,), up=False)
+                self.o(cb, "waitUntilCompleted", restype=None)
+                self._check(cb)
+            finally:
+                self.o.lib.objc_autoreleasePoolPop(pool)
+            self._stale.discard(name)
+        self._touched.add(name)
 
     def profile(self):
         return self.prof.report()
@@ -1425,6 +1601,10 @@ class MetalBackend:
             # in the same order; command buffers of one queue run in the order committed)
             nsplit = min(nsteps, PROFILE_SPLIT_STEPS) if prof.full else 0
             t0 = time.perf_counter()
+            copies = []
+            if self.private:                # what the host touched, and the state words, go up
+                copies.append(self._blit(self._touched | self._always, up=True))
+                self._touched = set()
             split = []
             for s in range(nsplit):
                 for name, grid in step(s):
@@ -1434,9 +1614,16 @@ class MetalBackend:
             if nsteps > nsplit or not split:
                 main = self._commit_list(params, [e for s in range(nsplit, nsteps)
                                                   for e in step(s)])
+            last = main if main else split[-1][2]
+            if self.private:                # only the state words and tile flags come back now
+                last = self._blit(self._always, up=False)
+                copies.append(last)
+                self._stale = self._writable - self._always
             t2 = time.perf_counter()
-            o(main if main else split[-1][2], "waitUntilCompleted", restype=None)
+            o(last, "waitUntilCompleted", restype=None)
             t3 = time.perf_counter()
+            for cb in copies:
+                self._check(cb)
             for _name, _grid, cb in split:
                 self._check(cb)
             if main:
@@ -1478,9 +1665,7 @@ class MetalBackend:
 
     def close(self):
         o = self.o
-        for b in self.buffers:
-            o.release(b)
-        self.buffers = []
+        self._release_buffers()
         for p in self.pso.values():
             o.release(p)
         self.pso = {}
@@ -1489,13 +1674,62 @@ class MetalBackend:
             setattr(self, obj, None)
 
 
-def make_backend(which="auto", log=None, spec=FV_SPEC):
-    """'metal', 'cpu', 'opencl' or 'auto' (Metal when this Mac has it, else the CPU build; auto
-    never picks OpenCL, which is asked for by name). The DAMSAFETY_MF_BACKEND environment
-    variable overrides 'auto'."""
+# the solvers 'auto' runs on an Intel Arc: the ones timed on it (the quadtree solvers, NIT and the
+# grid tools stay on the CPU build), in single and in double ("acc9" is ACC's double)
+AUTO_ARC = frozenset(("fv", "fv2", "dg2", "subfv", "acc9g", "acc9"))
+
+
+def auto_arc(spec, log=None):
+    """The OpenCL backend when 'auto' should use it here: Windows, a solver in AUTO_ARC, and an
+    Intel Arc as the device OpenCL would use, with double precision where the spec is double. Else
+    None, and the CPU build runs."""
+    if sys.platform != "win32" or spec.base.name not in AUTO_ARC:
+        return None
+    from . import opencl_backend as ob
+    if not ob.arc_available()[0]:
+        return None
+    try:
+        bk = ob.OpenCLBackend(spec, log)
+    except (BackendError, OSError) as e:
+        if log:
+            log("Intel Arc not used ({}); the CPU build runs instead.".format(e))
+        return None
+    bk.auto = True
+    return bk
+
+
+NO_METAL_DOUBLE = ("an Apple GPU has no double precision (Metal computes in 32-bit numbers only): use "
+                   "--backend cpu, or --precision single")
+
+
+def choose(which, prec=None):
+    """(backend word, precision word) of a run: 'auto' takes DAMSAFETY_MF_BACKEND, `cpu32` is the CPU
+    build in single (precision.py)."""
     which = (which or "auto").lower()
     if which == "auto":
-        which = os.environ.get("DAMSAFETY_MF_BACKEND", "auto").lower()
+        which = (os.environ.get("DAMSAFETY_MF_BACKEND") or "auto").lower()
+    try:
+        prec = precision.wanted(prec)
+    except ValueError as e:
+        raise BackendError(str(e))
+    if which == "cpu32":
+        if prec == "double":
+            raise BackendError("backend cpu32 is the CPU build in single precision, and double was asked "
+                               "for: use --backend cpu")
+        return "cpu", "single"
+    if which == "metal" and prec == "double":
+        raise BackendError(NO_METAL_DOUBLE)
+    return which, prec
+
+
+def make_backend(which="auto", log=None, spec=FV_SPEC, prec=None):
+    """'metal', 'cpu', 'opencl' or 'auto': Metal when this Mac has it, an Intel Arc on Windows
+    (auto_arc), else the CPU build. Any other OpenCL device is asked for by name. The
+    DAMSAFETY_MF_BACKEND environment variable overrides 'auto'. prec: 'single' (what 'auto' is
+    for these solvers) or 'double' (precision.py)."""
+    which, prec = choose(which, prec)
+    if prec == "double":
+        spec = double_spec(spec)
     if which == "metal":
         return MetalBackend(spec, log)
     if which == "cpu":
@@ -1503,10 +1737,13 @@ def make_backend(which="auto", log=None, spec=FV_SPEC):
     if which == "opencl":
         from .opencl_backend import OpenCLBackend      # a GPU that is not Apple's (Arc, AMD, NVIDIA)
         return OpenCLBackend(spec, log)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and spec.real == np.float64:
+        if log:
+            log("Metal not used (it has no double precision); the CPU build runs instead.")
+    elif sys.platform == "darwin":
         try:
             return MetalBackend(spec, log)
         except BackendError as e:
             if log:
                 log("Metal not used ({}); the CPU build runs instead.".format(e))
-    return CpuBackend(spec, log)
+    return auto_arc(spec, log) or CpuBackend(spec, log)

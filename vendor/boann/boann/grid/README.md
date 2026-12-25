@@ -21,7 +21,9 @@ source built as C++), is still there. Pass `method="relax"` (or `--fill-method r
 in float32 like the priority-flood and is the cross-check, not the default. `backend` (`auto` / `metal` / `cpu`) applies only to that path.
 
 If the C++ library cannot be built or loaded, `method="auto"` uses the Metal relaxation when a
-Metal GPU is present, otherwise a pure-Python twin of the C++ fill (same numbers, slow).
+Metal GPU is present, otherwise a pure-Python twin of the C++ fill (same numbers, slow). It says
+so through `log` each time, or as a `RuntimeWarning` without one, and `info["backend"]` (the
+conditioner's `fill_backend`) is then `metal` or `python`.
 `method="priority-flood"` raises instead of falling back.
 
 ## What it computes
