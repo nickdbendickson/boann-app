@@ -25,6 +25,7 @@ instead of filling without bound.
 import ctypes
 import heapq
 import os
+import warnings
 
 import numpy as np
 
@@ -42,7 +43,6 @@ _NB8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 _NB4 = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
 _PF_LIB = None
-_FALLBACK_LOGGED = set()
 
 
 class TParams(ctypes.Structure):
@@ -86,11 +86,12 @@ def _outlets(valid, conn=8):
     return out & valid
 
 
-def _log_once(log, key, msg):
-    if log is None or key in _FALLBACK_LOGGED:
-        return
-    _FALLBACK_LOGGED.add(key)
-    log(msg)
+def _report_fallback(log, msg):
+    """Report a fill that fell back: through `log`, or as a RuntimeWarning without one."""
+    if log is not None:
+        log(msg)
+    else:
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
 
 def _pf_library(log=None):
@@ -199,7 +200,7 @@ def _fill_relax(a, eps, backend, sweeps_per_batch, max_sweeps, log, conn):
     w0 = np.where(valid, BIG, NODATA).astype(np.float32)
     w0[outlet] = z32[outlet]
 
-    bk = be.make_backend(backend, log=log, spec=SPEC)
+    bk = be.make_backend(backend, log=log, spec=SPEC, prec="single")
     try:
         arr = bk.allocate(_layout(ny, nx))
         arr["z"][:] = z32.ravel()
@@ -246,7 +247,9 @@ def fill_dem(dem, eps=1e-5, backend="auto", sweeps_per_batch=0, max_sweeps=0, lo
 
     'auto', when the C++ library cannot be built or loaded, uses the Metal relaxation if a
     Metal GPU is present, otherwise a pure-Python twin of the C++ fill (same numbers, slow).
-    'priority-flood' raises instead of falling back.
+    Every fill that falls back says so through `log`. Without one it is a RuntimeWarning, which
+    Python shows by default only once for each calling line. info["backend"] is then 'metal' or
+    'python' every time. 'priority-flood' raises instead of falling back.
 
     `conn` is how water may leave a cell: 8 (default, as priority_flood) lets it drain across
     a corner; 4 only to the four edge neighbours, which is how the ACC flood engine and D4 flow
@@ -271,10 +274,9 @@ def fill_dem(dem, eps=1e-5, backend="auto", sweeps_per_batch=0, max_sweeps=0, lo
             raise
         gpu, why = be.metal_available()
         if gpu:
-            _log_once(log, "metal",
-                      "priority-flood library unavailable ({}); using the Metal relaxation fill".format(err))
+            _report_fallback(log, "priority-flood library unavailable ({}); using the Metal "
+                             "relaxation fill".format(err))
             return _fill_relax(a, eps, "metal", sweeps_per_batch, max_sweeps, log, conn)
-        _log_once(log, "python",
-                  "priority-flood library unavailable ({}); using the pure-Python priority-flood "
-                  "(no Metal GPU: {})".format(err, why))
+        _report_fallback(log, "priority-flood library unavailable ({}); using the pure-Python "
+                         "priority-flood (no Metal GPU: {})".format(err, why))
         return _fill_pf_python(a, valid, outlet, eps, conn)

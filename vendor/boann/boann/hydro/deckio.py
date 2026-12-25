@@ -261,7 +261,17 @@ def enforce_si(par, par_dir):
     CLI-only, so a library embedder or a ``python -m boann.hydro.engine_* case.par`` run gets the
     same stop instead of a silently wrong answer (a feet grid read as metres inflates depths
     ~3.28x). A case with no coordinate system and metre (or undeclared) grid units passes untouched.
-    Raises EngineError. Boann 14.11.4."""
+    Raises EngineError. Boann 14.11.4.
+
+    A deck that still names a reservoirfile is refused here too (Boann 14.19.1): the engines do not
+    route a reservoir, and ran it without its dam break and without a word. The deck reservoir.prepare
+    derives has no such line."""
+    if par.get("reservoirfile") not in (None, True, ""):
+        raise EngineError(
+            "the deck names a reservoirfile ({}), which a solver does not read: this run would have "
+            "no dam break. Run the case with `boann run` (boann.hydro.cli.run), or call "
+            "boann.hydro.reservoir.prepare on it and give run_par the deck whose path that "
+            "returns".format(par["reservoirfile"]))
     from . import crs_units, outputs           # lazy: avoid an import cycle with deckio
     crs = outputs.case_crs(par, par_dir)        # ValueError on a malformed crs/.prj is a stop
     trouble = crs_units.unit_problem(crs)
@@ -278,9 +288,13 @@ def enforce_si(par, par_dir):
 
 
 def read_par(path):
-    """{keyword: value or True} from a .par deck file."""
+    """{keyword: value or True} from a .par deck file. Every word is kept as written; deckwords.py
+    says what becomes of one Boann does not read. A byte-order mark (as Notepad writes) is dropped:
+    it used to hide the deck's first word."""
     par = {}
-    with open(path) as f:
+    with open(path, "rb") as f:
+        marked = f.read(3) == b"\xef\xbb\xbf"
+    with open(path, encoding="utf-8-sig" if marked else None) as f:
         for line in f:
             line = line.split("#", 1)[0].strip()
             if not line:

@@ -13,7 +13,8 @@
 //   - the surface reconstruction's bed slopes only where L, R and the cells behind and ahead
 //     have one size; at a level jump the face is Audusse et al. (2004) alone;
 //   - one global step: dt = cfl * dx / max over cells of (wave speed / cell side in fine cells),
-//     so a coarse cell's CFL is its own (local time stepping comes later, phase Q7).
+//     so a coarse cell's CFL is its own (local time stepping comes later, phase Q7); at a point
+//     source also from the depth its inflow reaches in the step (mf_src_dt, 16.0.2).
 // Culverts (Boann 12.4.0): kernels_fv.metal's culvert link, its patch and level cells kept fine.
 // Not on the quadtree yet (engine_fvq.py refuses them): bridges, water-level edges, in-terrain
 // breach.
@@ -46,6 +47,9 @@ using namespace metal;
 #define S_RAIND 17     // float: rainfall depth added in this batch (m)
 #define S_WORDS 32
 #define MF_FIX 1.0e-4f
+#define S_QOUT2 21     // uint, atomic: where it rains, what S_QOUT's coarser unit leaves over (mf_book)
+#define MF_FIXR 1.0e-3f
+#define MF_FIXN 16384.0f
 
 #define QT_NONE 0xFFFFFFFFu
 #define QT_PAST 0xFFFFFFFEu   // fnb of an interior face: the cell behind L / ahead of R is past the grid's edge (engine_fvq)
@@ -140,6 +144,41 @@ struct Gh { float h, un, ut; };   // ghost depth, normal velocity, tangential ve
 // velocity from a discharge, desingularised so a near-dry film stays bounded (no 0/0)
 inline float mf_vel(float hq, float hh) {
     return (hh > MF_HVEL) ? hq / hh : 0.0f;
+}
+
+// h + d with what the rounding leaves over kept for the cell's next sum (Boann 16.0.0; ACC's a9_add). left:
+// vmax's third grid, allocated when it rains; a run without rain keeps the plain sums below bit for bit. A
+// step adds a few micrometres of rain to metres of water, and at a constant step a cell rounds the same sum
+// the same way each time, so rain was lost whole, or made. d carries all the step puts into the cell: the
+// rain, the flow through its faces and its sources. What is left over is at most half the spacing of float32
+// numbers at the depth, and exact (the two-sum of Knuth 1969).
+inline float mf_add(device float* left, float h, float d) {
+    float y = left[0] + d;
+    float sum = h + y;
+    float b = sum - h;
+    left[0] = (h - (sum - b)) + (y - b);
+    return sum;
+}
+
+// Book a flow q (m3/s) through the grid's edge in word w of the step's state, and read the sum back. Without
+// rain in units of MF_FIX, as up to 15.0.0. That rounds each cell's thin runoff: small plots booked up to 18 %
+// more outflow than ran off, and warned of the volume error. Where it rains (Boann 16.0.0) w counts units of
+// MF_FIXR and w2 what is left over, in units of MF_FIXR / MF_FIXN: 6e-8 m3/s, and 4e6 m3/s before w is full.
+inline void mf_book(device uint* st, uint w, uint w2, float q, bool rain) {
+    if (!rain) {
+        atomic_fetch_add_explicit((device atomic_uint*)(st + w), uint(q / MF_FIX + 0.5f),
+                                  memory_order_relaxed);
+        return;
+    }
+    float u = q / MF_FIXR;
+    uint k = uint(u);
+    atomic_fetch_add_explicit((device atomic_uint*)(st + w), k, memory_order_relaxed);
+    atomic_fetch_add_explicit((device atomic_uint*)(st + w2), uint((u - float(k)) * MF_FIXN + 0.5f),
+                              memory_order_relaxed);
+}
+
+inline float mf_booked(device uint* st, uint w, uint w2, bool rain) {
+    return rain ? (float(st[w]) + float(st[w2]) / MF_FIXN) * MF_FIXR : float(st[w]) * MF_FIX;
 }
 
 inline float mf_mm(float a, float b) {          // minmod
@@ -301,14 +340,14 @@ inline F3 mf_hllc(float hL, float hnL, float htL, float hR, float hnR, float htR
 
 #define MF_CREST_C 1.7046f
 #define MF_CREST_M 0.67f
-inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc) {
+inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc, float wc) {
     float eu = fmax(etaL, etaR), ed = fmin(etaL, etaR);
     float sg = etaL > etaR ? 1.0f : -1.0f;
     if (!(eu > zc) || fl.h * sg <= 0.0f) {
         return fl;
     }
     float H = eu - zc, Hd = ed - zc;
-    float w = MF_CREST_C * H * sqrt(H);
+    float w = (wc < 0.0f ? -wc : MF_CREST_C) * H * sqrt(H);   // wc < 0: the line's own C is -wc
     if (Hd > MF_CREST_M * H) {
         float s = Hd / H;
         w = w * fmin(1.0f, s * sqrt(1.0f - s) / (MF_CREST_M * sqrt(1.0f - MF_CREST_M)));
@@ -855,6 +894,57 @@ inline bool qt_on(device const uint* tsk, uint c, constant Params& p) {
     return c != QT_NONE && tsk[tsk[2u * p.nt + c]] != 0u;
 }
 
+// The step for a cell that a point source fills (kernels_fv2.metal's mf_src_dt, word for word; here
+// since 16.0.2). S_WMAX knows only the water already there, so on dry ground a step used to be
+// initial_tstep long whatever the inflow, and the whole step's inflow stood up in the source cell:
+// the cell's peak, and the wave that ran off it, were too high, and the cell could drain below 0
+// in the next step, where the depth clip made water. Where the step would more than double the
+// cell's depth, the wave speed of the depth it ends at counts too:
+// dt (un + sqrt(g (hc + r dt))) <= cfl dx, r = q / dx^2, un the cell's larger |velocity component|.
+// A source in water it does not double (an established flow) leaves the step alone.
+inline float mf_src_dt(float dt, float q, float hc, float un, float cfl, float dx, float g) {
+    float r = q / (dx * dx);
+    float h0 = fmax(hc, 0.0f);
+    if (!(r * dt > h0)) {
+        return dt;
+    }
+    float t = dt;
+    for (uint k = 0u; k < 40u; ++k) {
+        float c = sqrt(g * (h0 + r * t));
+        float f = t * (un + c) - cfl * dx;
+        if (!(f > 1.0e-4f * cfl * dx)) {
+            break;                                     // the step already fits, or has converged
+        }
+        t -= f / (un + c + 0.5f * t * g * r / c);
+    }
+    return t;
+}
+
+// The steepest bed slope into cell e from its inward neighbour across the grid's FREE edges, 0 where
+// it has none: water leaves such a cell at the floor speed (mf_free_und), which on steep ground is
+// several times its wave speed. A source there whose step did not count it filled the cell in one
+// step and drained it below 0 in the next, over and over, and the depth clip made water: up to as
+// much as went in.
+inline float mf_src_slope(device const float* z, device const float* cs, device const uint* fcell,
+                          device const uint* fnb, device const uint* finfo, device const uint* coff,
+                          device const uint* cface, uint e, constant Params& p) {
+    float s = 0.0f;
+    for (uint j = coff[4u * e]; j < coff[4u * e + 4u]; ++j) {
+        uint k = cface[j];
+        uint info = finfo[k];
+        bool xa = (info & 1u) == 0u;
+        uint kind = info >> 1;
+        if (kind != QT_EDGE_L && kind != QT_EDGE_R) continue;
+        bool cl = kind == QT_EDGE_L;
+        uint side = xa ? (cl ? MF_E : MF_W) : (cl ? MF_S : MF_N);
+        uint jn = fnb[2u * k + (cl ? 0u : 1u)];
+        if ((p.free_mask & side) != 0u && jn != QT_NONE) {
+            s = fmax(s, (z[jn] - z[e]) / (0.5f * (cs[e] + cs[jn])));
+        }
+    }
+    return s;
+}
+
 kernel void k_begin_fvq(MF_ARGS_FVQ) {
     device float* sf = (device float*)st;
     float t = sf[S_T];
@@ -869,12 +959,9 @@ kernel void k_begin_fvq(MF_ARGS_FVQ) {
     if (wm > 1.0e-6f) {
         dt = fmin(dt, cfl * p.dx / wm);
     }
-    if (p.clip_end != 0u && dt >= rem) {
-        dt = rem;
-    }
-    sf[S_DT] = dt;
     st[S_WNEXT] = 0u;
     st[S_QOUT] = 0u;
+    st[S_QOUT2] = 0u;
     float tm = p.t0 + t;
     if (p.n_culv != 0u) {
         mf_culvert_clear(src, s_cell, ser_q, p);   // before the point sources, which a cell may share
@@ -888,6 +975,35 @@ kernel void k_begin_fvq(MF_ARGS_FVQ) {
         src[s_cell[i]] += q;
         qin += q;
     }
+    // the inflow's own wave speed counts in the CFL (mf_src_dt), on the side of its own leaf;
+    // sources sharing a cell are summed by now
+    for (uint i = 0; i < p.n_src; ++i) {
+        uint e = s_cell[i];
+        float he = h[e];
+        float un = fmax(fabs(mf_vel(hu[e], he)), fabs(mf_vel(hv[e], he)));
+        if (src[e] > 0.0f) {
+            dt = mf_src_dt(dt, src[e], he, un, cfl, cs[e], p.g);
+        }
+        // on a steep FREE edge the outflow speed counts too: at the most depth the step can reach,
+        // and at the depth already there, which an inflow that falls or stops leaves behind. Without
+        // friction there is no such speed (its floor of n^2 would stop the run)
+        float slope = mf_src_slope(z, cs, fcell, fnb, finfo, coff, cface, e, p);
+        if (slope > 0.0f && n2[e] > 1.0e-8f) {
+            if (src[e] > 0.0f) {
+                float hr = he + src[e] * dt / (cs[e] * cs[e]);
+                un = fmax(un, mf_free_und(0.0f, slope, hr, n2[e], 1.0f, 0.0f, slope));
+                dt = mf_src_dt(dt, src[e], he, un, cfl, cs[e], p.g);
+            }
+            float uo = mf_free_und(0.0f, slope, he, n2[e], 1.0f, 0.0f, slope);
+            if (uo > 0.0f) {
+                dt = fmin(dt, cfl * cs[e] / uo);
+            }
+        }
+    }
+    if (p.clip_end != 0u && dt >= rem) {
+        dt = rem;
+    }
+    sf[S_DT] = dt;
     sf[S_QIN] = qin;
     sf[S_VIN] += qin * dt;
     if (p.n_culv != 0u) {
@@ -953,7 +1069,7 @@ kernel void k_faces_fvq(MF_ARGS_FVQ) {
                                    mf_froude(nL, tL, hl, nR, tR, hr, g), g);
             fl = mf_hllc(s.sL, nL, tL, s.sR, nR, tR, g);
             if (crest) {
-                fl = mf_crest_cap(fl, zl + hl, zr + hr, zc);
+                fl = mf_crest_cap(fl, zl + hl, zr + hr, zc, 0.0f);   // no per-line C on the quadtree
             }
             bL = s.bL;
             bR = s.bR;
@@ -1002,8 +1118,7 @@ kernel void k_faces_fvq(MF_ARGS_FVQ) {
     }
     float tot = simd_sum(outflow);
     if (simd_is_first() && tot != 0.0f) {
-        atomic_fetch_add_explicit((device atomic_uint*)(st + S_QOUT),
-                                  uint(tot / MF_FIX + 0.5f), memory_order_relaxed);
+        mf_book(st, S_QOUT, S_QOUT2, tot, p.rain != 0u);
     }
 }
 
@@ -1040,10 +1155,12 @@ kernel void k_cont_fvq(MF_ARGS_FVQ) {
                                  - qt_side(fmr, cface, flen, n0, n1, len)));
         float h0 = h[i];
         float hn;
-        if (p.rain == 2u) {
-            // rainfall losses: the leaf's share of the rain; the plain expression below is kept
-            // as it was so a run without losses is computed exactly as before
-            hn = h0 + dh + src[i] * dt / (len * len) + sf[S_RAIN] * dt * n2[p.nc + i];
+        if (p.rain != 0u) {
+            // the rain, with losses the leaf's share of it; the plain expression below is kept as
+            // it was so a run without rain is computed exactly as before
+            float rd = sf[S_RAIN] * dt;
+            rd = p.rain == 2u ? rd * n2[p.nc + i] : rd;
+            hn = mf_add(vmax + 2u * p.nc + i, h0, dh + src[i] * dt / (len * len) + rd);
         } else {
             hn = h0 + dh + src[i] * dt / (len * len) + sf[S_RAIN] * dt;
         }
@@ -1058,6 +1175,9 @@ kernel void k_cont_fvq(MF_ARGS_FVQ) {
         }
         if (hn <= 0.0f) {
             clip = -hn * len * len;
+            if (p.rain != 0u) {
+                vmax[2u * p.nc + i] = 0.0f;        // an empty cell has nothing left over
+            }
             hn = 0.0f;
             hun = 0.0f;
             hvn = 0.0f;
@@ -1161,6 +1281,6 @@ kernel void k_end_fvq(MF_ARGS_FVQ) {
     st[S_STEPS] = st[S_STEPS] + 1u;
     sf[S_MINDT] = fmin(sf[S_MINDT], dt);
     sf[S_LASTDT] = dt;
-    sf[S_VOUT] += float(st[S_QOUT]) * MF_FIX * dt;
+    sf[S_VOUT] += mf_booked(st, S_QOUT, S_QOUT2, p.rain != 0u) * dt;
     st[S_WMAX] = st[S_WNEXT];
 }

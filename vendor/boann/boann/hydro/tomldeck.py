@@ -39,7 +39,8 @@ writes that .par so it can be read or kept.
     structures = "works.geojson" # structurefile: weirs, roads, gates, pumps (ACC, NIT, FV1, FV2, DG2, subfv)
     ice = "ice.geojson"          # icefile: static ice cover polygons (14.6.0; ice_thickness,
                                  # ice_n, ice_sg go in [solver])
-    physicalinflow = true
+    physicalinflow = true        # kept for other programs' decks: every Boann solver counts
+                                 # a step's inflow as available water without it
 
     [output]
     dirroot = "results"

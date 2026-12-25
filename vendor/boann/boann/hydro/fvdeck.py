@@ -23,7 +23,9 @@ from . import bridge as br
 from . import culvert as cv
 from . import structure as stc
 from . import deckio as bl
+from . import deckwords
 from . import losses
+from . import restart
 from . import roughness as rough
 
 EngineError = bl.EngineError
@@ -31,16 +33,28 @@ Cancelled = bl.Cancelled
 NODATA = bl.NODATA
 # the FV family's Courant number when the deck names none (their kernels cap it lower still)
 CFL_DEFAULT = 0.6
+EVEN = 2.5e-7              # a batch has reached its end when this share of it is left (float32)
+UNRUN = 2.0e-3             # s: time this short before a batch's end is taken as run (kernels: 1 ms)
+EVENT_MIN = 0.003          # s: the shortest interval between events (Deck._event_interval)
 WL_NONE = -1.0e30          # kernels' MF_WL_NONE: an edge position with no water level
 _FREE_BITS = {"N": 1, "S": 2, "E": 4, "W": 8}
+MF_FIX, MF_FIXR, MF_FIXN = 1.0e-4, 1.0e-3, 16384.0      # the kernels' units of edge flow (mf_book), m3/s
+S_QOUT, S_QOUT2 = 14, 21
+S_WORDS = 32                # 32-bit state words (backends.S_WORDS)
+
+
+def _reals(st):
+    """The state words that hold a real: float32 in place, or, in double precision, the doubles after
+    the 32-bit words (backends.real_layout)."""
+    return st[S_WORDS:].view(np.float64) if st.size > S_WORDS else st.view(np.float32)
 
 
 def _f(st, k):
-    return float(st[k:k + 1].view(np.float32)[0])
+    return float(_reals(st)[k])
 
 
 def _setf(st, k, v):
-    st[k:k + 1].view(np.float32)[0] = v
+    _reals(st)[k] = v
 
 
 class Deck:
@@ -49,6 +63,7 @@ class Deck:
     def __init__(self, par_path):
         wd = os.path.dirname(os.path.abspath(par_path))
         par = bl.read_par(par_path)
+        deckwords.check(par)                    # a misspelt or valueless word stops first (14.16.0)
         self.par = par
 
         def path(key):
@@ -73,7 +88,11 @@ class Deck:
                 raise EngineError("the .par file's '{}' is not a number ({!r})".format(key, v))
         self.sim = num("sim_time", None)
         self.massint = num("massint", 300.0)
-        self.saveint = num("saveint", self.sim + 10.0)
+        self.saveint = num("saveint", self.sim + 10.0)          # 0: no snapshots
+        self._event_interval("massint", self.massint)
+        self._event_interval("saveint", self.saveint)
+        if not 0.0 < self.massint < math.inf:
+            self.massint = self.sim                             # 0: one row, at the end
         self.arr_depth = num("inittm_depth", 0.0)
         self.dt0 = float(par.get("initial_tstep", 10.0))
         n_def = num("fpfric", 0.05)
@@ -136,6 +155,8 @@ class Deck:
                 lo.grid_series(self.rain)
             elif not lo.runon:
                 self.losses = lo = None
+            if lo is not None:
+                self._event_interval("lossint", lo.lossint)
             if lo is not None and lo.runon:
                 lo.set_runon_cells(self.h0)
             if lo is not None and lo.returns and self.rain is None:
@@ -218,6 +239,16 @@ class Deck:
             except OSError as e:
                 raise EngineError("cannot read the structure file: {}".format(e))
 
+    @staticmethod
+    def _event_interval(key, v):
+        """Stop on an interval too short to step to: the kernels leave the last 2 ms before an event
+        unrun, so with an event every 2 ms the time passed and no water moved. Longer intervals
+        on a fine grid lose a share of the time and the water: Tally, which run.json warns of."""
+        if 0.0 < v < EVENT_MIN:
+            raise EngineError("the .par file's '{}' is {:g} s: the shock-capturing solvers and "
+                              "sub-grid FV cannot step to events that close and need {:g} s or more".format(
+                                  key, v, EVENT_MIN))
+
     def _points(self, b, dx):
         """Point inflows: one series per .bdy name (m3/s per cell = q * dx), in the order the
         names first appear, and the cells grouped by name in deck order."""
@@ -237,6 +268,119 @@ class Deck:
             self.series.append((name, np.asarray(ser.t, float), np.asarray(ser.v, float) * dx))
             for r, c, _ in cells:
                 self.src_cells.append((r, c, k))
+
+
+def step_knots(series, late=False, gap=0.0, real=np.float32):
+    """(the kernel series [(name, t, v)], the times of their sudden steps). A step in a series is
+    two or more knots at one time (as the kernels hold it, in `real`), of which mf_series reads
+    the first at that very time. The engine ends a solver step on each step time; the series'
+    knots there become two, the value before it and the value after, a hair apart in time: the
+    first just earlier, so the solver step that starts there reads the value after. late (sub-grid
+    FV, which reads its inflow at the solver step's end): both just later, so the solver step that
+    ends there still reads the value before. A series with no such step is returned as it is.
+    A lone step written over a moment (0 to 60 mm/h between 1800 and 1801 s), two knots less than
+    gap (initial_tstep) apart with none near them, has both its knots as step times too: a solver
+    step across them would read one side's value for all of it. The edges of a series of blocks
+    count too: each a tenth of its block or less, the block gap or 10 s long or more. The knots of a
+    series that is fine throughout (a gauge's record) are none: the solver steps over them, as over
+    any ramp."""
+    out, times = [], []
+    for name, ts, vs in series:
+        t64, v = np.asarray(ts, np.float64), np.asarray(vs, np.float64)
+        t = t64.astype(real)
+        first = np.flatnonzero(np.concatenate([[True], t[1:] != t[:-1]]))
+        last = np.concatenate([first[1:], [t.size]]) - 1
+        apart = np.concatenate([[math.inf], t64[first[1:]] - t64[last[:-1]], [math.inf]])
+        near = np.minimum(apart[:-2], apart[2:])      # each pair's distance to the next knot
+        apart = apart[1:-1]                           # a block is the jump and the time to the next
+        for k in np.flatnonzero((apart < gap) & (near + apart >= np.maximum(
+                10.0 * apart, min(gap, 10.0)) * (1.0 - 1e-6))):
+            b, a = last[k], first[k + 1]
+            if v[a] != v[b]:
+                times += [x for x in (float(t64[b]), float(t64[a])) if x > 0.0]
+        if not any(np.any(v[a:b + 1] != v[a]) for a, b in zip(first, last) if b > a):
+            out.append((name, ts, vs))
+            continue
+        tk, vk = [], []
+        for a, b in zip(first, last):
+            if b > a and t[a] > 0.0:
+                # a double run's clock comes to an event within a rounding or two of it
+                hair = np.spacing(t[a]) * (1 if real == np.float32 else 64)
+                tk += [t[a] + 2 * hair, t[a] + 3 * hair] if late else [t[a] - hair, t[a]]
+                vk += [v[a], v[b]]
+                times.append(float(t64[a]))
+            else:
+                tk.append(t[a])                   # a step at the start: only the value after
+                vk.append(v[b])
+        out.append((name, np.maximum.accumulate(np.asarray(tk, real)), np.asarray(vk)))
+    return out, np.unique(np.asarray(times, np.float64))
+
+
+def next_step(times, t):
+    """The first sudden step (step_knots) after t, inf for none."""
+    k = int(np.searchsorted(times, t + bc9.side_tol(t), "right"))
+    return float(times[k]) if k < len(times) else math.inf
+
+
+def set_batch(p, dt0, t, t_event, nsteps, clip, land=False):
+    """Set a batch's times in the kernel parameters p and return its steps. A solver step that is
+    to land on a step time (land) leaves nothing: the kernels start no solver step in the last
+    1 ms before the batch's end, so the 2 ms or less still to go is one solver step of that length
+    in a batch with its end further on."""
+    p.t0, p.t_end, p.dt0 = t, t_event - t, dt0
+    p.clip_end = int(bool(clip))
+    if not land or t_event - t > UNRUN:
+        return nsteps
+    p.t_end, p.dt0, p.clip_end = t_event - t + 1.0, t_event - t, 0
+    return 1
+
+
+class Tally:
+    """What a run on the FV family took of its inflow and rain series against what they hold, and
+    the time the kernels passed over, with the water that was due in it."""
+
+    def __init__(self):
+        self.vin = self.rain = self.rate = self.moved = 0.0        # m3, m, m3/s, m3
+        self.skipped, self.skipped_m3, self.at = 0.0, 0.0, {}
+
+    def took(self, out):
+        """A batch that made steps."""
+        self.vin += out["vin"]
+        self.rain += out.get("raind", 0.0)
+        self.moved += abs(out["vin"]) + out.get("vrain", 0.0)
+        self.rate = abs(out["qin"]) + out.get("vrain", 0.0) / out["t_local"]
+
+    def passed(self, rest, t_event, **events):
+        """rest s before t_event were left unrun; events: the times of what may have ended there."""
+        self.skipped += rest
+        self.skipped_m3 += rest * self.rate
+        for word, at in events.items():
+            if at is not None and at <= t_event:
+                self.at[word] = self.at.get(word, 0.0) + rest
+                break
+
+    def stats(self, d, t, area=0.0):
+        """The run's stats at its end time t; area: the ground a metre of rain falls on (m2).
+        series_m3: {name: [taken, the series' exact integral, the same without regard to sign]}."""
+        out = {"skipped_s": self.skipped, "skipped_m3": self.skipped_m3,
+               "skipped_share": self.skipped_m3 / self.moved if self.moved > 0.0 else 0.0,
+               "skipped_at": sorted(self.at, key=self.at.get, reverse=True), "series_m3": {}}
+        if d.series and not wl_faces(d):            # water-level edges are in vin too
+            n = np.bincount([k for _r, _c, k in d.src_cells], minlength=len(d.series))
+            # the water put in and the water taken out, by their exact integrals
+            put, took = (sum(float(c) * losses.rain_depth(ts, sign * np.asarray(vs), 0.0, t)
+                             for c, (_n, ts, vs) in zip(n, d.series)) for sign in (1.0, -1.0))
+            out["series_m3"]["inflow"] = [self.vin, put - took, put + took]
+        if d.rain is not None and area > 0.0:
+            depth = losses.rain_depth(d.rain[0], d.rain[1], 0.0, t)
+            out["series_m3"]["rain"] = [self.rain * area, depth * area, depth * area]
+        return out
+
+    def state(self):
+        return dict(vars(self))
+
+    def restore(self, saved):
+        vars(self).update(saved)
 
 
 def wl_faces(d):
@@ -308,12 +452,47 @@ def refuse_levels(deck, engine):
             "does not support yet. Use Boann ACC, FV1, FV2 or DG2.".format(engine))
 
 
+def rains(deck):
+    """Whether any rain (or melt) falls in the run. Where none does, a series of zeros say, the kernels run
+    as without a rain file, so the results are the same (Boann 16.0.0; Params.rain 0)."""
+    return deck.rain is not None and any(float(v) > 0.0 for v in deck.rain[1])
+
+
+def booked_out(st, rain):
+    """The step's flow out through the grid's edge, m3/s, from the kernels' state words (mf_booked)."""
+    if rain or st.size > S_WORDS:           # double precision books in the finer form too
+        return (int(st[S_QOUT]) + int(st[S_QOUT2]) / MF_FIXN) * MF_FIXR
+    return int(st[S_QOUT]) * MF_FIX
+
+
+def outflow_rounding(deck, t, real=np.float32):
+    """The most, in m3, that a run of t seconds without rain can book wrong at the grid's edge: each step's
+    flow through each open edge cell is rounded to MF_FIX. 0 where it rains, and in double
+    precision (mf_book)."""
+    if rains(deck) or real == np.float64:
+        return 0.0
+    v = deck.valid
+    sides = {"N": v[0], "S": v[-1], "W": v[:, 0], "E": v[:, -1]}
+    return 0.5 * MF_FIX * t * (sum(int(sides[e].sum()) for e in deck.free) + len(wl_faces(deck)))
+
+
 def refuse_rain(deck, engine):
-    """Sub-grid FV and the quadtree solvers do not add rainfall yet (ACC, NIT, FV1, FV2 and DG2 do):
-    stop rather than silently drop it."""
+    """Sub-grid FV does not add rainfall yet (the other solvers do): stop rather than silently drop it."""
     if getattr(deck, "rain", None) is not None:
         raise EngineError("the .par file asks for rainfall ('rainfall'), which Boann's {} engine "
-                          "does not add yet; run it with Boann ACC, NIT, FV1, FV2 or DG2".format(engine))
+                          "does not add yet; run it with Boann ACC, NIT, FV1, FV2, DG2, accq or fvq".format(engine))
+
+
+def refuse_restart(deck, engine, solver, say):
+    """The quadtree solvers and sub-grid FV have no restart files: stop a run that is to go on from
+    one rather than start it afresh, and say now, not at its end, that restartint does nothing."""
+    if restart.RESUME or deck.par.get("restartfile") not in (None, True, ""):
+        raise EngineError("Boann's {} engine cannot go on from a restart file yet. Remove "
+                          "restartfile to run the case from the start, or use the ACC, FV1, FV2, "
+                          "DG2 or NIT engine.".format(engine))
+    note = deckwords.restart_note(deck.par, solver)
+    if note:
+        say("note: " + note)
 
 
 def refuse_culverts(deck, engine):
@@ -488,8 +667,9 @@ class TerrainBreach:
             raise EngineError(str(e))
         if self.trigger is not None:
             self.next_u = self.start_s
-            wr, wc = btr.watch_cells(self.rows, self.cols, deck.valid)
-            self.watch = wr * nx + wc
+            self.near = btr.Watch(self.rows, self.cols, deck.valid, deck.dx,
+                                  btr.falls_from(getattr(deck, "rain", None)))
+            self.watch = self.near.rows * nx + self.near.cols
 
     @classmethod
     def read(cls, deck, path):
@@ -571,7 +751,7 @@ class TerrainBreach:
         h = np.asarray(eng.a["hmax"][self.idx], dtype=np.float64)
         self.wse_peak = np.where(h > 0, np.maximum(self.wse_peak, h + self.zcur), self.wse_peak)
         self.zcur = np.minimum(self.zcur, self.candidate(self.next_u))
-        eng.a["z"][self.idx] = (self.zcur - eng.zref).astype(np.float32)
+        eng.a["z"][self.idx] = self.zcur - eng.zref
         self.updates += 1
         self.last_t = self.next_u
         self._k += 1
@@ -588,19 +768,19 @@ class TerrainBreach:
         if self._waiting():
             self.catch_up(eng, t)
 
-    def _level(self, eng):
-        """Highest water surface (datum) on the wet watch cells now (the bed is still z0)."""
+    def _level(self, eng, t):
+        """Water level (datum) at the breach now (the bed is still z0)."""
         get = getattr(eng, "breach_depth", None)
         h = get(self.watch) if get is not None else eng.h2().ravel()[self.watch]
         z = np.asarray(eng.a["z"][self.watch], np.float64) + eng.zref
-        return btr.surface(h, z)
+        return self.near.surface(h, z, t)
 
     def _check(self, eng, t):
         """Walk the check grid up to t; on the first check that meets the rule the breach
         starts there and forms as a fixed start_s breach from that time."""
         while self._waiting() and t >= self.next_u - 1e-6:
             tc = self.next_u
-            if self.trigger.observe(tc, self._level(eng)):
+            if self.trigger.observe(tc, self._level(eng, tc)):
                 self.start_s = tc
                 self.times = self._times()
                 self._k = 0

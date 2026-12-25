@@ -47,7 +47,8 @@
 //   - SSP-RK2 (Heun) in time, exactly as kernels_fv2.metal: U* = U^n + dt L(U^n);
 //     U^{n+1} = 1/2 U^n + 1/2 (U* + dt L(U*)); dt set once from U^n;
 //   - dt = min(initial_tstep, cfl dx / max_cell(|u|+c, |v|+c)), cfl capped at MF_DG2_CFL = 1/3 (the
-//     RKDG2 linear-stability limit, below the finite-volume 0.45), computed on the GPU every step;
+//     RKDG2 linear-stability limit, below the finite-volume 0.45), computed on the GPU every step,
+//     at a point source also from the depth its inflow reaches in the step (mf_src_dt, 15.0.1);
 //   - domain edges use first-order ghost cells (Boann 9 spec, "FV1, FV2 and DG2 edge rules"; see
 //     mf_edge_face): closed = reflective wall; FREE = transmissive for OUTFLOW only (an inward
 //     velocity is cut to 0); HFIX / HVAR = a water-level ghost from the outgoing Riemann
@@ -104,6 +105,10 @@ using namespace metal;
 #define S_TILES 18     // uint: 0 = every cell runs; 1 = the host turned the skip on (this batch's first redraw scans every cell); 2 = k_tgrow_dg2 has written ton
 #define S_WORDS 32
 #define MF_FIX 1.0e-4f
+#define S_QOUT2 21     // uint, atomic: where it rains, what S_QOUT's coarser unit leaves over (mf_book)
+#define S_QBIN2 22     // uint, atomic: the same of S_QBIN
+#define MF_FIXR 1.0e-3f
+#define MF_FIXN 16384.0f
 
 // Dry-tile skip. Same tiles as FV1 (MF_TILE 16, state word 18). Exact when all three hold
 // (tests/test_boann_fv_tiles.py, bit for bit):
@@ -164,9 +169,12 @@ struct Params {
 // Buffer layout for the DG2 scheme (its own order, 0..29; Params at 30). The three conserved
 // variables and their previous-step copy are stored packed (three modal coefficients per cell):
 // Uh/Uhu/Uhv and Uh0/Uhu0/Uhv0 each hold 3*cells floats. The bed z is one float per cell (piecewise
-// constant). The interface fluxes fxh..fyhv are as in the FV kernels. fs holds the surface
-// reconstruction's bed terms per face (Boann 12, see mf_fs). tseed and ton are the dry-tile skip
-// (one uint per tile). 30 buffers plus Params fill Metal's 31-slot cap.
+// constant). The interface fluxes fxh..fyhv are as in the FV kernels, except the normal-momentum
+// flux (fxhu on x faces, fyhv on y) is folded into fs rather than stored raw in the main step (see
+// k_faces_dg2 / k_cont_dg2); those buffers stay allocated and are reused by the viscosity kernels.
+// fs holds the surface reconstruction's bed terms per face (Boann 12, see mf_fs), now with the
+// normal-momentum flux folded in. tseed and ton are the dry-tile skip (one uint per tile). 30
+// buffers plus Params fill Metal's 31-slot cap.
 inline uint mf_cells(constant Params& p) { return p.nx * p.ny; }
 
 #define MF_ARGS_DG2 \
@@ -209,6 +217,54 @@ struct F3 { float h, mn, mt; };   // flux: mass, normal momentum, tangential mom
 
 inline float mf_vel(float hq, float hh) {
     return (hh > MF_HVEL) ? hq / hh : 0.0f;
+}
+
+// h + d with what the rounding leaves over kept for the cell's next sum (Boann 16.0.0; ACC's a9_add). left:
+// vmax's third grid, allocated when it rains; a run without rain keeps the plain sums below bit for bit. A
+// step adds a few micrometres of rain to metres of water, and at a constant step a cell rounds the same sum
+// the same way each time, so rain was lost whole, or made. d carries all the step puts into the cell: the
+// rain, the flow through its faces and its sources. What is left over is at most half the spacing of float32
+// numbers at the depth, and exact (the two-sum of Knuth 1969).
+inline float mf_add(device float* left, float h, float d) {
+    float y = left[0] + d;
+    float sum = h + y;
+    float b = sum - h;
+    left[0] = (h - (sum - b)) + (y - b);
+    return sum;
+}
+
+// Book a flow q (m3/s) through the grid's edge in word w of the step's state, and read the sum back. Without
+// rain in units of MF_FIX, as up to 15.0.0. That rounds each cell's thin runoff: small plots booked up to 18 %
+// more outflow than ran off, and warned of the volume error. Where it rains (Boann 16.0.0) w counts units of
+// MF_FIXR and w2 what is left over, in units of MF_FIXR / MF_FIXN: 6e-8 m3/s, and 4e6 m3/s before w is full.
+inline void mf_book(device uint* st, uint w, uint w2, float q, bool rain) {
+    if (!rain) {
+        atomic_fetch_add_explicit((device atomic_uint*)(st + w), uint(q / MF_FIX + 0.5f),
+                                  memory_order_relaxed);
+        return;
+    }
+    float u = q / MF_FIXR;
+    uint k = uint(u);
+    atomic_fetch_add_explicit((device atomic_uint*)(st + w), k, memory_order_relaxed);
+    atomic_fetch_add_explicit((device atomic_uint*)(st + w2), uint((u - float(k)) * MF_FIXN + 0.5f),
+                              memory_order_relaxed);
+}
+
+inline float mf_booked(device uint* st, uint w, uint w2, bool rain) {
+    return rain ? (float(st[w]) + float(st[w2]) / MF_FIXN) * MF_FIXR : float(st[w]) * MF_FIX;
+}
+
+// the same through an SSP-RK2 step, U^{n+1} = 1/2 U^n + 1/2 (U* + dt L(U*)): each stage's depth is off the
+// true one by what its rounding left over (e^n and e*), so the blend is h^n + 1/2 ((h* - h^n) + d + e^n + e*).
+// left: vmax's third grid (e of the state in h) and, cells further on, its fourth (e^n, kept at the predictor).
+inline float mf_add_rk(device float* left, uint cells, uint stage, float hn, float hs, float d) {
+    if (stage == 0u) {
+        left[cells] = left[0];
+        return mf_add(left, hs, d);
+    }
+    float y = 0.5f * (((hs - hn) + d) + (left[cells] + left[0]));
+    left[0] = 0.0f;
+    return mf_add(left, hn, y);
 }
 
 inline float mf_minmod(float a, float b) {
@@ -584,15 +640,16 @@ inline float mf_pvel(float q0, float h0c, float sq, float sh, float fac) {
 // equations take the bed term in the Audusse form 1/2 g (h_edge^2 - s^2) with the reconstruction's face
 // depth s (project rule b): the reconstruction's own bed term in the slope equation forces a uniform
 // sheet's discharge slope every stage. k_faces_dg2 computes each face's reconstruction once and
-// stores its four bed terms in fs (mf_fs); k_cont_dg2 reads them there and never a neighbour's state,
+// stores its four bed terms in fs (mf_fs), plus the normal-momentum flux; k_cont_dg2 reads them there and never a neighbour's state,
 // which other threads of the same dispatch are overwriting.
 struct DS { SRM s; float hL, hR; };
 
 // fs layout: for the x faces (xf = ny (nx + 1) of them, index r (nx + 1) + c) four runs of xf:
 // [0] bL, [1] bR (the average equation's bed term of the west / east cell, rule a), [2] and [3] the
 // slope equation's Audusse-form term of the west / east cell, rule b; then the same four runs over
-// the y faces (yf = (ny + 1) nx, index r nx + c; north = L, south = R). 0 on a domain-edge or NoData
-// face.
+// the y faces (yf = (ny + 1) nx, index r nx + c; north = L, south = R). The bed part is 0 on a
+// domain-edge or NoData face. k_faces_dg2 then adds the face's normal-momentum flux to all four, so
+// what k_cont_dg2 reads there is the wall's or ghost's flux, not 0.
 inline uint mf_fs_x(constant Params& p) { return p.ny * (p.nx + 1u); }
 inline uint mf_fs_y(constant Params& p) { return (p.ny + 1u) * p.nx; }
 inline void mf_fs(device float* fs, uint base, uint n, uint f, DS q, float g) {
@@ -974,14 +1031,14 @@ inline SRM mf_crest(float zL, float hL, float zR, float hR, float zc, float g) {
 // most critical flow over a broad crest; FV1's mf_crest_cap, byte for byte.
 #define MF_CREST_C 1.7046f
 #define MF_CREST_M 0.67f
-inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc) {
+inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc, float wc) {
     float eu = fmax(etaL, etaR), ed = fmin(etaL, etaR);
     float sg = etaL > etaR ? 1.0f : -1.0f;
     if (!(eu > zc) || fl.h * sg <= 0.0f) {
         return fl;
     }
     float H = eu - zc, Hd = ed - zc;
-    float w = MF_CREST_C * H * sqrt(H);
+    float w = (wc < 0.0f ? -wc : MF_CREST_C) * H * sqrt(H);   // wc < 0: the line's own C is -wc
     if (Hd > MF_CREST_M * H) {
         float s = Hd / H;
         w = w * fmin(1.0f, s * sqrt(1.0f - s) / (MF_CREST_M * sqrt(1.0f - MF_CREST_M)));
@@ -994,6 +1051,18 @@ inline F3 mf_crest_cap(F3 fl, float etaL, float etaR, float zc) {
         fl.mt *= r;
     }
     return fl;
+}
+
+// the push a capped crest face owes its upstream cell, on a line with its own C only (wc < 0). The
+// cap scales the whole momentum flux, its pressure too, by |q| / |q0|; the stopped part of the
+// water still leans on the crest, so without this the next cell piles up and the pool behind it
+// stands too low (C 1.2 gave the level of 1.43 on 2 m cells). 0 at the default C.
+inline float mf_crest_push(float q0, float q, float etaL, float etaR, float zc, float wc, float g) {
+    if (!(wc < 0.0f) || !(fabs(q0) > fabs(q))) {
+        return 0.0f;
+    }
+    float H = fmax(etaL, etaR) - zc;
+    return (1.0f - fabs(q) / fabs(q0)) * 0.5f * g * H * H;
 }
 
 
@@ -1228,6 +1297,32 @@ inline BF mf_structure(device const float* ser_q, uint o, float zs, float sL, fl
 kernel void k_stage_p_dg2(MF_ARGS_DG2) { st[S_STAGE] = 0u; }
 kernel void k_stage_c_dg2(MF_ARGS_DG2) { st[S_STAGE] = 1u; }
 
+// The step for a cell that a point source fills (15.0.1). S_WMAX knows only the water already there,
+// so on dry ground a step used to be initial_tstep long whatever the inflow: the predictor stood the
+// step's whole inflow up in the cell and the corrector, its dt set before that water was there,
+// drained more than the cell held (the depth clip then made the difference). Where the step would
+// more than double the cell's depth, the wave speed of the depth it ends at counts too:
+// dt (un + sqrt(g (hc + r dt))) <= cfl dx, r = q / dx^2, un the cell's larger |velocity component|.
+// Newton from above on a convex function: every iterate stays on the upper side of the root. A
+// source in water it does not double (an established flow) leaves the step alone.
+inline float mf_src_dt(float dt, float q, float hc, float un, float cfl, float dx, float g) {
+    float r = q / (dx * dx);
+    float h0 = fmax(hc, 0.0f);
+    if (!(r * dt > h0)) {
+        return dt;
+    }
+    float t = dt;
+    for (uint k = 0u; k < 40u; ++k) {
+        float c = sqrt(g * (h0 + r * t));
+        float f = t * (un + c) - cfl * dx;
+        if (!(f > 1.0e-4f * cfl * dx)) {
+            break;                                     // the step already fits, or has converged
+        }
+        t -= f / (un + c + 0.5f * t * g * r / c);
+    }
+    return t;
+}
+
 // one thread: at stage 0, the step's dt from the CFL condition (max wave speed of U^n over the
 // window, DG2's CFL = 1/3) and the source rates at the start of the step. At stage 1 dt is reused.
 kernel void k_begin_dg2(MF_ARGS_DG2) {
@@ -1261,10 +1356,6 @@ kernel void k_begin_dg2(MF_ARGS_DG2) {
         if (wm > 1.0e-6f) {
             dt = fmin(dt, cfl * p.dx / wm);
         }
-        if (p.clip_end != 0u && dt >= rem) {
-            dt = rem;
-        }
-        sf[S_DT] = dt;
         float tm = p.t0 + t;
         if (p.n_culv != 0u) {
             mf_culvert_clear(src, s_cell, ser_q, p);   // before the point sources, which a cell may share
@@ -1278,6 +1369,20 @@ kernel void k_begin_dg2(MF_ARGS_DG2) {
             src[s_cell[i]] += q;
             qin += q;
         }
+        // the inflow's own wave speed counts in the CFL (mf_src_dt); sources sharing a cell are
+        // summed by now
+        for (uint i = 0; i < p.n_src; ++i) {
+            uint e = s_cell[i];
+            if (src[e] > 0.0f) {
+                float he = Uh[3u * e];
+                dt = mf_src_dt(dt, src[e], he, fmax(fabs(mf_vel(Uhu[3u * e], he)), fabs(mf_vel(Uhv[3u * e], he))),
+                               cfl, p.dx, p.g);
+            }
+        }
+        if (p.clip_end != 0u && dt >= rem) {
+            dt = rem;
+        }
+        sf[S_DT] = dt;
         sf[S_QIN] = qin;
         sf[S_VIN] += qin * dt;
         if (p.n_culv != 0u) {
@@ -1298,7 +1403,9 @@ kernel void k_begin_dg2(MF_ARGS_DG2) {
     // (counting only the corrector's flux mis-booked up to ~1 % of a draining basin's volume)
     if (stage == 0u) {
         st[S_QOUT] = 0u;
+        st[S_QOUT2] = 0u;
         st[S_QBIN] = 0u;
+        st[S_QBIN2] = 0u;
     }
 }
 
@@ -1481,7 +1588,7 @@ kernel void k_ndep_dg2(MF_ARGS_DG2) {
 // backed up about 5 % over the last cells, and a pool against an edge whose ground falls away
 // stayed put). h0 / he: the edge cell's average and modal edge depth; un, ut its velocity at the
 // edge; etain, zin the inward cell's surface and bed; sgn the outward sign. A face that would draw
-// water in is a wall (fs left 0).
+// water in is a wall (no bed term; the caller still adds the wall's flux to fs).
 inline F3 mf_dg2_free_edge(device float* fs, uint base, uint n, uint f, bool has_in, float etain,
                            float zin, float zi, float h0, float he, float un, float ut, float n2i,
                            float sgn, float dx, float g, thread float* qout) {
@@ -1511,8 +1618,9 @@ inline F3 mf_dg2_free_edge(device float* fs, uint base, uint n, uint f, bool has
 
 // every face of the window: HLLC flux of the DG2 modal edge states at the surface reconstruction's
 // face depths. Same face ownership and domain-edge ghosting as kernels_fv2.metal; each side's edge
-// value is w0 +/- sqrt(3) w1 (the modal value at the shared edge). The bed terms are added in
-// k_cont_dg2 (per cell, from the same reconstruction).
+// value is w0 +/- sqrt(3) w1 (the modal value at the shared edge). The mass and tangential-momentum
+// fluxes are stored raw (fxh/fxhv, fyh/fyhu); the normal-momentum flux is folded into the four fs
+// bed-term runs of its face so k_cont_dg2 reads bed + flux from fs directly (see fs layout above).
 kernel void k_faces_dg2(MF_ARGS_DG2) {
     device float* sf = (device float*)st;
     float dt = sf[S_DT];
@@ -1543,6 +1651,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                 float sel = mf_sx(Uh, l, h0l), ser = mf_sx(Uh, rr, h0r);
                 float zl = z[l], zr = z[rr];
                 // a breakline crest above both beds: a step, not a resolved slope (mf_zfind)
+                float pL = 0.0f, pR = 0.0f;   // an own-C crest's push in the bed terms
                 uint zo = mf_zfind(ser_q, ok[l], f, 0u, p);
                 float zc = zo != 0xFFFFFFFFu ? ser_q[zo + 2u] : MF_NOCREST;
                 bool crest = zc > fmax(zl, zr);
@@ -1575,7 +1684,10 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                     uL = mf_vel(Uhu[3u * l], h0l);  vL = mf_vel(Uhv[3u * l], h0l);
                     uR = mf_vel(Uhu[3u * rr], h0r); vR = mf_vel(Uhv[3u * rr], h0r);
                     fl = mf_hllc(hLs, uL, vL, hRs, uR, vR, g);
-                    fl = mf_crest_cap(fl, zl + h0l, zr + h0r, zc);
+                    float q0 = fl.h;
+                    fl = mf_crest_cap(fl, zl + h0l, zr + h0r, zc, ser_q[zo + 3u]);
+                    float pu = mf_crest_push(q0, fl.h, zl + h0l, zr + h0r, zc, ser_q[zo + 3u], g);
+                    if (fl.h > 0.0f) { sc.bL += pu; pL = pu; } else { sc.bR += pu; pR = pu; }
                     fs[f] = sc.bL;          fs[xfn + f] = sc.bR;
                     fs[2u * xfn + f] = sc.bL; fs[3u * xfn + f] = sc.bR;
                 } else {
@@ -1598,6 +1710,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                         BF bf = mf_bridge_cap(ser_q, bo, zl + h0l, zr + h0r,
                                               crest ? zc : fmax(zl, zr), hLs,
                                               hRs, vL, vR, g, fl, 0.0f, 0.0f, h0l, h0r, uL, uR);
+                        if (bf.h != fl.h) { bf.bL -= pL; bf.bR -= pR; }   // the cap has the push
                         fl.h = bf.h; fl.mn = bf.mn; fl.mt = bf.mt;
                         fs[f] += bf.bL;
                         fs[xfn + f] += bf.bR;
@@ -1639,7 +1752,14 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
             }
         }
         fxh[f] = fl.h;
-        fxhu[f] = fl.mn;
+        // Fold the x normal-momentum flux (was fxhu[f]) into the face's four bed-term runs, so
+        // k_cont_dg2 reads bed+flux straight from fs and fxhu no longer round-trips through memory.
+        // IEEE add is commutative, so `bed + fl.mn` here equals k_cont's old `fl.mn + bed` bit for
+        // bit. fxhu stays allocated and is still written fresh by the viscosity kernels when they run.
+        fs[f]            += fl.mn;
+        fs[xfn + f]      += fl.mn;
+        fs[2u * xfn + f] += fl.mn;
+        fs[3u * xfn + f] += fl.mn;
         fxhv[f] = fl.mt;
     }
 
@@ -1656,6 +1776,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                 float h0u = Uh[3u * u], h0d = Uh[3u * d];
                 float seu = mf_sy(Uh, u, h0u), sed = mf_sy(Uh, d, h0d);
                 float zu = z[u], zd = z[d];
+                float pL = 0.0f, pR = 0.0f;   // an own-C crest's push in the bed terms
                 uint zo = mf_zfind(ser_q, ok[u], f, 1u, p);
                 float zc = zo != 0xFFFFFFFFu ? ser_q[zo + 2u] : MF_NOCREST;
                 bool crest = zc > fmax(zu, zd);
@@ -1686,7 +1807,10 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                     nU = mf_vel(Uhv[3u * u], h0u); tU = mf_vel(Uhu[3u * u], h0u);
                     nD = mf_vel(Uhv[3u * d], h0d); tD = mf_vel(Uhu[3u * d], h0d);
                     fl = mf_hllc(hUs, nU, tU, hDs, nD, tD, g);
-                    fl = mf_crest_cap(fl, zu + h0u, zd + h0d, zc);
+                    float q0 = fl.h;
+                    fl = mf_crest_cap(fl, zu + h0u, zd + h0d, zc, ser_q[zo + 3u]);
+                    float pu = mf_crest_push(q0, fl.h, zu + h0u, zd + h0d, zc, ser_q[zo + 3u], g);
+                    if (fl.h > 0.0f) { sc.bL += pu; pL = pu; } else { sc.bR += pu; pR = pu; }
                     fs[yb + f] = sc.bL;          fs[yb + yfn + f] = sc.bR;
                     fs[yb + 2u * yfn + f] = sc.bL; fs[yb + 3u * yfn + f] = sc.bR;
                 } else {
@@ -1706,6 +1830,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                         BF bf = mf_bridge_cap(ser_q, bo, zu + h0u, zd + h0d,
                                               crest ? zc : fmax(zu, zd), hUs,
                                               hDs, tU, tD, g, fl, 0.0f, 0.0f, h0u, h0d, nU, nD);
+                        if (bf.h != fl.h) { bf.bL -= pL; bf.bR -= pR; }   // the cap has the push
                         fl.h = bf.h; fl.mn = bf.mn; fl.mt = bf.mt;
                         fs[yb + f] += bf.bL;
                         fs[yb + yfn + f] += bf.bR;
@@ -1748,19 +1873,22 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
         }
         fyh[f] = fl.h;
         fyhu[f] = fl.mt;
-        fyhv[f] = fl.mn;
+        // Fold the y normal-momentum flux (was fyhv[f]) into the face's four bed-term runs (base yb),
+        // as on the x faces; fyhv no longer round-trips and stays written fresh by the viscosity kernels.
+        fs[yb + f]            += fl.mn;
+        fs[yb + yfn + f]      += fl.mn;
+        fs[yb + 2u * yfn + f] += fl.mn;
+        fs[yb + 3u * yfn + f] += fl.mn;
     }
 
     float tot = simd_sum(outflow);
     if (simd_is_first() && tot != 0.0f) {
-        atomic_fetch_add_explicit((device atomic_uint*)(st + S_QOUT),
-                                  uint(tot * p.dx / MF_FIX + 0.5f), memory_order_relaxed);
+        mf_book(st, S_QOUT, S_QOUT2, tot * p.dx, p.rain != 0u);
     }
     if (p.n_wl != 0u) {
         float tin = simd_sum(wlin);
         if (simd_is_first() && tin != 0.0f) {
-            atomic_fetch_add_explicit((device atomic_uint*)(st + S_QBIN),
-                                      uint(tin * p.dx / MF_FIX + 0.5f), memory_order_relaxed);
+            mf_book(st, S_QBIN, S_QBIN2, tin * p.dx, p.rain != 0u);
         }
     }
 }
@@ -1804,22 +1932,18 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
     float ux = p1 ? mf_sx(Uhu, i, h0) : 0.0f, uy = p1 ? mf_sy(Uhu, i, h0) : 0.0f;
     float vx = p1 ? mf_sx(Uhv, i, h0) : 0.0f, vy = p1 ? mf_sy(Uhv, i, h0) : 0.0f;
 
-    // -- bed terms per face (surface reconstruction, Boann 12), as k_faces_dg2 stored them in fs:
-    // bA the reconstruction's bed term for the element average (rule a), bS the Audusse form
-    // 1/2 g (h_edge^2 - s^2) for the slope equation (rule b); this cell is the east face's L side,
-    // the west face's R side, the south face's L (north) side and the north face's R (south) side.
-    // 0 on a domain-edge or NoData face (its flux is a ghost or a wall).
+    // -- normal-momentum face terms (bed + flux), as k_faces_dg2 stored them in fs (Boann 12):
+    // each run is the surface reconstruction's bed term (rule a the element average, rule b the
+    // Audusse form 1/2 g (h_edge^2 - s^2)) with the HLLC normal-momentum flux folded in, so the
+    // combined term is read straight from fs and fxhu / fyhv never round-trip through global memory.
+    // This cell is the east face's L side, the west face's R side, the south face's L (north) side
+    // and the north face's R (south) side. On a domain-edge or NoData face the run holds the ghost's or wall's
+    // flux: it is not 0 and must not be skipped. The tangential fxhv / fyhu and the mass fxh / fyh are still read raw below.
     uint xfn = mf_fs_x(p), yb = 4u * xfn, yfn = mf_fs_y(p);
-    float bAxR = fs[fx + 1u],                bAxL = fs[xfn + fx];
-    float bSxR = fs[2u * xfn + fx + 1u],     bSxL = fs[3u * xfn + fx];
-    float bAyD = fs[yb + i + nx],            bAyU = fs[yb + yfn + i];
-    float bSyD = fs[yb + 2u * yfn + i + nx], bSyU = fs[yb + 3u * yfn + i];
-
-    // face momentum fluxes plus bed terms: average (A, rule a) and slope (S, rule b)
-    float ChuE = fxhu[fx + 1u] + bAxR, ChuW = fxhu[fx] + bAxL;     // x normal momentum
-    float ChvS = fyhv[i + nx] + bAyD, ChvN = fyhv[i] + bAyU;       // y normal momentum
-    float ShuE = fxhu[fx + 1u] + bSxR, ShuW = fxhu[fx] + bSxL;
-    float ShvS = fyhv[i + nx] + bSyD, ShvN = fyhv[i] + bSyU;
+    float ChuE = fs[fx + 1u],                ChuW = fs[xfn + fx];           // x normal momentum
+    float ShuE = fs[2u * xfn + fx + 1u],     ShuW = fs[3u * xfn + fx];
+    float ChvS = fs[yb + i + nx],            ChvN = fs[yb + yfn + i];       // y normal momentum
+    float ShvS = fs[yb + 2u * yfn + i + nx], ShvN = fs[yb + 3u * yfn + i];
 
     float invdx = dt / dx;
     float s3 = MF_SQ3 * invdx;
@@ -1873,6 +1997,7 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
     // corrector then moved water at many times the steady speed and the sheet settled 35-90 % too
     // shallow. A steady uniform sheet is a fixed point of each stage.
     float sh0 = h0 + dh0 + srcterm, shu0 = hu0 + dhu0, shv0 = hv0 + dhv0;
+    float hR = 0.0f;                 // with rain: this stage's average depth, its rounding kept (mf_add_rk)
     if (p.rain != 0u) {
         // rainfall (Boann 14.8.0): a rate constant over the cell, so it projects onto the element
         // average only (its slope moments are 0), like a point source or a culvert outlet; added at
@@ -1880,6 +2005,7 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
         // Without rain sh0 stays the expression above, so a deck without rain runs as before.
         float rd = p.rain == 2u ? sf[S_RAIN] * dt * n2[nx * ny + i] : sf[S_RAIN] * dt;
         sh0 = h0 + dh0 + srcterm + rd;
+        hR = mf_add_rk(vmax + 2u * mf_cells(p) + i, mf_cells(p), stage, Uh0[j], h0, dh0 + srcterm + rd);
     }
     float shx = hx + dhx, shux = ux + dhux, shvx = vx + dhvx;
     float shy = hy + dhy, shuy = uy + dhuy, shvy = vy + dhvy;
@@ -1924,11 +2050,11 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
     }
     float nhu0, nhv0, nhx, nhux, nhvx, nhy, nhuy, nhvy;
     if (stage == 0u) {
-        nh0 = sh0;  nhu0 = shu0;  nhv0 = shv0;
+        nh0 = p.rain != 0u ? hR : sh0;  nhu0 = shu0;  nhv0 = shv0;
         nhx = shx;  nhux = shux;  nhvx = shvx;
         nhy = shy;  nhuy = shuy;  nhvy = shvy;
     } else {
-        nh0  = 0.5f * (Uh0[j]       + sh0);
+        nh0  = p.rain != 0u ? hR : 0.5f * (Uh0[j] + sh0);
         nhu0 = 0.5f * (Uhu0[j]      + shu0);
         nhv0 = 0.5f * (Uhv0[j]      + shv0);
         nhx  = 0.5f * (Uh0[j + 1u]  + shx);
@@ -1949,6 +2075,9 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
 
     if (nh0 <= 0.0f) {               // positivity: a dry element average is first order and still
         clip = -nh0 * dx * dx;
+        if (p.rain != 0u) {
+            vmax[2u * mf_cells(p) + i] = 0.0f;     // an empty cell has nothing left over
+        }
         nh0 = 0.0f;
         nhu0 = 0.0f; nhv0 = 0.0f;
         nhx = 0.0f; nhux = 0.0f; nhvx = 0.0f;
@@ -2012,7 +2141,7 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
             atomic_fetch_max_explicit((device atomic_uint*)(st + S_WNEXT), as_type<uint>(wm),
                                       memory_order_relaxed);
         }
-        if (wet) {
+        if (rmin != 0xffffffffu) {   // any wet cell in the group, not only this first one
             atomic_fetch_min_explicit((device atomic_uint*)(st + S_RMIN), rmin, memory_order_relaxed);
             atomic_fetch_max_explicit((device atomic_uint*)(st + S_RMAX), rmax, memory_order_relaxed);
             atomic_fetch_min_explicit((device atomic_uint*)(st + S_CMIN), cmin, memory_order_relaxed);
@@ -2190,9 +2319,11 @@ kernel void k_end_dg2(MF_ARGS_DG2) {
     st[S_STEPS] = st[S_STEPS] + 1u;
     sf[S_MINDT] = fmin(sf[S_MINDT], dt);
     sf[S_LASTDT] = dt;
-    sf[S_VOUT] += 0.5f * float(st[S_QOUT]) * MF_FIX * dt;   // half the two-stage sum (k_begin)
-    if (st[S_QBIN] != 0u) {         // water-level inflow, half the two-stage sum as the outflow
-        float qb = 0.5f * float(st[S_QBIN]) * MF_FIX;
+    // half the two-stage sum (k_begin)
+    sf[S_VOUT] += 0.5f * mf_booked(st, S_QOUT, S_QOUT2, p.rain != 0u) * dt;
+    if (st[S_QBIN] != 0u || st[S_QBIN2] != 0u) {
+        // water-level inflow, half the two-stage sum as the outflow
+        float qb = 0.5f * mf_booked(st, S_QBIN, S_QBIN2, p.rain != 0u);
         sf[S_QIN] += qb;
         sf[S_VIN] += qb * dt;
     }

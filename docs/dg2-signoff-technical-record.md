@@ -1,6 +1,6 @@
 # DG2 technical review (vendored Boann 13.1.0 → 14.11.3)
 
-*A technical characterization to support the DG2 clean-room sign-off in `docs/remaining-signoff.md` §2. Produced by reading the three DG2 source files; corrections from an adversarial re-read are folded in. Line numbers are within the `13.1.0→14.11.3` diff of each file unless named otherwise.*
+*A technical characterization to support the DG2 clean-room sign-off in `docs/remaining-signoff.md` §2. Produced by reading the three DG2 source files; corrections from an adversarial re-read are folded in. Line numbers are within the `13.1.0→14.11.3` diff of each file unless named otherwise. The app now vendors Boann 16.1.0; DG2 has changed further since 14.11.3 (see `engine_dg2.py`), and this record does not cover that later work.*
 
 ## Scope and the hard limit
 

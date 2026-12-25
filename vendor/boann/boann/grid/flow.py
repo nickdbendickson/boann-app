@@ -319,7 +319,7 @@ def _flow_accum_once(dem, eps=1e-5, backend="auto", filled=None, sweeps_per_batc
     datum = float(filled[valid].min()) if valid.any() else 0.0
     w32 = np.where(valid, filled - datum, BIG).astype(np.float32)
 
-    bk = be.make_backend(backend, log=log, spec=spec)
+    bk = be.make_backend(backend, log=log, spec=spec, prec="single")
     try:
         arr = bk.allocate(_layout(ny, nx))
         arr["w"][:] = w32.ravel()

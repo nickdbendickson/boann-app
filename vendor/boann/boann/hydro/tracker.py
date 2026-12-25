@@ -10,12 +10,13 @@ simulated time while `boann run` asks for standalone products (outputs.ACTIVE is
 * Flow lines (`flowlines`: GeoJSON LineStrings, or text lines `name x1 y1 x2 y2 ...`) with the
   discharge across each, positive from the line's left to its right as drawn.
 
-Sampling reads the engine's state after a batch of steps (at most 64 steps): it never shortens a
-step or a batch, so no result of the engine moves, not even the rounding of its mass log. A sample
-lands on the first batch end at or after each sampleint and records that batch end's time, so
-the times in these products are good to the larger of sampleint and one batch (64 steps); the
-largest gap between samples is in run.json as sample_gap_max_s. The engine's own arrival grid
-(depth over 1 mm) is exact to the step.
+Sampling reads the engine's state between steps: it never shortens a step, so no result of the
+engine moves, not even the rounding of its mass log. FV1, FV2 and DG2 are read at the first batch end at
+or after each sampleint, which is the sample's time, so the times in their products are good to the
+larger of sampleint and one batch (64 steps). A batch of ACC (64 steps) or NIT (256) halts for each
+sample due on its way and goes on with its totals running, which moves no result either: their times
+are good to sampleint and the step that reaches it. The largest gap between samples is in run.json as
+sampling.largest_gap_s. The engine's own arrival grid (depth over 1 mm) is exact to the step.
 """
 import json
 import math
@@ -37,6 +38,17 @@ def _num(par, key, default):
     if v in (None, True, ""):
         return default
     return float(v)
+
+
+def past(nxt, step, t):
+    """The first of nxt, nxt + step, ... past t. Added up one by one (the sample times rest on that
+    sum's rounding) but for a step so short that t is over ten thousand of them away."""
+    lim = t + 1e-9 * max(1.0, t)
+    if lim - nxt > 1e4 * step:
+        nxt += step * (math.floor((lim - nxt) / step) - 1.0)
+    while nxt <= lim:
+        nxt += step
+    return nxt
 
 
 def _path(base, v):
@@ -73,16 +85,19 @@ def read_lines(path):
         gj = json.loads(text)
         feats = gj.get("features", [gj]) if gj.get("type") == "FeatureCollection" else [gj]
         for i, ft in enumerate(feats):
-            g = ft.get("geometry", ft)
-            name = str((ft.get("properties") or {}).get("name") or "line{}".format(i + 1))
-            parts = [g["coordinates"]] if g["type"] == "LineString" else (
-                g["coordinates"] if g["type"] == "MultiLineString" else None)
-            if parts is None:
-                raise ValueError("{}: feature {} is a {}, not a line".format(path, i + 1,
-                                                                             g["type"]))
-            for j, part in enumerate(parts):
-                out.append((name if len(parts) == 1 else "{}_{}".format(name, j + 1),
-                            [(float(c[0]), float(c[1])) for c in part]))
+            try:
+                g = ft.get("geometry", ft)
+                name = str((ft.get("properties") or {}).get("name") or "line{}".format(i + 1))
+                parts = [g["coordinates"]] if g["type"] == "LineString" else (
+                    g["coordinates"] if g["type"] == "MultiLineString" else None)
+                if parts is None:
+                    raise ValueError("{}: feature {} is a {}, not a line".format(path, i + 1,
+                                                                                 g["type"]))
+                for j, part in enumerate(parts):
+                    out.append((name if len(parts) == 1 else "{}_{}".format(name, j + 1),
+                                [(float(c[0]), float(c[1])) for c in part]))
+            except (AttributeError, IndexError, KeyError, TypeError):
+                raise ValueError("{}: feature {} has no line geometry".format(path, i + 1))
         return out
     for k, line in enumerate(text.splitlines()):
         line = line.split("#", 1)[0].strip()
@@ -102,7 +117,7 @@ class Tracker(object):
     (for the water surface); valid: cells in the domain."""
 
     def __init__(self, par, base, root, ny, nx, xll, yll, dx, z, valid, sim, saveint, products,
-                 resume=False):
+                 frames=()):
         self.root = root
         self.ny, self.nx, self.xll, self.yll, self.dx = ny, nx, xll, yll, dx
         self.ytop = yll + ny * dx
@@ -111,7 +126,14 @@ class Tracker(object):
         self.sim = float(sim)
         self.crs = outputs.case_crs(par, base)
         self.products = set(products)
-        self.dt = max(_num(par, "sampleint", DEFAULT_SAMPLEINT), 1e-6)
+
+        def interval(v):
+            """0, and longer than the run, is no interval: the default (deckwords.unread says so in
+            run.json). One sample, at t = 0, left the whole flood out of the maps."""
+            return v if v <= self.sim else 0.0
+        self.dt = max(interval(_num(par, "sampleint", 0.0)) or
+                      (DEFAULT_SAMPLEINT if DEFAULT_SAMPLEINT <= self.sim else
+                       self.sim / FRAME_TARGET), 1e-6)
         self.thresholds = outputs.parse_list(par.get("arrival_depths"), DEFAULT_THRESHOLDS)
         self.next_t = 0.0
         self.t_prev = None
@@ -123,14 +145,30 @@ class Tracker(object):
         self.dur = np.zeros(n)
         self.samples = 0
         self.gap_max = 0.0
+        self.since = 0.0                # the samples begin here: later when a resume had none
+        self.nc_since = 0.0             # and the NetCDF's frames
         self.written = []
+        # point gauges and flow lines, read before the NetCDF: a bad file stops the run here, with
+        # no file open
+        self.points = []
+        if par.get("pointfile") not in (None, True, ""):
+            for name, x, y in read_points(_path(base, par["pointfile"])):
+                r, c = self._cell(x, y, "point " + name)
+                self.points.append((name, r, c))
+        self.point_rows = []
+        self.line_xy = []
+        if par.get("flowlines") not in (None, True, ""):
+            self.line_xy = read_lines(_path(base, par["flowlines"]))
+        self.set_face_grid(ny, nx, dx)
+        self.line_rows = []
         # NetCDF frames
+        self.checkpointed = False       # True once a restart file of this run counts its frames
         self.nc = None
         if "nc" in self.products:
             si = float(saveint) if saveint and 0.0 < float(saveint) <= self.sim else None
-            # clamp to > 0 as sampleint is (self.dt): a deck ncint <= 0 would spin the frame loop
-            # (while t >= next_frame: next_frame += ncint) forever (Boann audit L7)
-            self.ncint = max(_num(par, "ncint", si or max(self.dt, self.sim / FRAME_TARGET)), 1e-6)
+            # over 0, as self.dt is, or the next frame would never come (Boann audit L7)
+            self.ncint = max(interval(_num(par, "ncint", 0.0)) or si or
+                             max(self.dt, self.sim / FRAME_TARGET), 1e-6)
             self.next_frame = 0.0
             self.nc_path = root + "_results.nc"
             fixed = [(name, units, desc, None) for ext, name, units, desc in outputs.GRIDS
@@ -141,21 +179,8 @@ class Tracker(object):
                             ("wse", "m", "water surface elevation", None),
                             ("u", "m/s", "velocity, east component", None),
                             ("v", "m/s", "velocity, north component", None)],
-                fixed_vars=fixed, resume=resume)
+                fixed_vars=fixed, resume=len(frames), sums=frames)
             self.nc_fixed = fixed
-        # point gauges
-        self.points = []
-        if par.get("pointfile") not in (None, True, ""):
-            for name, x, y in read_points(_path(base, par["pointfile"])):
-                r, c = self._cell(x, y, "point " + name)
-                self.points.append((name, r, c))
-        self.point_rows = []
-        # flow lines
-        self.line_xy = []
-        if par.get("flowlines") not in (None, True, ""):
-            self.line_xy = read_lines(_path(base, par["flowlines"]))
-        self.set_face_grid(ny, nx, dx)
-        self.line_rows = []
 
     # -- geometry ----------------------------------------------------------------------------
     def _cell(self, x, y, what):
@@ -257,8 +282,7 @@ class Tracker(object):
                             "wse": np.where(self.valid & (h > outputs.DRY), self.z + h, np.nan),
                             "u": np.where(self.valid, u, np.nan),
                             "v": np.where(self.valid, v, np.nan)})
-            while self.next_frame <= t + 1e-9 * max(1.0, t):
-                self.next_frame += self.ncint
+            self.next_frame = past(self.next_frame, self.ncint, t)
         if self.points:
             row = [t]
             for _name, r, c in self.points:
@@ -276,16 +300,20 @@ class Tracker(object):
                 row.append((float(np.sum(xs * qx[xr, xc])) + float(np.sum(ys * qy[yr, yc])))
                            * self.fdx)
             self.line_rows.append(row)
-        while self.next_t <= t + 1e-9 * max(1.0, t):
-            self.next_t += self.dt
+        self.next_t = past(self.next_t, self.dt, t)
 
     # -- restart files -----------------------------------------------------------------------
+    def flush(self):
+        if self.nc is not None and self.nc.f is not None:
+            self.nc.f.flush()
+
     def state(self):
         st = {"arr": self.arr, "last_over": self.last_over, "rec": self.rec, "dur": self.dur,
               "scalars": np.asarray([self.next_t, np.nan if self.t_prev is None else self.t_prev,
                                      self.samples, self.gap_max,
-                                     getattr(self, "next_frame", 0.0),
-                                     self.nc.nrec if self.nc is not None else 0], np.float64)}
+                                     getattr(self, "next_frame", 0.0), self.since, self.nc_since],
+                                    np.float64),
+              "frame_sums": np.asarray(self.nc.sums if self.nc is not None else [], np.uint32)}
         if self.over_prev is not None:
             st["over_prev"] = self.over_prev
         if self.point_rows:
@@ -294,7 +322,12 @@ class Tracker(object):
             st["line_rows"] = np.asarray(self.line_rows, np.float64)
         return st
 
-    def restore(self, st):
+    def restore(self, st, t):
+        """Go on from the state st of a restart file for time t. False when it holds none (the run
+        that wrote it did not sample): the samples then begin at t, and run.json says so."""
+        if not st:
+            self.since = self.nc_since = t
+            return False
         self.arr, self.last_over = st["arr"].copy(), st["last_over"].copy()
         self.rec, self.dur = st["rec"].copy(), st["dur"].copy()
         sc = st["scalars"]
@@ -304,16 +337,44 @@ class Tracker(object):
         self.over_prev = st["over_prev"].copy() if "over_prev" in st else None
         self.point_rows = [list(r) for r in st["point_rows"]] if "point_rows" in st else []
         self.line_rows = [list(r) for r in st["line_rows"]] if "line_rows" in st else []
+        self.since = float(sc[5])
         if self.nc is not None:
             self.next_frame = float(sc[4])
-            self.nc.nrec = int(sc[5])
+            self.nc.unfinish()
+            self.nc_since = float(sc[6]) if self.nc.resumed else t
+        return True
+
+    def warnings(self):
+        """What the products miss of the run before a restart, for run.json."""
+        w = []
+        what = []
+        if "tif" in self.products:
+            what.append("arrival, duration and recession maps (arrivals before {0:g} s read as "
+                        "{0:g} s, durations are too short)".format(self.since))
+        if "csv" in self.products and (self.points or self.lines):
+            what.append("points and flow lines (earlier peaks are missing)")
+        if self.since > 0.0 and what:
+            w.append("the run was resumed at {:g} s from a restart file without samples (the run "
+                     "that wrote it was not asked for these products), so nothing of the time "
+                     "before is in its {}. Run the case from the start for whole ones; the engine's "
+                     "own grids (peak depth, arrival_time) are whole".format(
+                         self.since, " and its ".join(what)))
+        if self.nc is not None and self.nc_since > 0.0:
+            w.append("{} lacks the frames before {:g} s, where the run was resumed: the run before "
+                     "it wrote no NetCDF. Its peak grids are whole".format(
+                         os.path.basename(self.nc_path), self.nc_since))
+        return w
 
     # -- results -----------------------------------------------------------------------------
     def finish(self, root=None):
         """Write the products; returns {"outputs_written": [...], "netcdf_path": ...}."""
         root = root or self.root
+        begin = {}                      # {a product that misses the time before: that time}
         out = {"outputs_written": self.written, "sample_interval_s": self.dt,
                "samples": self.samples, "sample_gap_max_s": self.gap_max}
+        if self.warnings():
+            out["resume_warnings"] = self.warnings()
+        part = " (from {:g} s on only)".format(self.since) if self.since > 0.0 else ""
         hours = lambda a: np.where(np.isfinite(a), a / 3600.0, np.nan)     # noqa: E731
         if "tif" in self.products:
             for i, d in enumerate(self.thresholds):
@@ -327,7 +388,7 @@ class Tracker(object):
                          "time depth fell back under {:g} m for the last time".format(d))):
                     p = "{}_{}_{}.tif".format(root, name, tag)
                     outputs.write_geotiff(p, np.where(ok, a, np.nan), self.xll, self.yll,
-                                          self.dx, self.crs, units="h", description=desc,
+                                          self.dx, self.crs, units="h", description=desc + part,
                                           metadata={"sample_interval_s": self.dt})
                     self.written.append(p)
         if self.points and "csv" in self.products:
@@ -343,40 +404,50 @@ class Tracker(object):
             _write_csv(p, ["time_s"] + ["{}_q_m3s".format(L[0]) for L in self.lines],
                        self.line_rows)
             self.written.append(p)
+        if self.since > 0.0:
+            begin.update((p, self.since) for p in self.written)
         if self.nc is not None:
             fixed = {}
+            old = outputs.left_over(root, outputs.EARLIER)
             for ext, name, _u, _d in outputs.GRIDS:
-                if any(f[0] == name for f in self.nc_fixed) and os.path.isfile(root + ext):
+                if any(f[0] == name for f in self.nc_fixed) and os.path.isfile(root + ext) and \
+                        os.path.basename(root) + ext not in old:
                     g = outputs.read_grid(root + ext)[0]
                     if g.shape == (self.ny, self.nx):
                         fixed[name] = g
             self.nc.close(fixed)
             self.written.append(self.nc_path)
             out["netcdf_path"] = self.nc_path
+            if self.nc_since > 0.0:
+                begin[self.nc_path] = self.nc_since
+        if begin:
+            out["outputs_begin_s"] = begin
         return out
 
     def abort(self):
         """Failure or cancel path: drop any open NetCDF handle without writing the fixed grids.
         A frame file is only complete once ``finish`` has written the fixed grids and the record
-        count, so one left open here reads as empty. For a file this run CREATED, remove it, so an
+        count, so one left open here reads as empty, its peak grids no data. For a file this run CREATED, remove it, so an
         aborted run leaves no result that looks finished. For a file this run RESUMED (reopened
-        from a restart checkpoint, ``resumed`` True), keep it: its bytes are the earlier session's
-        frames, which the next resume continues from -- removing it would destroy recoverable
-        progress on a cancel/error after a checkpoint (Boann audit 2026-12-15). Safe to call when
+        from a restart checkpoint, ``resumed`` True), or one a restart file of this run already
+        counts frames of (``checkpointed``, Boann 14.16.1), keep it: the next resume continues
+        from those frames -- removing it would destroy recoverable progress on a cancel/error
+        after a checkpoint (Boann audit 2026-12-15). Safe to call when
         nothing was opened or after ``finish`` (which clears the handle)."""
         nc = getattr(self, "nc", None)
         if nc is None:
             return
+        nc._new = None                  # a file not made yet is never made
         f = getattr(nc, "f", None)
         if f is None:
-            return                      # already closed by finish(): the file is a real product
+            return                      # not made, or closed by finish(): a real product
         try:
             f.close()
         except OSError:
             pass
         nc.f = None
-        if getattr(nc, "resumed", False):
-            return                      # a resumed file holds the earlier session's frames: keep it
+        if getattr(nc, "resumed", False) or getattr(self, "checkpointed", False):
+            return                      # a restart file counts frames this file holds: keep it
         p = getattr(nc, "path", None)
         if p:
             try:
@@ -394,8 +465,9 @@ def _write_csv(path, cols, rows):
                              for k, v in enumerate(r)) + "\n")
 
 
-def for_run(par_path, ny, nx, xll, yll, dx, z, valid, sim, saveint):
-    """A Tracker when `boann run` asked for products (outputs.ACTIVE), else None."""
+def for_run(par_path, ny, nx, xll, yll, dx, z, valid, sim, saveint, frames=()):
+    """A Tracker when `boann run` asked for products (outputs.ACTIVE), else None. frames: the checksums
+    of the NetCDF frames the restart file it resumes from counts (restart.frame_sums)."""
     if outputs.ACTIVE is None:
         return None
     from .deckio import read_par
@@ -406,9 +478,7 @@ def for_run(par_path, ny, nx, xll, yll, dx, z, valid, sim, saveint):
     needs = want & {"tif", "nc"} or par.get("pointfile") or par.get("flowlines")
     if not needs:
         return None
-    from . import restart
-    resume = bool(restart.RESUME or par.get("restartfile") not in (None, True, ""))
-    return Tracker(par, base, root, ny, nx, xll, yll, dx, z, valid, sim, saveint, want, resume)
+    return Tracker(par, base, root, ny, nx, xll, yll, dx, z, valid, sim, saveint, want, frames)
 
 
 def cell_velocity(qx, qy, h, depth=VEL_DEPTH):

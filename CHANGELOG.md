@@ -2,6 +2,13 @@
 
 ## 0.7.0
 
+- Boann 16.1.0 (boann repo 7f27058), was 14.15.1. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. Results of existing studies move: Boann 15.0.0
+  changes every ACC, ACC quadtree and NIT run (most peak depths by millimetres); 15.0.1
+  and 16.0.2 change finite-volume runs with a point inflow onto dry or shallow ground;
+  16.0.0 keeps rain on deep water in the finite-volume solvers. 16.1.0 adds single or
+  double precision (`--precision`); the default `auto` is what each solver ran in before.
+  The app still talks to Boann through `python -m boann.hydro` and the same TOML case.
 - Ponded water soaking in (run-on) now runs on the quadtree acc and fv solvers. The check that
   stopped it now stops it only for a Boann older than 14.14.1 (one named by `BOANN_HOME`, say).
   With the shipped Boann it warns instead: a coarse cell holds one water level, so more or less

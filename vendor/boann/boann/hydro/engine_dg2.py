@@ -28,7 +28,11 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, discontinuous Galerkin 2nd order (RKDG2, on the GPU via Metal)"
-VERSION = "0.11.0"    # 0.11.0 (Boann 14.15.0): p-adaptivity (`padaptive`): full DG2 (p1) at wave fronts and active inflows / structures, first order (p0, slopes held at 0) on the calm interior, riding on the dry-tile skip; off by default, no result moves without the word.
+VERSION = "0.13.0"    # 0.13.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add_rk), so rain on deep water is all kept; without rain nothing moves.
+# was: VERSION = "0.12.1"    # 0.12.1 (Boann 15.0.1): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer makes water in the depth clip.
+# was: VERSION = "0.12.0"    # 0.12.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
+# was: VERSION = "0.11.1"    # 0.11.1 (Boann 14.16.4): wet-window fix: on a GPU a SIMD group reported its wet cells only when its first cell was wet, so in a flood a few cells wide the run window could stop growing and the water past it was lost. CPU-build results do not move.
+# was: VERSION = "0.11.0"    # 0.11.0 (Boann 14.15.0): p-adaptivity (`padaptive`): full DG2 (p1) at wave fronts and active inflows / structures, first order (p0, slopes held at 0) on the calm interior, riding on the dry-tile skip; off by default, no result moves without the word.
 # was: VERSION = "0.10.0"    # 0.10.0 (Boann 14.9.0): weirs, roads, gates and pumps (structurefile; FV1's mf_structure / mf_pump byte-for-byte; new input, no existing result moves).
 # was: 0.9.0 (Boann 14.8.0): rainfall (rainfall; into each cell's element average, FV1's rule) and its losses (losses.py); new input, no existing result moves.
 # was: 0.8.0 (Boann 14.6.0): Wu eddy viscosity (visc wu; k_viscn/viscf/visca_dg2), ice cover and depth-varying n, off by default.
@@ -38,12 +42,13 @@ VERSION = "0.11.0"    # 0.11.0 (Boann 14.15.0): p-adaptivity (`padaptive`): full
                       # result moves). 0.3.1: DG2's GPU dry-tile skip (no result moves). 0.3.0 (Runner 3.93.0): a face against NoData is a reflecting wall; 0.2.0 (Runner 3.67.0): edge/Gauss velocities reconstructed as primitives
 
 
-def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", limiter=None):
+def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", limiter=None,
+            precision=None):
     """Run a .par file with the 2nd-order discontinuous-Galerkin scheme (RKDG2). backend: 'auto',
     'metal' or 'cpu'. limiter: the local slope limiter; None reads the deck (on unless the .par has
     'nolimitslopes'), True/False overrides it. Same inputs and outputs as engine_fv.run_par; order 3."""
     return _run_par_fv(par_path, progress=progress, cancel=cancel, log=log,
-                       backend=backend, order=3, limiter=limiter)
+                       backend=backend, order=3, limiter=limiter, precision=precision)
 
 
 def main(argv):

@@ -16,6 +16,8 @@ What changes from the 8.x ACC engine, by spec decision (each is listed in the re
 - every series (inflow, level, rain) is sampled at the step midpoint and every step lands on the
   next knot, snapshot, bed update and sim_time;
 - the time step counts the flow speed (sqrt(g h) + |u|) [B10]; default cfl 0.7, capped at 0.7;
+  since 15.0.0 the full step is held through events, which only stop it on the way (a cut
+  step set deep pools ringing; kernels_acc9.metal a9_step);
 - no advection option (an 'advection' deck runs plain ACC and logs it); 'sourcecfl' is not needed
   (the limiter rule above replaces it) and is ignored with a note.
 """
@@ -28,6 +30,7 @@ import numpy as np
 from . import acc9_backend as ab
 from . import bc9
 from . import bridge as br
+from . import breach_trigger
 from . import breakline as bl
 from . import culvert as cv
 from . import structure as stc
@@ -37,10 +40,13 @@ from . import roughness
 from . import tracker
 from . import fvdeck
 from . import deckio as dio
+from . import precision as pr
+from . import deckwords
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC (local inertial)"
-VERSION = "14.6.0"   # 14.6.0: ice cover (ice.py) and depth-varying n (roughness.py, k_ndep), off by default; 14.3.0: face structures (weirs, roads, gates; pumps on the culvert link; structure.py); 13.3.0: run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 13.0.0: friction on the new discharge (thin-sheet pulses); 11.2.0: rainfall losses (losses.py; off by default); 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
+VERSION = "14.7.0"    # 14.7.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py), off by default: without it every result is bit for bit as before.
+# was: VERSION = "14.6.0"   # 14.6.0: ice cover (ice.py) and depth-varying n (roughness.py, k_ndep), off by default; 14.3.0: face structures (weirs, roads, gates; pumps on the culvert link; structure.py); 13.3.0: run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 13.0.0: friction on the new discharge (thin-sheet pulses); 11.2.0: rainfall losses (losses.py; off by default); 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
 
 G = 9.81                 # spec constant g
 H_DRY = 1.0e-3
@@ -66,8 +72,70 @@ class _Series:
         self.series = series
         self.const = float(const)
 
-    def at(self, t):
-        return self.const if self.series is None else self.series.sample(t)
+    def line(self, t0, t1):
+        """(value at t0, slope) over [t0, t1], which holds no knot inside it. A sudden step at
+        either end stays outside the line."""
+        if self.series is None:
+            return self.const, 0.0
+        a, b = self.series.ends(t0, t1)
+        return a, (b - a) / (t1 - t0) if t1 > t0 else 0.0
+
+
+def event_clock(kinds, sim):
+    """(events, {name: times}): the times in (0, sim] a step lands on, and each kind's own among them.
+    kinds: {name: times}. Two times closer than the run loop can tell apart (1e-9 of the time) are one
+    event, the earlier: 3 x 33.3 s is a rounding below 99.9 s, and a kind compared with the other's time
+    passed its own event by."""
+    kinds = {k: np.asarray(v, np.float64).ravel() for k, v in kinds.items()}
+    every = np.unique(np.concatenate([[0.0, float(sim)]] + list(kinds.values())))
+    at = every.copy()
+    # a first sieve, twice as wide as the loop's own test: on its edge the two round apart
+    for i in np.nonzero(np.diff(every) <= 2.0 * bc9.side_tol(1.0) * np.maximum(1.0, every[:-1]))[0] + 1:
+        if every[i] <= at[i - 1] + bc9.side_tol(at[i - 1]):
+            at[i] = at[i - 1]
+    own = {k: at[np.searchsorted(every, v)] for k, v in kinds.items()}
+    ev = np.unique(at)
+    return ev[(ev > 0.0) & (ev <= sim)], {k: v[v <= sim].tolist() for k, v in own.items()}
+
+
+class LevelRows:
+    """The knots of the level series (level edges, point levels) about a batch (15.0.0; kernels_acc9.metal
+    a9_hat): a full step that an event splits lies in two or more batches, and sees the level's mean
+    under a hat twice as long as it. A block of ser_ab: per series its row's number (0: none), then the
+    rows, (seconds past the batch's end, level) pairs as far either side as the hat can reach."""
+
+    REACH = 1.5 * 1.06            # a full step is at most 1.05 dt_max (a9_step)
+    FAR = 3.0e37
+
+    def __init__(self, series, used, dt_max):
+        self.n = len(series)
+        self.reach = self.REACH * float(dt_max)
+        self.rows = [(k, series[k].series) for k in sorted({int(k) for k in used})
+                     if series[k].series is not None and series[k].series.t.size > 1]
+        most = max([int((np.searchsorted(s.t, s.t + self.reach + 1e-3, "right")
+                         - np.searchsorted(s.t, s.t)).max()) for _k, s in self.rows] or [0])
+        # the knots before and after the batch, which holds none inside; one past each end
+        self.lrow = 2 * (2 * most + 4) if self.rows else 0
+        self.size = self.n + len(self.rows) * self.lrow if self.rows else 0
+
+    def pack(self, block):
+        block[:self.n] = 0.0
+        for i, (k, _s) in enumerate(self.rows):
+            block[k] = i + 1.0
+
+    def fill(self, block, t0, t_end):
+        for i, (_k, s) in enumerate(self.rows):
+            a = int(np.searchsorted(s.t, t0 - self.reach, "right")) - 1
+            b = min(int(np.searchsorted(s.t, t_end + self.reach)) + 1, s.t.size)
+            lead = 1 if a < 0 else 0                         # held before the first knot
+            a = max(a, 0)
+            x = np.full(self.lrow // 2, self.FAR)            # and after the last
+            v = np.full(self.lrow // 2, s.v[b - 1])
+            x[lead:lead + b - a], v[lead:lead + b - a] = s.t[a:b] - t_end, s.v[a:b]
+            if lead:
+                x[0], v[0] = -self.FAR, s.v[0]
+            j = self.n + i * self.lrow
+            block[j:j + self.lrow:2], block[j + 1:j + self.lrow:2] = x, v
 
 
 class Deck:
@@ -80,6 +148,7 @@ class Deck:
             par = dio.read_par(self.par_path)
         except OSError as e:
             raise EngineError("cannot read {}: {}".format(par_path, e))
+        deckwords.check(par)                    # a misspelt or valueless word stops first (14.16.0)
         self.par = par
         notes = []
 
@@ -113,6 +182,8 @@ class Deck:
             raise EngineError("sim_time must be positive")
         self.dt_max = num("initial_tstep", 10.0)
         self.massint = num("massint", 300.0)
+        if not 0.0 < self.massint < math.inf:
+            self.massint = self.sim_time                        # 0: one row, at the end
         self.saveint = num("saveint", self.sim_time + 10.0)
         cfl = num("cfl", CFL_DEFAULT)
         self.alpha = min(cfl, CFL_MAX)
@@ -165,8 +236,6 @@ class Deck:
             self.rain = bc9.read_rain(path("rainfall")) if path("rainfall") else None
             self.gauges = bc9.load_gauges(path("gaugefile"), self.grid) if path("gaugefile") \
                 else []
-            self.breach = bc9.load_breach(path("breachfile"), self.grid, "acc") \
-                if path("breachfile") else None
         except bc9.DeckError as e:
             raise EngineError(str(e))
         except OSError as e:
@@ -189,6 +258,15 @@ class Deck:
                 raise EngineError("return flow (return_frac) needs a rainfall file or snowmelt: "
                                   "the grid then runs every cell, so the water that comes back "
                                   "moves on")
+        try:                # after the losses: self.rain is now what the kernels add, melt included
+            wet = breach_trigger.falls_from(None if self.rain is None else
+                                            (self.rain.t, self.rain.v))
+            self.breach = bc9.load_breach(path("breachfile"), self.grid, "acc", wet) \
+                if path("breachfile") else None
+        except bc9.DeckError as e:
+            raise EngineError(str(e))
+        except OSError as e:
+            raise EngineError("cannot read a deck file: {}".format(e))
         # culverts (culvert.py): links between an inlet and an outlet patch of cells
         self.culverts = []
         self.culvert_settings = None
@@ -303,6 +381,17 @@ def _kernel_tables(d):
                     np.asarray(s_ser, np.uint32)), ekind, eser, rain, cblock
 
 
+def outflow_rounding(d, kind, t, real=np.float32):
+    """The most, in m3, that a run of t seconds can book wrong at the grid's edge (outputs.manifest_warnings):
+    on a GPU each step's flow through an open edge cell is rounded to 1e-4 m3/s (the kernels' A9_FIXQ). The
+    CPU build sums it as it is, and a GPU in double precision books what is left over too (a9_book)."""
+    if kind not in ("metal", "opencl") or real == np.float64:
+        return 0.0
+    v, k = d.valid, d.bounds.edge_kind
+    return 0.5e-4 * t * sum(int(((np.asarray(k[s]) != 0) & e).sum())
+                            for s, e in (("N", v[0]), ("S", v[-1]), ("W", v[:, 0]), ("E", v[:, -1])))
+
+
 def _always_cells(d, s_cell, ekind):
     """(rows, cols) that must stay inside the window: point sources and level-edge cells."""
     nx, ny = d.nx, d.ny
@@ -345,8 +434,11 @@ class Engine:
             zblock, zbits = (bl.kernel_pack(d.crest, d.nx) if d.crest else (np.zeros(0), []))
             self.n_slaw = 0
         self.loss = d.losses is not None and rain != 0
+        self.level_rows = LevelRows(series, np.concatenate([
+            eser[ekind == ab.LEVEL], s_ser[s_kind == ab.PLEVEL]]), d.dt_max)
         lay = ab.layout(d.ny, d.nx, len(s_cell), len(series), self.real,
-                        n_cblock=cblock.size + bblock.size + zblock.size, loss=self.loss,
+                        n_cblock=cblock.size + bblock.size + zblock.size + self.level_rows.size,
+                        loss=self.loss,
                         ndep=d.depth_n is not None)
         a = backend.allocate(lay)
         self.a = a
@@ -399,6 +491,9 @@ class Engine:
         self.zbase = self.bbase + bblock.size
         if self.n_zface:
             a["ser_ab"][self.zbase:self.zbase + zblock.size] = zblock
+        self.lbase = self.zbase + zblock.size
+        if self.level_rows.size:
+            self.level_rows.pack(a["ser_ab"][self.lbase:self.lbase + self.level_rows.size])
         self.always = _always_cells(d, s_cell, ekind)
         # dry-tile skip (kernels_acc9.metal): the step counter starts at 2 so a never-wet tile's
         # stamp 0 is always old; tiles with a point source or a level edge run every step, and
@@ -421,6 +516,7 @@ class Engine:
         p.rain = rain
         p.loss = 1 if self.loss else 0
         p.ndep = self.ndep
+        p.lbase, p.lrow = self.lbase, self.level_rows.lrow
         p.dx, p.dt_max, p.alpha, p.g = d.dx, d.dt_max, d.alpha, G
         p.h_dry, p.h_vel, p.h_max, p.theta = H_DRY, H_VEL, H_MAX, d.theta
         p.arr_depth = d.arr_depth
@@ -514,30 +610,76 @@ class Engine:
 
     def set_series(self, t0, t1):
         ab_ = self.bk.arrays["ser_ab"]
-        span = t1 - t0
         for k, s in enumerate(self.series):
-            a = s.at(t0)
-            b = (s.at(t1) - a) / span if (s.series is not None and span > 0.0) else 0.0
-            ab_[2 * k] = a
-            ab_[2 * k + 1] = b
+            ab_[2 * k], ab_[2 * k + 1] = s.line(t0, t1)
+        if self.level_rows.size:
+            self.level_rows.fill(ab_[self.lbase:self.lbase + self.level_rows.size], t0, t1)
 
-    def batch(self, t0, t_end, t_soft, nsteps):
+    def run_steps(self, t0, nsteps, due=None, sample=None):
+        """nsteps steps of the batch from t0. due(): the time of the next product sample (tracker.py),
+        and sample(t) takes it. The steps then run in as many launches as it takes to stop at the
+        first step end at or after each: the kernels' soft stop, and their state goes on as it is, so
+        every step, and every total of the batch, is the one without samples. A launch is as long as
+        the held step says, so a GPU gets about one a sample."""
+        p = self.p
+        if due is None:
+            self.bk.run_batch(p, nsteps)
+            return
+        soft, t, done = p.t_soft, 0.0, 0
+        try:
+            while True:
+                st = self.bk.arrays["st"]
+                k = nsteps - done
+                halt = self.real(due() - t0)
+                if float(halt) < due() - t0:            # float32: at the sample's time or past it
+                    halt = np.nextafter(halt, self.real(np.inf))
+                p.t_soft = min(soft, float(halt))
+                step = self.held_step()
+                if step > 0.0:
+                    rest = float(st[ab.S_PART])         # of a full step an event has split
+                    n = math.ceil((p.t_soft - t - rest) / step - 1.0e-3) + (rest > 0.0)
+                    k = min(k, max(n, 1))
+                self.bk.run_batch(p, k)
+                st = self.bk.arrays["st"]
+                was, t, done = done, float(st[ab.S_T]), int(round(float(st[ab.S_STEPS])))
+                if done >= nsteps or float(st[ab.S_LAST]) != 0.0 or t >= min(soft, p.t_end) or (
+                        done == was and t < p.t_soft):
+                    return
+                if t >= p.t_soft:
+                    sample(t0 + t)
+                    self.bk.arrays["st"][ab.S_DONE] = 0.0
+        finally:
+            p.t_soft = soft
+
+    def held_step(self):
+        """The full step the run holds, or would choose now; 0 with no water moving."""
+        d, st = self.d, self.bk.arrays["st"]
+        smax = float(st[ab.S_SMAX])
+        return float(st[ab.S_HOLD]) or (min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 0.0)
+
+    def batch(self, t0, t_end, t_soft, nsteps, due=None, sample=None):
         """Steps from t0 until t_end (landing on it) or until a step would start at or after
-        t_soft, at most nsteps. Returns (time reached, landed on t_end, batch totals)."""
+        t_soft, at most nsteps. Returns (time reached, landed on t_end, batch totals). due, sample:
+        run_steps."""
         p = self.p
         st = self.bk.arrays["st"]
-        keep = st[ab.S_SMAX]
+        keep = {i: st[i] for i in ab.S_KEEP}
         st[:] = 0.0
-        st[ab.S_SMAX] = keep
+        for i, v in keep.items():
+            st[i] = v
         p.t_base = t0
         p.t_end = t_end - t0
         p.t_soft = (t_soft - t0) if t_soft < t_end else (t_end - t0) * 2.0 + 1.0
         self.set_series(t0, t_end)
-        self.bk.run_batch(p, nsteps)
+        self.run_steps(t0, nsteps, due, sample)
         st = self.bk.arrays["st"]
         tr = float(st[ab.S_T])
         steps = int(round(float(st[ab.S_STEPS])))
         landed = steps > 0 and float(st[ab.S_LAST]) != 0.0
+        # the kernels count the time to the event down on their own; in float32 a sliver of it can be
+        # left when the clock is there, and the loop would then pass the event by (a snapshot or a bed
+        # update lost). The same tolerance as the loop's
+        landed = landed or t_end <= t0 + tr + 1e-9 * max(1.0, t0 + tr)
         tot = {k: float(st[i]) for k, i in (("vin", ab.S_VIN), ("vout", ab.S_VOUT),
                                             ("clip", ab.S_CLIP), ("rain", ab.S_RAIN),
                                             ("mindt", ab.S_MINDT), ("lastdt", ab.S_LASTDT),
@@ -550,7 +692,7 @@ def _wd_name(root, k):
     return "{}-{:04d}.wd".format(root, k)
 
 
-def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
+def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", precision=None):
     """Run a deck with the Boann 9 ACC engine; returns the stats dict."""
     def say(msg):
         if log:
@@ -562,11 +704,18 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
         say(n)
     for n in roughness.note_lines(d):
         say(n)
-    bk = ab.make(backend, log=say)
+    try:
+        prec = pr.wanted(precision, d.par)
+    except ValueError as e:
+        raise EngineError(str(e))
+    bk = ab.make(backend, log=say, prec=prec)
     try:
         return _run(d, bk, progress, cancel, say)
+    except ab.be.AutoGPUError as e:
+        say("Intel Arc not used ({}); the CPU build runs instead.".format(e))
     finally:
         bk.close()
+    return run_par(par_path, progress, cancel, log, "cpu", precision)
 
 
 def _run(d, bk, progress, cancel, say):
@@ -590,18 +739,19 @@ def _run(d, bk, progress, cancel, say):
 
     # events a step lands on
     snaps = d.snapshot_times()
-    ev = [bc9.event_times(d.bounds, d.rain, d.breach, d.sim_time), snaps, [d.sim_time]]
+    ev = dict(series=bc9.event_times(d.bounds, d.rain), snaps=snaps,
+              openings=stc.opening_times(d.structures), gates=stc.sudden_times(d.structures),
+              bed=d.breach.update_times(d.sim_time) if d.breach is not None else ())
     lo = d.losses
     if lo is not None:
-        ev.append(lo.times(d.sim_time))       # the factors change only at these times
+        ev["losses"] = lo.times(d.sim_time)       # the factors change only at these times
         say("losses: {} (factors every {:g} s{}{}{})".format(
             lo.method, lo.lossint, "; run-on" if lo.runon else "",
             "; frozen " + lo.frozen if lo.frozen else "", "; snowmelt" if lo.melt is not None
             else "") + ("; return flow" if lo.returns else ""))
-    events = np.unique(np.concatenate([np.asarray(e, np.float64) for e in ev]))
-    events = events[(events > 0.0) & (events <= d.sim_time)]
-    bed_times = set(np.round(d.breach.update_times(d.sim_time), 9)) if d.breach else set()
-    snap_k = {round(float(t), 9): int(round(t / d.saveint)) for t in snaps}
+    events, on = event_clock(ev, d.sim_time)
+    bed_times, gate_times = set(on["bed"]), set(on["gates"])
+    snap_k = {t: k + 1 for k, t in enumerate(on["snaps"])}
     pool = bc9.PoolLog(d.breach.pool_mask, d.dx) if (d.breach is not None and
                                                     d.breach.pool_mask.any()) else None
 
@@ -621,8 +771,12 @@ def _run(d, bk, progress, cancel, say):
     if d.breach is not None and 0.0 in bed_times:
         apply_bed(0.0)
     eng.observe0()
+    # the restart file is read, or refused, before a result is opened
+    ck = restart.for_run(d.par_path, root, "acc9", (d.ny, d.nx), eng.real,
+                         breach=d.breach is not None)
+    resumed = ck.load() if ck is not None else None
     trk = tracker.for_run(d.par_path, d.ny, d.nx, d.xll, d.yll, d.dx, d.z, d.valid, d.sim_time,
-                          d.saveint)
+                          d.saveint, restart.frame_sums(resumed[4]) if resumed else ())
 
     def track(t):
         h = h_now()
@@ -630,8 +784,8 @@ def _run(d, bk, progress, cancel, say):
         u, v = tracker.cell_velocity(qx, qy, h)
         trk.sample(t, h, u, v, faces=(qx, qy))
 
-    if trk is not None:
-        track(0.0)
+    # the batch halts for each product sample due on its way (run_steps)
+    halts = dict(due=lambda: trk.next_t, sample=track) if trk is not None else {}
     if snaps.size and not d.depthoff:
         dio._write_asc(_wd_name(root, 0), np.where(d.valid, h_now(), NODATA), d.xll, d.yll, d.dx)
     v_start = volume()
@@ -676,27 +830,6 @@ def _run(d, bk, progress, cancel, say):
     next_mass = d.massint if d.massint > 0 else math.inf
     ei = 0
     qin = qout = lastdt = 0.0
-    ck = restart.for_run(d.par_path, root, "acc9", (d.ny, d.nx), eng.real,
-                         breach=d.breach is not None)
-    if ck is not None and ck.resume_path:
-        t, saved, rs, _logs, tstate = ck.load()
-        restart.restore_arrays(bk.arrays, saved)
-        eng.win = tuple(rs["win"]) if rs["win"] is not None else None
-        next_mass, qin, qout, lastdt = rs["next_mass"], rs["qin"], rs["qout"], rs["lastdt"]
-        v_start = rs["v_start"]
-        tot.update(rs["tot"])
-        if lo is not None and rs.get("losses"):
-            # the interval's factors as they were, so the resumed run is the uninterrupted one
-            lo.restore(rs["losses"]["state"])
-            loss_plan.update(rs["losses"]["plan"])
-            eng.set_rain_factor(lo.factor)
-        mass_rows[:] = [tuple(r) for r in rs["mass_rows"]]
-        gauge_rows[:] = [list(r) for r in rs["gauge_rows"]]
-        last_row.update(rs["last_row"])
-        mindt_int[0] = rs["mindt_int"]
-        if trk is not None and tstate:
-            trk.restore(tstate)
-        say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
 
     def loss_end():
         """The loss interval just ended: run-on soaks in, the dry soil recovers."""
@@ -714,14 +847,41 @@ def _run(d, bk, progress, cancel, say):
         lo.end_interval(h_now() if lo.wants_depth() else None)
 
     def checkpoint(t):
+        n_wd = 0 if d.depthoff or not snaps.size else 1 + sum(k <= t for k in snap_k)
         ck.save(t, bk.arrays, {
+            "snap_k": n_wd,
             "win": eng.win, "next_mass": next_mass, "qin": qin, "qout": qout, "lastdt": lastdt,
             "v_start": v_start, "tot": tot, "mass_rows": mass_rows, "gauge_rows": gauge_rows,
+            "culvert_rows": culvert_rows, "struct_rows": struct_rows,
             "last_row": last_row, "mindt_int": mindt_int[0],
             "losses": {"state": lo.state(), "plan": loss_plan} if lo is not None else None},
             tracker=trk)
 
-    try:        # M3: abort the tracker's NetCDF if the loop is cancelled or fails
+    try:        # M3: abort the tracker's NetCDF if the first sample, the resume or the loop fails
+        if resumed:
+            t, saved, rs, _logs, tstate = resumed
+            restart.restore_arrays(bk.arrays, saved)
+            eng.win = tuple(rs["win"]) if rs["win"] is not None else None
+            next_mass, qin, qout, lastdt = rs["next_mass"], rs["qin"], rs["qout"], rs["lastdt"]
+            v_start = rs["v_start"]
+            tot.update(rs["tot"])
+            if lo is not None and rs.get("losses"):
+                # the interval's factors as they were, so the resumed run is the uninterrupted one
+                lo.restore(rs["losses"]["state"])
+                loss_plan.update(rs["losses"]["plan"])
+                if eng.loss:
+                    eng.set_rain_factor(lo.factor)
+            mass_rows[:] = [tuple(r) for r in rs["mass_rows"]]
+            gauge_rows[:] = [list(r) for r in rs["gauge_rows"]]
+            culvert_rows[:] = rs["culvert_rows"]
+            struct_rows[:] = rs["struct_rows"]
+            last_row.update(rs["last_row"])
+            mindt_int[0] = rs["mindt_int"]
+            if trk is not None and not trk.restore(tstate, t):
+                track(t)
+            say("resumed from {} at t = {:.1f} s".format(ck.resume_path, t))
+        elif trk is not None:
+            track(0.0)
         while t < d.sim_time - 1e-9 * d.sim_time:
             if cancel is not None and cancel():
                 raise Cancelled("cancelled")
@@ -740,9 +900,9 @@ def _run(d, bk, progress, cancel, say):
             # (+2) holds every cell the batch can wet; the batch's steps are capped to that count
             # steps to the batch's end or the next mass row, whichever is first (a step past either
             # is a wasted launch on a GPU); a short guess only costs another batch
-            smax = float(bk.arrays["st"][ab.S_SMAX])
             stop = min(t_end, next_mass) if next_mass > t else t_end
-            est = (stop - t) / min(d.dt_max, d.alpha * d.dx / smax) if smax > 0.0 else 1.0
+            step = eng.held_step()
+            est = (stop - t) / step if step > 0.0 else 1.0
             nst = int(min(BATCH_STEPS, math.ceil(est) + 2))
             if not eng.set_window(nst + 2):
                 # nothing wet and nothing that can wet: jump to the next event
@@ -750,7 +910,7 @@ def _run(d, bk, progress, cancel, say):
                                                       steps=0, mindt=0.0, lastdt=0.0, qin=0.0,
                                                       qout=0.0)
             else:
-                t_new, landed, bt = eng.batch(t, t_end, next_mass, nst)
+                t_new, landed, bt = eng.batch(t, t_end, next_mass, nst, **halts)
             for k in ("vin", "vout", "clip"):
                 tot[k] += bt[k]
             if lo is not None and eng.loss:
@@ -768,11 +928,15 @@ def _run(d, bk, progress, cancel, say):
                 lastdt, qin, qout = bt["lastdt"], bt["qin"], bt["qout"]
             t = t_new
             if landed:
-                key = round(t, 9)
-                if d.breach is not None and key in bed_times:
+                if t in gate_times and float(bk.arrays["st"][ab.S_PART]) > 0.0:
+                    # a gate opens or shuts at once: the full step ends here, and the faces are
+                    # updated anew, or water would pass a shut gate for the rest of it
+                    bk.arrays["st"][ab.S_PART] = 0.0
+                    bk.arrays["ust"][ab.U_NSTEP] += 1
+                if d.breach is not None and t in bed_times:
                     apply_bed(t)
-                if key in snap_k and not d.depthoff:
-                    dio._write_asc(_wd_name(root, snap_k[key]), np.where(d.valid, h_now(), NODATA),
+                if t in snap_k and not d.depthoff:
+                    dio._write_asc(_wd_name(root, snap_k[t]), np.where(d.valid, h_now(), NODATA),
                                    d.xll, d.yll, d.dx)
             while t >= next_mass - 1e-9 * max(1.0, next_mass):
                 write_row(t, qin, qout, lastdt)
@@ -785,7 +949,7 @@ def _run(d, bk, progress, cancel, say):
                 progress(t, d.sim_time)
     except BaseException:
         # any failure or a cancel: the NetCDF frame file is not a finished product, so drop
-        # its handle and remove it rather than leave one that looks complete.
+        # its handle and remove it (kept only once a restart file counts its frames).
         if trk is not None:
             trk.abort()
         raise
@@ -839,6 +1003,7 @@ def _run(d, bk, progress, cancel, say):
     v_end = volume()
     stats = {
         "engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+        "precision": pr.name(bk.real),
         "cells": d.ny * d.nx, "steps": tot["steps"], "sim_time_s": d.sim_time,
         "wall_s": round(time.time() - t_wall, 3), "cfl": d.alpha, "theta": d.theta,
         "initial_volume_m3": v_start, "final_volume_m3": v_end, "injected_m3": tot["vin"] + tot["rain"],   # point inflow + rain, as the FV family reports it
@@ -846,6 +1011,7 @@ def _run(d, bk, progress, cancel, say):
         "outflow_m3": tot["vout"], "rain_m3": tot["rain"], "clipped_m3": tot["clip"],
         "mass_error_m3": v_end - v_start - (tot["vin"] + tot["rain"]) + tot["vout"]
         + tot["runon"] - tot.get("ret", 0.0),
+        "outflow_rounding_m3": outflow_rounding(d, bk.kind, d.sim_time, bk.real),
         "window": list(eng.win) if eng.win else None,
     }
     if lo is not None:
@@ -857,7 +1023,7 @@ def _run(d, bk, progress, cancel, say):
             stats["runon_m3"] = tot["runon"]
         if lo.returns:
             stats["return_m3"] = tot.get("ret", 0.0)
-            stats["soil_store_m3"] = float(lo.store[d.valid].sum()) * dx2
+            stats["soil_store_m3"] = float(lo.stored()[d.valid].sum()) * dx2
         if lo.melt is not None:
             stats["melt_m3"] = tot["melt"]
             if lo.has_swe():
@@ -890,6 +1056,8 @@ def _run(d, bk, progress, cancel, say):
         say("breach trigger: " + ("started the breach at {:g} s".format(tt) if tt is not None
             else "never met; the breach was not cut"))
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
+    if ck is not None:
+        stats.update(ck.stats())
     if trk is not None:
         stats.update(trk.finish(root))
     say("finished: {} steps in {:.1f} s; volume error {:.3g} m3 (clamped {:.3g} m3)".format(

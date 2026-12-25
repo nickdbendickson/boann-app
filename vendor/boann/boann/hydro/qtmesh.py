@@ -304,6 +304,10 @@ class Mesh:
         # breakline crests: fine faces only (their tiles are level 0)
         cr = np.full(self.nf, self.NOCREST)
         if crest:
+            if getattr(crest, "weir_c", None):
+                raise MeshError("a breakline has its own weir coefficient (weir_c, or the deck's "
+                                "breakline_weir_c), which the quadtree does not carry yet: take it "
+                                "out, or use the ACC, FV1, FV2, DG2 or sub-grid FV engine")
             fine = np.flatnonzero((self.kind == K_IN) & (self.flen == 1))
             fk = np.where(self.axis[fine] == 0, self.fr[fine] * (self.nx + 1) + self.fc[fine],
                           self.fr[fine] * self.nx + self.fc[fine]) * 2 + self.axis[fine]

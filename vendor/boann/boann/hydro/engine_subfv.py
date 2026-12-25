@@ -22,6 +22,7 @@ import time
 import numpy as np
 
 from . import deckio as bl
+from . import precision as pr
 from . import backends as be
 from . import bc9
 from . import breakline as brk
@@ -34,7 +35,9 @@ from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
+VERSION = "0.5.1"   # 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
+# was: VERSION = "0.5.0"    # 0.5.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
+# was: VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
 G = bl.G
 NODATA = bl.NODATA
 DRY_M = bl.DRY_M
@@ -123,6 +126,12 @@ class Engine:
                               else ([0.0], [float(op)]))
                     gate_series[id(op)] = len(self.series)
                     self.series.append(("gate " + s.name, ts, vs))
+        # the inflow is read at a solver step's end, a gate's opening at its start
+        n_in = len(d.series)
+        inflow, t_in = mfe.step_knots(self.series[:n_in], late=True, gap=d.dt0,
+                                       real=backend.spec.real)
+        gates, t_gate = mfe.step_knots(self.series[n_in:], gap=d.dt0, real=backend.spec.real)
+        self.series, self.steps = inflow + gates, np.union1d(t_in, t_gate)
         n_values = sum(len(s[1]) for s in self.series)
         n_src = len(d.src_cells)
         cpack = None
@@ -145,20 +154,20 @@ class Engine:
                                         n_cblock=cblock.size + bblock.size + zblock.size,
                                         side=side)
         a = self.a = backend.allocate(layout)
-        a["s"][:] = t.s.reshape(-1).astype(np.float32)
-        a["nc2"][:] = (t.ncell ** 2).reshape(-1).astype(np.float32)
+        a["s"][:] = t.s.reshape(-1)
+        a["nc2"][:] = (t.ncell ** 2).reshape(-1)
         a["ok"][:] = okc.reshape(-1).astype(np.uint8)
-        a["zfx"][:] = zfx.reshape(-1).astype(np.float32)
-        a["nf2x"][:] = nf2x.reshape(-1).astype(np.float32)
-        a["zfy"][:] = zfy.reshape(-1).astype(np.float32)
-        a["nf2y"][:] = nf2y.reshape(-1).astype(np.float32)
-        a["eta"][:] = t.zbed.reshape(-1).astype(np.float32)
+        a["zfx"][:] = zfx.reshape(-1)
+        a["nf2x"][:] = nf2x.reshape(-1)
+        a["zfy"][:] = zfy.reshape(-1)
+        a["nf2y"][:] = nf2y.reshape(-1)
+        a["eta"][:] = t.zbed.reshape(-1)
         a["hmax"][:] = 0.0
         a["tmax"][:] = NODATA
         a["arr"][:] = NODATA
         # initial volume: the fine start water placed in each coarse cell (asub = dxf^2)
         v0 = (dxf * dxf) * h0p.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
-        a["V"][:] = np.where(okc, v0, 0.0).reshape(-1).astype(np.float32)
+        a["V"][:] = np.where(okc, v0, 0.0).reshape(-1)
         off = 0
         for k, (_, ts, qs) in enumerate(self.series):
             a["ser_off"][k] = off
@@ -193,7 +202,7 @@ class Engine:
             a["s_series"][i] = k
         self.src_rc = (np.array([s[0] // r for s in d.src_cells], int),
                        np.array([s[1] // r for s in d.src_cells], int))
-        p = self.p = sb.SubFVParams()
+        p = self.p = backend.spec.params_cls()
         p.nx, p.ny = nxc, nyc
         p.free_mask = sum(mfe._FREE_BITS[e] for e in d.free)
         p.n_src, p.n_series = len(d.src_cells), len(self.series)
@@ -262,7 +271,9 @@ class Engine:
                 if dem not in (None, True):
                     src = brk.FineDEM(os.path.join(wd, str(dem)), bl._read_asc)
                 width = float(par.get("breakline_width", brk.WIDTH_DEFAULT))
-                self.crest = brk.place(brk.read_lines(path("breaklinefile")), cg, zb, src, width)
+                self.crest = brk.place(brk.read_lines(path("breaklinefile")), cg, zb, src, width,
+                                       brk.weir_number(par.get("breakline_weir_c"),
+                                                       "breakline_weir_c"))
         except (cv.CulvertError, stc.StructureError, brg.BridgeError, brk.BreaklineError) as e:
             raise EngineError(str(e))
         except OSError as e:
@@ -306,12 +317,12 @@ class Engine:
         return {"t_local": _f(st, S_T), "dt": _f(st, S_LASTDT), "steps": int(st[S_STEPS]),
                 "min_dt": _f(st, S_MINDT), "vin": _f(st, S_VIN), "vout": _f(st, S_VOUT),
                 "clip": int(st[S_CLIP]) * MF_FIX, "qin": _f(st, S_QIN),
-                "qout": int(st[S_QOUT]) * MF_FIX}
+                "qout": mfe.booked_out(st, False)}
 
 
-def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
+def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", precision=None):
     """Run a .par deck with the sub-grid finite-volume scheme. backend: 'auto', 'metal', 'cpu' or
-    'opencl'."""
+    'opencl'. precision: 'single' (the default) or 'double' (precision.py)."""
     def say(msg):
         if log:
             log(msg)
@@ -322,16 +333,21 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto"):
     mfe.refuse_breach(deck, "sub-grid FV")
     mfe.refuse_levels(deck, "sub-grid FV")
     mfe.refuse_padaptive(deck, "sub-grid FV")
+    mfe.refuse_restart(deck, "sub-grid FV", "subfv", say)
     mfe.rough.refuse(deck, "Boann sub-grid FV")
     mfe.rough.refuse_visc(deck.par, "Boann sub-grid FV")
     try:
-        bk = be.make_backend(backend, spec=sb.SUBFV_SPEC, log=say)
-    except be.BackendError as e:
+        bk = be.make_backend(backend, spec=sb.SUBFV_SPEC, log=say,
+                             prec=pr.wanted(precision, deck.par))
+    except (be.BackendError, ValueError) as e:
         raise EngineError(str(e))
     try:
         return _run(deck, bk, progress, cancel, say)
+    except be.AutoGPUError as e:
+        say("Intel Arc not used ({}); the CPU build runs instead.".format(e))
     finally:
         bk.close()
+    return run_par(par_path, progress, cancel, log, "cpu", precision)
 
 
 def _run(d, bk, progress, cancel, say):
@@ -359,7 +375,8 @@ def _run(d, bk, progress, cancel, say):
     mean_dt = d.dt0
     next_mass = massint
     snap_k = 0
-    next_snap = 0.0 if saveint <= sim else None
+    tally = mfe.Tally()
+    next_snap = 0.0 if 0.0 < saveint <= sim else None
     vol0 = eng.volume()
     vin = vout = clip = 0.0
     qin = qout = 0.0
@@ -370,15 +387,19 @@ def _run(d, bk, progress, cancel, say):
     def write_mass(tt):
         vol = eng.volume()
         verr = vol - (vol0 + vin - vout)
+        # the mean since the last row: the kernels clear the step's own rate before it can be read
+        span = tt - write_mass.last_t
+        qout = (vout - write_mass.last_out) / span if span > 0 else 0.0
         area = float((eng.depth2() > DRY_M).sum()) * eng.dxc * eng.dxc
         mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
                      "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
                          tt, last_dt, min_dt if steps else last_dt, steps, area, vol, qin,
                          0.0, qout, 0.0, verr - write_mass.last_err, 0.0))
         write_mass.last_err = verr
+        write_mass.last_out = vout
         write_mass.last_t = tt
         mass_f.flush()
-    write_mass.last_err = 0.0
+    write_mass.last_err = write_mass.last_out = 0.0
     write_mass.last_t = 0.0
 
     for note in eng.notes:
@@ -403,13 +424,15 @@ def _run(d, bk, progress, cancel, say):
                 bl._write_asc("{}-{:04d}.wd".format(root, snap_k), fine_depth_now(), xll, yll, dx)
                 snap_k += 1
                 next_snap = snap_k * saveint if snap_k * saveint <= sim + 1e-9 else None
-            t_event = min(sim, next_mass, next_snap if next_snap is not None else sim)
+            t_event = min(sim, next_mass, next_snap if next_snap is not None else sim,
+                          mfe.next_step(eng.steps, t))         # its solver steps end on t_event
             want = int(math.ceil((t_event - t) / max(mean_dt, 1e-3))) + 1
             n = max(1, min(BATCH_STEPS, want))
             out = eng.batch(t, t_event, n, False)
             batches += 1
             if out["steps"]:
                 vin += out["vin"]; vout += out["vout"]; clip += out["clip"]
+                tally.took(out)
                 steps += out["steps"]
                 min_dt = min(min_dt, out["min_dt"])
                 last_dt = out["dt"]
@@ -417,6 +440,9 @@ def _run(d, bk, progress, cancel, say):
                 mean_dt = out["t_local"] / out["steps"]
             if not out["steps"] and out["t_local"] < (t_event - t) - 2e-3:
                 raise EngineError("Boann (sub-grid FV) made no progress at t = {:.1f} s".format(t))
+            rest = (t_event - t) - out["t_local"]
+            if 0.0 < rest <= mfe.UNRUN:
+                tally.passed(rest, t_event, massint=next_mass, saveint=next_snap)
             t += out["t_local"]
             if (t_event - t) <= 2e-3:
                 t = max(t, t_event)
@@ -460,11 +486,14 @@ def _run(d, bk, progress, cancel, say):
     vol = eng.volume()
     wall = time.time() - t_start
     stats = {"engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+             "precision": pr.name(bk.spec.real),
              "scheme": "subfv", "subgrid_r": r, "coarse_cells": eng.nyc * eng.nxc,
              "fine_cells": nyf * nxf, "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "injected_m3": vin, "outflow_m3": vout,
              "initial_volume_m3": vol0,   # Boann 14.14.1: see engine_fv.py
              "final_volume_m3": vol, "mass_error_m3": vol - (vol0 + vin - vout), "clipped_m3": clip}
+    stats.update(tally.stats(d, t))
+    stats["outflow_rounding_m3"] = mfe.outflow_rounding(d, t, bk.spec.real)
     if eng.notes:
         stats["notes"] = list(eng.notes)
     if eng.culverts:

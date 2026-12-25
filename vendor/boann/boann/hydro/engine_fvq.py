@@ -49,6 +49,7 @@ import time
 import numpy as np
 
 from . import deckio as bl
+from . import precision as pr
 from . import roughness as rough
 from . import backends as be
 from . import breakline as brk
@@ -60,7 +61,9 @@ from . import qtmesh
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing on a quadtree (HLLC finite volume, block quadtree)"
-VERSION = "0.8.1"     # 0.8.1 (Boann 14.14.1): reports runon_subgrid (see engine_accq 1.4.1) and initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row; no computed result moves. 0.8.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 0.7.0 (Boann 14.0.0): the uniform FV1's FREE edge (results move at FREE edges). 0.6.0 (Boann 13.9.0): bridges. 0.5.0 (Boann 13.8.0): rainfall losses. 0.4.0 (Boann 13.7.0): dry-tile skip. 0.3.0 (Boann 13.6.0): in-terrain breach. 0.2.0 (Boann 12.4.0): culvert links. 0.1.0 (Boann 12.1.0): first quadtree FV1 (CPU, Metal, OpenCL)
+VERSION = "0.9.1"   # 0.9.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
+# was: VERSION = "0.9.0"    # 0.9.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add), so rain on deep water is all kept; without rain nothing moves.
+# was: VERSION = "0.8.1"     # 0.8.1 (Boann 14.14.1): reports runon_subgrid (see engine_accq 1.4.1) and initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row; no computed result moves. 0.8.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 0.7.0 (Boann 14.0.0): the uniform FV1's FREE edge (results move at FREE edges). 0.6.0 (Boann 13.9.0): bridges. 0.5.0 (Boann 13.8.0): rainfall losses. 0.4.0 (Boann 13.7.0): dry-tile skip. 0.3.0 (Boann 13.6.0): in-terrain breach. 0.2.0 (Boann 12.4.0): culvert links. 0.1.0 (Boann 12.1.0): first quadtree FV1 (CPU, Metal, OpenCL)
 G = bl.G
 DRY_M = bl.DRY_M
 NODATA = bl.NODATA
@@ -225,6 +228,7 @@ class Engine:
         except qtmesh.MeshError as e:
             raise EngineError("quadtree mesh: {}".format(e))
         self.series = list(d.series) + ([("rain",) + tuple(d.rain)] if d.rain is not None else [])
+        self.series, self.steps = mfe.step_knots(self.series, gap=d.dt0, real=backend.spec.real)
         n_values = sum(len(s[1]) for s in self.series)
         nc, nf = m.nc, m.nf
         self.culverts = list(getattr(d, "culverts", None) or [])
@@ -248,7 +252,8 @@ class Engine:
         a = self.a = backend.allocate(be.fvq_buffer_layout(
             nc, nf, m.cface.size, len(d.src_cells), len(self.series), n_values,
             n_culv_src=len(cpack[0]) if cpack else 0,
-            n_cblock=csize + bblock.size, nt=self.nt, loss=self.loss))
+            n_cblock=csize + bblock.size, nt=self.nt, loss=self.loss,
+            rain=mfe.rains(d)))
         if bblock.size:
             a["ser_q"][n_values + csize:n_values + csize + bblock.size] = bblock
         a["z"][:] = m.z - self.zref
@@ -259,7 +264,7 @@ class Engine:
         self._own = m.own[self._own_ok]
         self._cnt = np.bincount(self._own, minlength=nc).astype(np.float64)
         a["h"][:] = m.h0
-        a["cs"][:] = (m.size.astype(np.float32) * np.float32(d.dx)).astype(np.float32)
+        a["cs"][:] = m.size.astype(a["cs"].dtype) * a["cs"].dtype.type(d.dx)
         a["hmax"][:] = 0.0
         a["tmax"][:] = NODATA
         a["arr"][:] = NODATA
@@ -304,7 +309,7 @@ class Engine:
         a["fcell"][:] = m.fcell.ravel()
         a["fnb"][:] = _fnb_past(m).ravel()
         a["finfo"][:] = (m.axis | (m.kind << 1)).astype(np.uint32)
-        a["flen"][:] = (m.flen.astype(np.float32) * np.float32(d.dx)).astype(np.float32)
+        a["flen"][:] = m.flen.astype(a["cs"].dtype) * a["cs"].dtype.type(d.dx)
         a["fzc"][:] = np.where(m.crest > m.NOCREST, m.crest - self.zref, m.NOCREST)
         a["coff"][:] = m.coff
         a["cface"][:] = m.cface
@@ -313,13 +318,13 @@ class Engine:
         w = np.where(h > DRY_M, np.sqrt(G * np.maximum(h, 0.0)), 0.0) / m.size
         w0 = float(w.max()) if w.size else 0.0
         a["st"][S_WMAX] = np.float32(w0).view(np.uint32)
-        p = self.p = be.FvqParams()
+        p = self.p = backend.spec.params_cls()
         p.nc, p.nf, p.gw = nc, nf, be.FVQ_GW
         p.free_mask = sum(_FREE_BITS[e] for e in d.free)
         p.n_src, p.n_series = len(d.src_cells), len(d.series)
         p.dx, p.dt0, p.alpha, p.g = d.dx, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
-        p.rain = int(d.rain is not None)
+        p.rain = int(mfe.rains(d))
         p.n_culv = len(self.culverts)
         if bblock.size:
             p.n_bface, p.bbase = bblock.size // brg.BLOCK, n_values + csize
@@ -327,7 +332,7 @@ class Engine:
         self.area = (m.size.astype(np.float64) * d.dx) ** 2
         self.rain_area = float(self.area.sum())
         self.gross_area = self.rain_area
-        if self.loss:
+        if self.loss and p.rain:
             p.rain = 2                    # rain x each leaf's share (kernels_fvq.metal)
         self.scheme = "fvq"
 
@@ -406,7 +411,7 @@ class Engine:
         nc = self.mesh.nc
         f = np.asarray(f, np.float64)[self._own_ok]
         leaf = np.bincount(self._own, weights=f, minlength=nc) / np.maximum(self._cnt, 1.0)
-        self.a["n2"][nc:2 * nc] = leaf.astype(np.float32)
+        self.a["n2"][nc:2 * nc] = leaf
         held = np.asarray(self.a["n2"][nc:2 * nc], np.float64)
         self.rain_area = float(np.sum(held * self.area, dtype=np.float64))
 
@@ -464,11 +469,10 @@ class Engine:
             out.append(tuple(v))
         return out
 
-    def batch(self, t, t_event, nsteps, clip):
+    def batch(self, t, t_event, nsteps, clip, land=False):
         st = self.a["st"]
         p = self.p
-        p.t0, p.t_end = t, t_event - t
-        p.clip_end = int(bool(clip))
+        nsteps = mfe.set_batch(p, self.d.dt0, t, t_event, nsteps, clip, land)
         wm = st[S_WMAX]
         st[:] = 0
         st[S_WMAX] = wm
@@ -483,15 +487,15 @@ class Engine:
         return {"t_local": _f(st, S_T), "dt": _f(st, S_LASTDT), "steps": int(st[S_STEPS]),
                 "min_dt": _f(st, S_MINDT), "vin": _f(st, S_VIN), "vout": _f(st, S_VOUT),
                 "clip": int(st[S_CLIP]) * MF_FIX, "qin": _f(st, S_QIN),
-                "qout": int(st[S_QOUT]) * MF_FIX,
+                "qout": mfe.booked_out(st, p.rain),
                 "vrain": _f(st, S_RAIND) * self.rain_area, "raind": _f(st, S_RAIND)}
 
 
 def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", levels=None,
-            tile=None):
+            tile=None, precision=None):
     """Run a .par file with the quadtree FV1. backend: 'auto' (Metal on a Mac, else the CPU
     build), 'metal', 'opencl' or 'cpu'. levels / tile: a tile level map in place of the deck's
-    (tests)."""
+    (tests). precision: 'single' (the default) or 'double' (precision.py)."""
     def say(msg):
         if log:
             log(msg)
@@ -505,9 +509,11 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
         deck.qt_levels_path = os.path.join(os.path.dirname(os.path.abspath(par_path)),
                                            str(deck.par["qt_levels"]))
     refuse(deck)
+    mfe.refuse_restart(deck, "quadtree FV1", "fvq", say)
     try:
-        bk = be.make_backend(backend, spec=be.FVQ_SPEC, log=say)
-    except be.BackendError as e:
+        bk = be.make_backend(backend, spec=be.FVQ_SPEC, log=say,
+                             prec=pr.wanted(precision, deck.par))
+    except (be.BackendError, ValueError) as e:
         raise EngineError(str(e))
     try:
         return _run(deck, bk, progress, cancel, say, levels, tile)
@@ -548,7 +554,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     mean_dt = d.dt0
     next_mass = massint
     snap_k = 0
-    next_snap = 0.0 if saveint <= sim else None
+    tally = mfe.Tally()
+    next_snap = 0.0 if 0.0 < saveint <= sim else None
     vol0 = eng.volume()
     vin = vout = clip = vrain = 0.0
     qin = qout = 0.0
@@ -630,9 +637,13 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
                         eng.set_rain_factor(f)
                     loss_tot["t_next"] = t_next
                 t_event = min(t_event, loss_tot["t_next"])
+            t_step = mfe.next_step(eng.steps, t)
+            t_event = min(t_event, t_step)
+            cut = land = t_step - t_event <= d.dt0      # end on a series' sudden step (engine_fv._run)
             want = int(math.ceil((t_event - t) / max(mean_dt, 1e-3))) + 1
             n = max(1, min(BATCH_STEPS, want))
-            out = eng.batch(t, t_event, n, False)
+            tail = land and t_event - t <= mfe.UNRUN        # what the last batch left before it
+            out = eng.batch(t, t_event, n, cut, land)
             batches += 1
             if out["steps"]:
                 vin += out["vin"] + out["vrain"]
@@ -647,17 +658,27 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
                     loss_tot["melt"] += mel * dx * dx
                 clip += out["clip"]
                 steps += out["steps"]
+                tally.took(out)
                 min_dt = min(min_dt, out["min_dt"])
                 last_dt = out["dt"]
                 qin, qout = out["qin"], out["qout"]
-                mean_dt = out["t_local"] / out["steps"]
+                if not tail:
+                    mean_dt = out["t_local"] / out["steps"]
                 if br is not None:
                     br.note_in(out["vin"])
-            if not out["steps"] and out["t_local"] < (t_event - t) - 2e-3:
-                raise EngineError("Boann (quadtree FV1) made no progress at t = {:.1f} s".format(t))
-            t += out["t_local"]
-            if (t_event - t) <= 2e-3:
-                t = max(t, t_event)
+            rest = (t_event - t) - out["t_local"]
+            if 0.0 < rest <= mfe.UNRUN and not land:
+                tally.passed(rest, t_event, massint=next_mass, saveint=next_snap,
+                             lossint=None if lo is None else loss_tot["t_next"],
+                             update_s=None if br is None else br.next_u)
+            if cut and rest <= (mfe.EVEN * (t_event - t) if land else mfe.UNRUN):
+                t = t_event
+            else:
+                if not out["steps"] and rest > (0.0 if land else mfe.UNRUN):
+                    raise EngineError("Boann (quadtree FV1) made no progress at t = {:.1f} s".format(t))
+                t += out["t_local"]
+                if (t_event - t) <= 2e-3 and not land:
+                    t = max(t, t_event)
             if t >= next_mass - 1e-6:
                 write_mass(t)
                 if br is not None:
@@ -695,7 +716,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         f = m.to_fine(np.asarray(v, np.float64), fill)
         return np.where(coarse & ~wet, fill, f)
     vmax = spread(a["vmax"][:nc], 0.0)
-    dv = spread(a["vmax"][nc:], 0.0)
+    dv = spread(a["vmax"][nc:2 * nc], 0.0)
     arrival = spread(a["arr"], NODATA)
     arrival = np.where(coarse & (hmax <= d.arr_depth), NODATA, arrival)
     tmax = spread(a["tmax"], NODATA)
@@ -714,6 +735,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     vol = eng.volume()
     wall = time.time() - t_start
     stats = {"engine": NAME, "version": VERSION, "backend": bk.kind, "device": bk.device,
+             "precision": pr.name(bk.spec.real),
              "scheme": "fvq", "steps": steps, "batches": batches, "sim_time_s": t,
              "wall_s": round(wall, 2), "cells": nx * ny, "leaf_cells": nc,
              # Boann 14.14.1: see engine_fv.py -- post_run must not have to infer this.
@@ -727,6 +749,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
                           "redraws": eng.redraws,
                           "mean_active_share": round(eng.active_tiles / max(1, eng.redraws)
                                                      / max(1, eng.nt), 4)}}
+    stats.update(tally.stats(d, t, eng.gross_area))
+    stats["outflow_rounding_m3"] = mfe.outflow_rounding(d, t, bk.spec.real)
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if lo is not None:
         bl._write_asc(root + ".infil", np.where(valid, lo.lost, NODATA), xll, yll, dx,
@@ -739,7 +763,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
             stats["runon_subgrid"] = lo.runon_subgrid(m.own, m.nc)
         if lo.returns:
             stats["return_m3"] = loss_tot["ret"]
-            stats["soil_store_m3"] = float(lo.store[valid].sum()) * dx * dx
+            stats["soil_store_m3"] = float(lo.stored()[valid].sum()) * dx * dx
         if lo.melt is not None:
             stats["melt_m3"] = loss_tot["melt"]
             if lo.has_swe():

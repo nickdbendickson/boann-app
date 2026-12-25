@@ -77,7 +77,10 @@ def translate(metal_text, shim_text=None):
     s = re.sub(r"(kernel void \w+\(\w+\)\s*\{)", r"\1 " + _GID, s)
     s = s.replace("constant Params& p", "const Params p")
     s = re.sub(r"as_type<(\w+)>\(", r"as_\1(", s)
-    s = re.sub(r"(?<![\w.])(uint|int|float)\(", r"(\1)(", s)
+    s = re.sub(r"(?<![\w.])(uint|int|float|double)\(", r"(\1)(", s)
+    # 64-bit integers (ACC's double seed): OpenCL C has ulong, and no `long long` or ull
+    s = s.replace("unsigned long long", "ulong").replace("as_a9_u64(", "as_ulong(")
+    s = re.sub(r"\b(0x[0-9A-Fa-f]+|\d+)ull\b", r"\1ul", s)
     s = re.sub(r"(?m)^inline ", "static inline ", s)
     # struct T {...}; -> typedef struct T {...} T; (C++ names a struct without the tag)
     out, pos = [], 0
@@ -115,6 +118,7 @@ CL_DEVICE_GLOBAL_MEM_SIZE = 0x101F
 CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002
 CL_PROGRAM_BUILD_LOG = 0x1183
 CL_DEVICE_HOST_UNIFIED_MEMORY = 0x1035
+CL_DEVICE_DOUBLE_FP_CONFIG = 0x1032
 CL_MEM_READ_WRITE = 1 << 0
 CL_MEM_USE_HOST_PTR = 1 << 3
 CL_MAP_READ = 1 << 0
@@ -241,6 +245,31 @@ def opencl_available():
     if not ds:
         return False, "the OpenCL runtime lists no device"
     return True, _pick(ds)[2]
+
+
+def arc_available():
+    """(True, device name) when the device OpenCL would use here is an Intel Arc GPU, else
+    (False, why). 'auto' uses only such a device on Windows (backends.auto_arc)."""
+    try:
+        ds = devices()
+        d = _pick(ds) if ds else None
+    except (be.BackendError, OSError) as e:
+        return False, str(e)
+    if d is None:
+        return False, "the OpenCL runtime lists no device"
+    if not (d[4] and re.search(r"\bIntel\b.*\bArc\b", d[2], re.I)):
+        return False, "{} is not an Intel Arc GPU".format(d[2])
+    return True, d[2]
+
+
+def has_double(cl, dev):
+    """True when the device computes in double precision (cl_khr_fp64, or its OpenCL 1.2+ form:
+    a double floating-point configuration that is not 0)."""
+    ext = _info(cl, cl.clGetDeviceInfo, dev, CL_DEVICE_EXTENSIONS).value.decode(errors="replace")
+    if "cl_khr_fp64" in ext.split():
+        return True
+    raw = _info(cl, cl.clGetDeviceInfo, dev, CL_DEVICE_DOUBLE_FP_CONFIG).raw
+    return len(raw) >= 8 and _c.c_uint64.from_buffer_copy(raw[:8]).value != 0
 
 
 def _pick(ds):
@@ -402,6 +431,7 @@ class OpenCLBackend:
     """The same interface as backends.CpuBackend / MetalBackend: allocate(layout) -> numpy arrays,
     run_batch(params, nsteps, chunk), profile(), close()."""
     kind = "opencl"
+    auto = False                    # True: 'auto' picked this device, nobody asked for it by name
 
     def __init__(self, spec=be.FV_SPEC, log=None):
         self.spec = spec
@@ -411,6 +441,9 @@ class OpenCLBackend:
             raise be.BackendError("the OpenCL runtime lists no device")
         pname, dev, name, ver, _gpu, mem, cu = _pick(ds)
         self.dev = _vp(dev)
+        if spec.real == np.float64 and not has_double(cl, dev):
+            raise be.BackendError("{} has no double precision (no cl_khr_fp64): use --backend cpu, or "
+                                  "--precision single".format(name))
         self.device = "{} (OpenCL, {}, {} compute units, {:.1f} GB)".format(
             name, pname, cu, mem / 2.0 ** 30)
         err = _c.c_int(0)
@@ -422,12 +455,14 @@ class OpenCLBackend:
         self.queue = cl.clCreateCommandQueue(
             self.ctx, dev, CL_QUEUE_PROFILING_ENABLE if self._timed else 0, _c.byref(err))
         _check(err.value, "clCreateCommandQueue")
-        with open(spec.kernel_source, encoding="utf-8") as f:
-            metal = f.read()
+        metal = spec.text(spec.kernel_source)
         # the buffers no kernel writes (device const in the argument list): never read back
         self.read_only = {int(i) for i in
                           re.findall(r"device const \w+\* *\w+ B\((\d+)\)", metal)}
-        src = translate(metal).encode("utf-8")
+        src = translate(metal)
+        if spec.real == np.float64:
+            src = "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n" + spec.ocl_prelude + "\n" + src
+        src = src.encode("utf-8")
         srcs = (_c.c_char_p * 1)(src)
         lens = (_sz * 1)(len(src))
         self.program = cl.clCreateProgramWithSource(self.ctx, 1, srcs, lens, _c.byref(err))
@@ -480,6 +515,8 @@ class OpenCLBackend:
             self.device += ", work-groups {}x{}".format(*self.local)
         if self.fast:
             self.device += ", fast divide/sqrt"
+        if spec.real == np.float64:
+            self.device += ", double precision"
         if log:
             log("OpenCL GPU: {}".format(self.device))
 
@@ -497,6 +534,15 @@ class OpenCLBackend:
         self._blocks = []
 
     def allocate(self, layout):
+        try:
+            return self._allocate(layout)
+        except be.BackendError as e:
+            if self.auto:
+                raise be.AutoGPUError(str(e))
+            raise
+
+    def _allocate(self, layout):
+        layout = be.real_layout(self.spec, layout)
         self._release_buffers()
         self._names = [n for n, _d, _c2 in layout]
         self._layout = list(layout)

@@ -84,16 +84,23 @@ typedef float real;
 #define S_DONE 4      // 1 once the batch reached its end (or soft stop) time
 #define S_LAST 5      // 1 when this step lands on the end time
 #define S_RDEPTH 6    // this step's rainfall depth (m)
-#define S_VIN 7       // volume in during the batch: sources, point levels (signed), edges (m3)
-#define S_VOUT 8      // volume out through edges during the batch (m3)
+#define S_VIN 7       // volume in during the batch: sources, point levels, edges (m3)
+#define S_VOUT 8      // volume out through edges and at point levels during the batch (m3)
 #define S_CLIP 9      // volume the clamp at 0 added during the batch (m3)
 #define S_RAIN 10     // rainfall depth summed over the batch's steps (m)
 #define S_STEPS 11    // steps taken in the batch
 #define S_MINDT 12    // smallest dt in the batch
 #define S_LASTDT 13   // the last step's dt
-#define S_QIN 14      // the last step's inflow rate: sources + edges (m3/s)
-#define S_QOUT 15     // the last step's edge outflow rate (m3/s)
+#define S_QIN 14      // the last step's inflow rate: sources, edges, point levels (m3/s)
+#define S_QOUT 15     // the last step's outflow rate: edges, point levels (m3/s)
 #define S_QSRC 16     // this step's point-inflow rate (m3/s), signed
+#define S_HOLD 17     // the full step the run holds (a9_step); 0: chosen anew at the next one
+#define S_FULL 18     // the full step in hand: the faces are updated over it, once
+#define S_PART 19     // the time of it still to go after this step (it may end half way)
+#define S_TO 20       // the time left to the event the batch lands on
+#define S_W 21        // how far the discharges go in this step, as a share of the way still to go
+#define S_REST 22     // 1: this step is the rest of a full step, whose faces stand
+#define S_LEFT 23     // the time from the end of this step to the end of the whole full step
 #define S_WORDS 24
 
 // words of ust (uint, GPU atomics only)
@@ -101,7 +108,7 @@ typedef float real;
 #define U_EIN 1       // edge inflow rate, A9_FIXQ units
 #define U_EOUT 2      // edge outflow rate, A9_FIXQ units
 #define U_CLIP 3      // clamped volume, A9_FIXV units
-#define U_NSTEP 4     // steps taken since the run started, plus 2 (the host starts it at 2)
+#define U_NSTEP 4     // full steps taken since the run started, plus 2 (the host starts it at 2)
 #define U_WORDS 8
 #define A9_FIXQ 1.0e-4f   // m3/s per unit of the edge rate totals
 #define A9_FIXV 1.0e-6f   // m3 per unit of the clamped total
@@ -150,6 +157,8 @@ struct Params {
     uint nt;              // tiles (the quadtree's 16 x 16-fine-cell blocks)
     uint loss;            // 1: rainfall losses (losses.py; Boann 13.7.0): nm[nc + C] is leaf C's
                           // share of the rain that reaches the grid (the mean of its fine cells')
+    uint lbase;           // the level series about the batch (a9_hat): where they start in ser_ab
+    uint lrow;            // ... and the reals of each; 0: none
     real dx;              // the fine cell (m)
     real dt_max;          // initial_tstep
     real alpha;           // min(cfl, CFL_MAX)
@@ -166,7 +175,7 @@ struct Params {
 
 // Buffers. Cells (nc): z, nm, ok, h, fac, inq, hmax, tmax, arr, vmax, dvmax, emax, sz (side in
 // fine cells). Faces (nf): qf (the discharge, per unit width), qfn (this step's, before the
-// limiter), fcn (4 per face: L, R, the leaf behind L, the leaf ahead of R; for an edge face the
+// limiter; then the discharge moved, where S_W < 1), fcn (4 per face: L, R, the leaf behind L, the leaf ahead of R; for an edge face the
 // leaf inward of its cell, in L's or R's slot), finfo (axis | kind << 1 | edge kind << 4 |
 // edge series << 6), flen (length in fine cells), fzc (breakline crest; -3e38 none).
 // Sides: coff (4 nc + 1), cface: cell i's side s is cface[coff[4 i + s] .. coff[4 i + s + 1]).
@@ -239,6 +248,14 @@ inline real a9_fric(real num, real cf, real qp, constant Params& p) {
     return num / (RL(1.0) + cf * sqrt(q1 * q1 + qp * qp));
 }
 
+// The weight of the [A12] blend (Boann 15.0.0). c2 = g h dt^2 / dx^2 of a face: at theta 1 the grid
+// carries every wave while 2 c2 < 1, but the blend lowers that to 2 c2 < theta (at theta 0.7 and
+// cfl 0.7 a deep pool at rest rang at a constant step), so a face's weight stays above 2.2 c2.
+#define A9_TH_C2 RL(2.2)
+inline real a9_theta(real c2, constant Params& p) {
+    return p.theta < RL(1.0) ? a9_max(p.theta, a9_min(A9_TH_C2 * c2, RL(1.0))) : p.theta;
+}
+
 inline real a9q_face(real etaL, real etaR, real zf, real q, real qa, real qb, real qp,
                     real nf2, real dt, real dxf, constant Params& p) {
     real hf = a9_max(etaL, etaR) - zf;
@@ -249,7 +266,9 @@ inline real a9q_face(real etaL, real etaR, real zf, real q, real qa, real qb, re
     real S = (etaR - etaL) / dxf;
     real cf = p.g * dt * nf2 * a9_inv73(hc);
     real press = p.g * hc * dt * S;
-    real th = p.theta;
+    real rc = dt / dxf;
+    real c2 = p.g * hc * rc * rc;
+    real th = a9_theta(c2, p);
     real qw = th * q + (RL(1.0) - th) * RL(0.5) * (qa + qb);
     real qn = a9_fric(qw - press, cf, qp, p);
     // no flow against the surface gradient: the weighting diffuses momentum [A12], it must not
@@ -262,14 +281,14 @@ inline real a9q_face(real etaL, real etaR, real zf, real q, real qa, real qb, re
 
 #define A9_CREST_C RL(1.7046)
 #define A9_CREST_M RL(0.67)
-inline real a9_crest_cap(real qn, real etaL, real etaR, real zf) {
+inline real a9_crest_cap(real qn, real etaL, real etaR, real zf, real wc) {
     const real eu = a9_max(etaL, etaR), ed = a9_min(etaL, etaR);
     const real sg = etaL > etaR ? RL(1.0) : RL(-1.0);
     if (!(eu > zf) || qn * sg <= RL(0.0)) {
         return qn;
     }
     const real H = eu - zf, Hd = ed - zf;
-    real w = A9_CREST_C * H * sqrt(H);
+    real w = (wc < RL(0.0) ? -wc : A9_CREST_C) * H * sqrt(H);   // wc < 0: the line's own C is -wc
     if (Hd > A9_CREST_M * H) {
         const real s = Hd / H;
         w = w * a9_min(RL(1.0), s * sqrt(RL(1.0) - s) /
@@ -321,7 +340,9 @@ inline real a9_bridge(device const real* ser_ab, uint eo, real etaL, real etaR, 
     // friction and pier drag on the new discharge (13.0.0, a9_fric)
     real cf = p.g * dt * nf2 * a9_inv73(hc) + dt * e[5] * beta * below / (RL(2.0) * hc * p.dx);
     real press = p.g * hc * dt * S;
-    real th = p.theta;
+    real rc = dt / p.dx;
+    real c2 = p.g * hc * rc * rc;
+    real th = a9_theta(c2, p);
     real qw = th * q + (RL(1.0) - th) * RL(0.5) * (qa + qb);
     real qn = a9_fric(qw - press, cf, qp, p);
     if (th < RL(1.0) && ((qn > RL(0.0) && S > RL(0.0)) || (qn < RL(0.0) && S < RL(0.0)))) {
@@ -393,9 +414,133 @@ inline bool a9_stepping(device real* st, constant Params& p) {
     return p.mode == 0u && st[S_DT] > RL(0.0);
 }
 
+// The step (Boann 15.0.0). At a constant dt the scheme only turns a wave round; near the wave limit
+// (2 g h dt^2 / dx^2 < 1) every change of dt feeds the short waves, and steps cut to land on events,
+// with a dt that followed a pool's own ripples, set deep pools ringing (a 5 m one swung +-9 m). So the
+// faces are always updated once over a held full step, S_FULL, whatever the events. Between its start
+// and its end the state goes in a straight line: the volumes move at the step's discharges, and the
+// discharges go from the old to the new in the same proportion (a9_keep).
+//   - An event inside a full step stops it there, and the rest of it (S_PART) follows: at its end the
+//     state is the same as without the event, so events neither feed nor damp the waves.
+//   - The held step (S_HOLD) changes only when the limit falls below it or rises A9_UP times above
+//     it. A change from s1 to s2 (s = wave frequency x step, below 2) can add energy, at most by
+//     (1 - s2/2) / (1 - s1/2) or (1 + s2/2) / (1 + s1/2). So the step before it ends half way, which
+//     takes the share s1^2 / 4 of a wave's energy out, more than that wherever |1/s1 - 1/s2| <= 1/2.
+//     That is once per change, however many events split it; and behind a shock, where the limit
+//     flutters by a tenth or so, A9_UP keeps the step at the low side: a change at every other step
+//     there damped the front well below the scheme's own small-step answer.
+//   - The rest of a full step is dropped when the limit falls below it (a9_end). A full step that ends at
+//     a share w takes w (1 - w) s^2 of a wave's energy out, so this feeds nothing either.
+// A held step is a whole fraction of the time to the next event where one is near enough, so a
+// regular series of events splits none. The time to the event is counted down here (S_TO): as the
+// host sees it (rem) it carries the rounding of how the run was cut into batches, and only tells
+// when the event moved.
+#define A9_SLACK RL(0.98)
+#define A9_CFLMAX RL(0.7)
+#define A9_RISE RL(1.05)      // a step may pass the limit by this much
+#define A9_UP RL(1.2)
+#define A9_EPS RL(1.0e-4)     // rounding: a rest this small, as a share of the full step, is none
+
+// h + d, in float32 with what the rounding leaves over kept for the cell's next sum (Boann 15.0.0; left:
+// inq's second grid). A step adds a few micrometres of rain to metres of water, and the flow between
+// cells moves as little; at a constant step a cell rounds the same sum the same way step after step. In
+// pools 5 to 40 m deep up to 41 % of the rain was lost, or made, and on 64 m or more all of a light one,
+// however long it fell: less than half the spacing of float32 numbers at the depth (7.6 micrometres
+// on 64 to 128 m) is no change. What is left over is at most that half, and exact (the two-sum of Knuth
+// 1969), at any depth, theta or step. float64 needs none of this.
+inline real a9_add(device real* left, real h, real d) {
+#if defined(A9_F64)
+    return h + d;
+#else
+    const real y = left[0] + d, sum = h + y, b = sum - h;
+    left[0] = (h - (sum - b)) + (y - b);
+    return sum;
+#endif
+}
+
+// The mean of series s about the time c (s since the batch start), under a hat 2 w wide, for a level
+// that a full step sees once (Boann 15.0.0); now: its value where no event splits that step, which is
+// the same on a straight line. One reading a full step folds a swell or a gauge's noise finer than the
+// step into slow waves (a 0.5 m swell of 6.2 s read 1.4 m too high in a 10 m deep channel of 90 m
+// cells), and updating the edge's faces at every event instead sets a deep pool ringing. The hats of
+// equal steps add up to 1, so no part of the record is lost. The knots about the batch are the host's
+// (engine_acc9.LevelRows: x, v pairs, x from the batch's end).
+inline real a9_hat(device const real* ser_ab, uint s, real c, real w, real now, constant Params& p) {
+    const uint k = p.lrow != 0u ? (uint)(ser_ab[p.lbase + s] + RL(0.5)) : 0u;
+    if (k == 0u) {
+        return now;                                               // a constant
+    }
+    device const real* e = ser_ab + p.lbase + p.n_series + (k - 1u) * p.lrow;
+    c -= p.t_end;
+    real sum = RL(0.0);
+    for (uint j = 0u; j + 3u < p.lrow && e[j] < c + w; j += 2u) {
+        const real x0 = e[j], v0 = e[j + 1u], x1 = e[j + 2u], v1 = e[j + 3u];
+        for (uint up = 0u; up < 2u; ++up) {                 // up the hat, then down it
+            const real a = a9_max(x0, up == 0u ? c - w : c), b = a9_min(x1, up == 0u ? c : c + w);
+            if (b > a) {                                          // Simpson: exact on a parabola
+                const real m = RL(0.5) * (a + b), g = (v1 - v0) / (x1 - x0);
+                const real fa = (w - fabs(a - c)) * ((v0 - now) + g * (a - x0));
+                const real fm = (w - fabs(m - c)) * ((v0 - now) + g * (m - x0));
+                const real fb = (w - fabs(b - c)) * ((v0 - now) + g * (b - x0));
+                sum += (b - a) * (fa + RL(4.0) * fm + fb);
+            }
+        }
+    }
+    return now + sum / (RL(6.0) * w * w);
+}
+
+// the level a level edge's faces see over the full step in hand, updated once over it
+inline real a9_level(device const real* ser_ab, uint s, device const real* st, constant Params& p) {
+    const real now = a9_series(ser_ab, s, st[S_TMID]), w = st[S_DT] + st[S_PART];
+    return st[S_PART] > RL(0.0) ? a9_hat(ser_ab, s, st[S_T] + RL(0.5) * w, w, now, p) : now;
+}
+
+// the longest step the wave limit allows in a state whose largest wave speed is smax
+inline real a9_limit(real smax, constant Params& p) {
+    return smax > RL(0.0) ? a9_min(p.dt_max, a9_min(p.alpha / A9_SLACK, A9_CFLMAX) * p.dx / smax)
+                          : p.dt_max;
+}
+
+// this step's length; dt: the full step to hold, lim: the longest the wave limit allows
+inline real a9_step(device real* st, real dt, real lim, real rem) {
+    real to = st[S_TO], part = st[S_PART], full = st[S_FULL], left = st[S_LEFT];
+    if (!(to > RL(0.0)) || fabs(rem - to) > RL(0.01) * dt) {
+        to = rem;
+    }
+    const bool rest = part > RL(0.0);
+    st[S_REST] = rest ? RL(1.0) : RL(0.0);
+    if (!rest) {
+        real hd = st[S_HOLD];
+        if (!(hd > RL(0.0))) {
+            hd = to / a9_max(ceil(to / dt - A9_EPS), RL(1.0));
+            hd = hd * A9_RISE < dt ? dt : hd;
+        }
+        bool change = hd > lim * (RL(1.0) + RL(2.0) * A9_EPS) || dt > A9_UP * hd;
+        full = a9_min(hd, A9_RISE * lim);
+        left = full;
+        part = change ? RL(0.5) * full : full;               // half way before a change
+        st[S_FULL] = full;
+        st[S_HOLD] = change ? RL(0.0) : hd;
+    }
+    const real step = to <= part + A9_EPS * full ? to : part;   // the event comes first, or with it
+    part = part - step > A9_EPS * full ? part - step : RL(0.0);
+    const bool whole = !(part > RL(0.0)) && left - step < RL(0.25) * full;
+    st[S_W] = whole ? RL(1.0) : step / left;
+    st[S_LEFT] = left - step;
+    st[S_PART] = part;
+    st[S_TO] = to - step;
+    return step;
+}
+
+// the discharge a face keeps: q0 before the step, q the discharge moved, raw that before the limiter
+// (0 on a dry face, which keeps none), w = S_W
+inline real a9_keep(real q0, real q, real raw, real w) {
+    return w < RL(1.0) && raw != RL(0.0) ? q0 + w * (q - q0) : q;
+}
+
 inline void a9_begin(device real* st, device real* inq, device const uint* s_cell,
                      device const uint* s_kind, device const uint* s_ser,
-                     device const real* ser_ab, constant Params& p) {
+                     device const real* ser_ab, device real* sdh, constant Params& p) {
     st[S_DT] = RL(0.0);
     if (st[S_DONE] != RL(0.0)) {
         return;                       // S_LAST keeps saying whether the batch landed on t_end
@@ -409,11 +554,11 @@ inline void a9_begin(device real* st, device real* inq, device const uint* s_cel
     }
     real dt = p.dt_max;
     real smax = st[S_SMAX];
-    if (smax > RL(0.0)) {
-        dt = a9_min(dt, p.alpha * p.dx / smax);       // [B10]
+    if (smax > RL(0.0)) {                             // [B10]
+        dt = a9_min(dt, a9_min(p.alpha, A9_SLACK * A9_CFLMAX) * p.dx / smax);
     }
-    if (dt >= rem) {
-        dt = rem;                                     // land exactly on the batch end
+    dt = a9_step(st, dt, a9_limit(smax, p), rem);
+    if (st[S_TO] <= RL(0.0)) {
         st[S_LAST] = RL(1.0);
     }
     st[S_DT] = dt;
@@ -433,12 +578,43 @@ inline void a9_begin(device real* st, device real* inq, device const uint* s_cel
         }
     }
     st[S_QSRC] = qsrc;
+    // the level each point level has at the end of the full step: at its middle, or where events split it
+    // the mean about that
+    for (uint s = 0u; s < p.n_src; ++s) {
+        if (s_kind[s] == A9_PLEVEL) {
+            const real still = st[S_PART], w = (st[S_FULL] - st[S_LEFT]) + still;
+            const real now = a9_series(ser_ab, s_ser[s], tm);
+            sdh[p.n_src + s] = st[S_REST] != RL(0.0) || still > RL(0.0)
+                    ? a9_hat(ser_ab, s_ser[s], (t + dt + still) - RL(0.5) * w, w, now, p) : now;
+        }
+    }
     real rd = RL(0.0);
     if (p.rain != 0u) {
         rd = a9_max(a9_series(ser_ab, p.rain - 1u, tm), RL(0.0)) * dt;
     }
     st[S_RDEPTH] = rd;
 }
+
+#if defined(A9_F64) && !defined(A9_ROWS)
+// The GPU in double precision (Boann 16.1.0) books each total in two words, so the mass balance closes as
+// far as the water does: whole units in word w, and what is left over in word w + U_REST, in units of
+// 1 / A9_FIXN of one (1e-7 m3/s, 1e-9 m3; room for 4 million cells in a step).
+#define U_REST 4
+#define A9_FIXN 1024.0
+inline void a9_book(device uint* ust, uint w, real q, real unit) {
+    const real u = a9_min(q / unit, A9_FIXMAX);
+    const uint k = uint(u);
+    atomic_fetch_add_explicit((device atomic_uint*)&ust[w], k, memory_order_relaxed);
+    atomic_fetch_add_explicit((device atomic_uint*)&ust[w + U_REST], uint((u - k) * A9_FIXN + 0.5),
+                              memory_order_relaxed);
+}
+
+inline real a9_booked(device uint* ust, uint w, real unit) {
+    const real v = (ust[w] + ust[w + U_REST] / A9_FIXN) * unit;
+    ust[w + U_REST] = 0u;
+    return v;
+}
+#endif
 
 inline void a9_end(device real* st, device uint* ust, device real* rows, device const uint* s_kind,
                    device const real* sdh, constant Params& p) {
@@ -456,9 +632,15 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
         rw[R_SMAX] = RL(0.0);
     }
 #else
+#if defined(A9_F64)
+    ein = a9_booked(ust, U_EIN, A9_FIXQ);
+    eout = a9_booked(ust, U_EOUT, A9_FIXQ);
+    clip = a9_booked(ust, U_CLIP, A9_FIXV);
+#else
     ein = (real)(ust[U_EIN]) * A9_FIXQ;
     eout = (real)(ust[U_EOUT]) * A9_FIXQ;
     clip = (real)(ust[U_CLIP]) * A9_FIXV;
+#endif
     smax = as_type<float>(ust[U_SMAX]);
     ust[U_EIN] = 0u;
     ust[U_EOUT] = 0u;
@@ -473,7 +655,7 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
     if (dt <= RL(0.0)) {
         return;                          // no step since the last end
     }
-    real vsrc = RL(0.0), vlvl = RL(0.0);
+    real vsrc = RL(0.0), vlvl = RL(0.0), vdrn = RL(0.0);
     for (uint s = 0u; s < p.n_src; ++s) {
         if (s_kind[s] == A9_QVAR) {
             vsrc += sdh[s];
@@ -481,7 +663,11 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
     }
     for (uint s = 0u; s < p.n_src; ++s) {
         if (s_kind[s] == A9_PLEVEL) {
-            vlvl += sdh[s];
+            if (sdh[s] < RL(0.0)) {
+                vdrn -= sdh[s];          // drained at the point: water out, not less water in
+            } else {
+                vlvl += sdh[s];
+            }
         }
     }
     st[S_VIN] += vsrc;
@@ -498,17 +684,23 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
         st[S_VIN] += vc;
     }
     st[S_SMAX] = smax;
-    ust[U_NSTEP] = ust[U_NSTEP] + 1u;
+    if (st[S_PART] > A9_RISE * a9_limit(smax, p)) {
+        st[S_PART] = RL(0.0);            // the limit fell below the rest: the full step ends here
+    }
+    if (!(st[S_PART] > RL(0.0))) {
+        ust[U_NSTEP] = ust[U_NSTEP] + 1u;   // whole full steps
+    }
     st[S_T] = st[S_T] + dt;
     st[S_STEPS] = st[S_STEPS] + RL(1.0);
     st[S_MINDT] = st[S_STEPS] > RL(1.0) ? a9_min(st[S_MINDT], dt) : dt;
     st[S_LASTDT] = dt;
     st[S_VIN] += ein * dt;
     st[S_VOUT] += eout * dt;
+    st[S_VOUT] += vdrn;
     st[S_CLIP] += clip;
     st[S_RAIN] += st[S_RDEPTH];
-    st[S_QIN] = st[S_QSRC] + ein;
-    st[S_QOUT] = eout;
+    st[S_QIN] = st[S_QSRC] + ein + vlvl / dt;
+    st[S_QOUT] = eout + vdrn / dt;
     if (st[S_LAST] != RL(0.0)) {
         st[S_DONE] = RL(1.0);
     }
@@ -779,7 +971,7 @@ kernel void k_head(AQ_ARGS) {
     }
     a9_end(st, ust, rows, s_kind, sdh, p);
     if (p.mode == 0u) {
-        a9_begin(st, inq, s_cell, s_kind, s_ser, ser_ab, p);
+        a9_begin(st, inq, s_cell, s_kind, s_ser, ser_ab, sdh, p);
         if (p.n_culv != 0u) {
             // culvert patches and level cells are fine leaves (engine_accq.mesh_levels), so
             // the uniform ACC's culvert step reads and plans them unchanged
@@ -789,8 +981,8 @@ kernel void k_head(AQ_ARGS) {
 }
 
 kernel void k_faces(AQ_ARGS) {
-    if (!a9_stepping(st, p)) {
-        return;
+    if (!a9_stepping(st, p) || st[S_REST] != RL(0.0)) {
+        return;                          // a rest: the faces keep the full step's discharges
     }
     const uint f = aq_index(gid, p);
     if (f >= p.nf || !aq_face_on(fcn, tsk, f, p)) {
@@ -800,7 +992,7 @@ kernel void k_faces(AQ_ARGS) {
     const uint axis = info & 1u, kind = (info >> 1) & 7u;
     // the transverse sides (N, S of an x face; W, E of a y face)
     const uint ta = axis == 0u ? AQ_N : AQ_W, tb = axis == 0u ? AQ_S : AQ_E;
-    const real dt = st[S_DT];
+    const real dt = st[S_FULL];
     real qn = RL(0.0);
     if (kind == AQ_IN) {
         const uint L = fcn[4u * f], R = fcn[4u * f + 1u];
@@ -825,7 +1017,7 @@ kernel void k_faces(AQ_ARGS) {
             qn = a9q_face(z[L] + h[L], z[R] + h[R], zf, qf[f], qa, qb, qp, nf * nf, dt, dxf, p);
         }
         if (zf > zb) {
-            qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf);
+            qn = a9_crest_cap(qn, z[L] + h[L], z[R] + h[R], zf, RL(0.0));   // no per-line C here
         }
     } else if (kind == AQ_EDGE_L || kind == AQ_EDGE_R) {
         const bool lo = kind == AQ_EDGE_R;        // the edge is west / north of its cell
@@ -837,7 +1029,7 @@ kernel void k_faces(AQ_ARGS) {
             if (I != AQ_NONE) {
                 eta_in = z[I] + h[I];
             }
-            const real level = ek == A9_LEVEL ? a9_series(ser_ab, info >> 6, st[S_TMID])
+            const real level = ek == A9_LEVEL ? a9_level(ser_ab, info >> 6, st, p)
                                               : RL(0.0);
             const real qo = lo ? -qf[f] : qf[f];
             const real qp = (aq_side(qf, flen, sz, coff, cface, C, ta) +
@@ -912,7 +1104,11 @@ kernel void k_fscale(AQ_ARGS) {
         } else {
             v = RL(0.0);
         }
-        qf[f] = v;
+        const real w = st[S_W];
+        qf[f] = a9_keep(qf[f], v, qfn[f], w);
+        if (w < RL(1.0)) {
+            qfn[p.nf + f] = v;                   // k_cont moves this one
+        }
     }
 #if defined(A9_ROWS)
     if (ein != RL(0.0)) {
@@ -920,6 +1116,13 @@ kernel void k_fscale(AQ_ARGS) {
     }
     if (eout != RL(0.0)) {
         rows[gid.y * A9_RW + R_EOUT] += eout;
+    }
+#elif defined(A9_F64)
+    if (ein != RL(0.0)) {
+        a9_book(ust, U_EIN, ein, A9_FIXQ);
+    }
+    if (eout != RL(0.0)) {
+        a9_book(ust, U_EOUT, eout, A9_FIXQ);
     }
 #elif defined(MF_OCL)
     // saturate the fixed-point conversion below UINT_MAX (M2): uint(x) for x > UINT_MAX is
@@ -957,18 +1160,20 @@ kernel void k_cont(AQ_ARGS) {
     real clip = RL(0.0);
     const uint C = aq_index(gid, p);
     if (C < p.nc && (p.skip == 0u || aq_on(tsk, C, p))) {
-        const real qe = aq_side(qf, flen, sz, coff, cface, C, AQ_E);
-        const real qw = aq_side(qf, flen, sz, coff, cface, C, AQ_W);
-        const real qs = aq_side(qf, flen, sz, coff, cface, C, AQ_S);
-        const real qn = aq_side(qf, flen, sz, coff, cface, C, AQ_N);
+        device const real* qm = st[S_W] < RL(1.0) ? qfn + p.nf : qf;   // the discharge moved
+        const real qe = aq_side(qm, flen, sz, coff, cface, C, AQ_E);
+        const real qw = aq_side(qm, flen, sz, coff, cface, C, AQ_W);
+        const real qs = aq_side(qm, flen, sz, coff, cface, C, AQ_S);
+        const real qn = aq_side(qm, flen, sz, coff, cface, C, AQ_N);
         const uchar okc = ok[C];
         const real dt = st[S_DT];
         const real cs = sz[C] * p.dx;
         const real a = cs * cs;
         real hc = h[C];
+        device real* left = inq + p.nc + C;       // float32 only (a9_add)
         if ((okc & A9_OK_VALID) != 0) {
             real div = ((qe - qw) + qs) - qn;
-            hc = hc - (dt / cs) * div;
+            hc = a9_add(left, hc, -((dt / cs) * div));
         }
         if ((okc & A9_OK_QVAR) != 0) {
             const real tm = st[S_TMID];
@@ -988,18 +1193,14 @@ kernel void k_cont(AQ_ARGS) {
                 if (dh < -held) {
                     dh = -held;
                 }
-                hc = hc + dh;
+                hc = a9_add(left, hc, dh);
                 sdh[s] = dh * a;
             }
             inq[C] = RL(0.0);
         }
         if ((okc & A9_OK_VALID) != 0) {
-            real hn;
-            if (p.loss != 0u) {
-                hn = hc + st[S_RDEPTH] * nm[p.nc + C];   // rainfall losses: the leaf's share
-            } else {
-                hn = hc + st[S_RDEPTH];
-            }
+            // the rain; with losses the leaf's share of it
+            real hn = a9_add(left, hc, p.loss != 0u ? st[S_RDEPTH] * nm[p.nc + C] : st[S_RDEPTH]);
             if (hn < RL(0.0)) {
                 clip = -hn * a;
                 hn = RL(0.0);
@@ -1007,14 +1208,21 @@ kernel void k_cont(AQ_ARGS) {
             hc = hn;
         }
         if ((okc & A9_OK_LEVEL) != 0) {
-            const real tm = st[S_TMID];
+            const real h0 = hc;
+            uint last = p.n_src;
             for (uint s = 0u; s < p.n_src; ++s) {
                 if (s_cell[s] != C || s_kind[s] != A9_PLEVEL) {
                     continue;
                 }
-                real hn = a9_max(a9_series(ser_ab, s_ser[s], tm) - z[C], RL(0.0));
-                sdh[s] = (hn - hc) * a;
-                hc = hn;
+                hc = a9_max(sdh[p.n_src + s] - z[C], RL(0.0));
+                if (st[S_PART] > RL(0.0)) {     // an event stops the step on the way there
+                    hc = h[C] + (hc - h[C]) * (st[S_DT] / (st[S_DT] + st[S_PART]));
+                }
+                sdh[s] = RL(0.0);
+                last = s;
+            }
+            if (last < p.n_src) {
+                sdh[last] = (hc - h0) * a;      // of several lines on a cell the last one holds
             }
         }
         h[C] = hc;
@@ -1025,6 +1233,10 @@ kernel void k_cont(AQ_ARGS) {
 #if defined(A9_ROWS)
     if (clip != RL(0.0)) {
         rows[gid.y * A9_RW + R_CLIP] += clip;
+    }
+#elif defined(A9_F64)
+    if (clip != RL(0.0)) {
+        a9_book(ust, U_CLIP, clip, A9_FIXV);
     }
 #elif defined(MF_OCL)
     const uint uc = uint(a9_min(clip / A9_FIXV + 0.5f, A9_FIXMAX));   // saturate below UINT_MAX (M2)
@@ -1083,7 +1295,7 @@ kernel void k_obs(AQ_ARGS) {
 #else
     real sm = simd_max(s);
     if (simd_is_first() && sm > RL(0.0)) {
-        atomic_fetch_max_explicit((device atomic_uint*)&ust[U_SMAX], as_type<uint>(sm),
+        atomic_fetch_max_explicit((device atomic_uint*)&ust[U_SMAX], as_type<uint>((float)sm),
                                   memory_order_relaxed);
     }
 #endif

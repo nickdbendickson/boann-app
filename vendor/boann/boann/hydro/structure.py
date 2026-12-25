@@ -77,6 +77,7 @@ import os
 
 import numpy as np
 
+from . import bc9
 from . import breakline as bl
 
 G = 9.80665
@@ -105,6 +106,41 @@ class _Opening:
 
     def sample(self, t):
         return float(np.interp(t, self.ts, self.vs))
+
+    def ends(self, t0, t1):
+        """bc9.Series.ends"""
+        return bc9.Series("gate", self.ts, self.vs).ends(t0, t1)
+
+
+def opening_times(placed):
+    """The knot times (s) of every gate opening that is a time series."""
+    return np.concatenate([np.zeros(0)] + [s.opening.ts for s in (placed.rows if placed else ())
+                                           if hasattr(getattr(s, "opening", None), "ts")])
+
+
+SUDDEN_S = 10.0         # a gate that moves this fast is sudden (sudden_times)
+SUDDEN_SHARE = 0.1
+
+
+def sudden_times(placed):
+    """The knots (s) of the gate openings at which a gate moves suddenly: by over a tenth of its largest
+    opening within 10 s either side. ACC and NIT end their full step there (15.0.0); a gate that
+    moves slower acts from the next one, a step late at most."""
+    out = [np.zeros(0)]
+    for s in (placed.rows if placed else ()):
+        op = getattr(s, "opening", None)
+        if not hasattr(op, "ts"):
+            continue
+        ts, vs = np.asarray(op.ts, float), np.asarray(op.vs, float)
+        big = SUDDEN_SHARE * float(np.max(vs, initial=0.0))
+        hit = []
+        for t in np.unique(ts):
+            near = np.concatenate([np.interp([t - SUDDEN_S, t + SUDDEN_S], ts, vs),
+                                   vs[(ts >= t - SUDDEN_S) & (ts <= t + SUDDEN_S)]])
+            if np.ptp(near) > big:
+                hit.append(t)
+        out.append(np.asarray(hit, float))
+    return np.concatenate(out)
 
 
 class Structure:
@@ -148,7 +184,9 @@ class Structure:
                     name))
             if isinstance(op, (list, tuple)):
                 try:
-                    knots = sorted((float(a) * 3600.0, float(b)) for a, b in op)
+                    # by time alone: two knots at one time are a sudden step, in the order written
+                    knots = sorted(((float(a) * 3600.0, float(b)) for a, b in op),
+                                   key=lambda k: k[0])
                 except (TypeError, ValueError):
                     raise StructureError("gate {}: opening must be [[hours, metres], ...]".format(
                         name))
@@ -341,18 +379,21 @@ def load(path, grid, z, par, wd, fine_grid=None):
 
 def crest_pack(crest, placed, nx, series_index, zshift=0.0):
     """(block, ok_bits): the crest-face block of breakline.kernel_pack with the structure faces
-    in it (word 3 = 1 + the structure's row; 0 for a plain breakline face), then SBLK reals per
-    structure row: kind (1 weir, 2 gate), C, Cc, Cs, n, opening series index (gate), w (the
-    structure's share of each face), pad. series_index(value_or_series) -> the kernel series index of a gate's opening."""
+    in it (word 3 = 1 + the structure's row; for a plain breakline face 0, or minus its own weir
+    coefficient), then SBLK reals per structure row: kind (1 weir, 2 gate), C, Cc, Cs, n, opening
+    series index (gate), w (the structure's share of each face), pad.
+    series_index(value_or_series) -> the kernel series index of a gate's opening."""
     rows = []
     bits = []
+    crest = bl.CrestFaces(crest)
     merged = {k: (v, -1) for k, v in crest.items()}
     if placed is not None:
         for k, v in placed.faces.items():
             merged[k] = v
     for (ax, f), (zc, row) in merged.items():
         hi, lo = divmod(2 * f + ax, int(bl.KEY_BASE))
-        rows.append([hi, lo, (zc - zshift) if zc > NO_SILL else NO_SILL, float(row + 1)])
+        rows.append([hi, lo, (zc - zshift) if zc > NO_SILL else NO_SILL,
+                     float(row + 1) if row >= 0 else crest.word((ax, f))])
         L, _R = bl.face_cells((ax, f), nx)
         bits.append((L, bl.OK_CX if ax == 0 else bl.OK_CY))
     rows.sort(key=lambda r: r[0] * bl.KEY_BASE + r[1])

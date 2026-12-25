@@ -8,8 +8,9 @@ ACC9_SPEC      float64, C++ with OpenMP (cpu_kernels_acc9.cpp): the reference th
 ACC9_GPU_SPEC  float32: the Metal and OpenCL kernels, and their C++ build
                (cpu_kernels_acc9_f32.cpp) so the GPU's arithmetic can be checked without a GPU.
 
-make(which) picks: "cpu" -> float64 CPU; "metal" / "opencl" -> float32 GPU; "cpu32" -> the
-float32 CPU build; "auto" -> Metal on a Mac that has it, else the float64 CPU build.
+make(which) picks: "cpu" -> float64 CPU; "metal" / "opencl" -> float32 GPU; "cpu32", or "cpu" in
+single precision -> the float32 CPU build; "opencl" in double -> the float64 kernels on the GPU; "auto" -> Metal on a Mac that has it, an Intel Arc on Windows (float32;
+backends.auto_arc; not the quadtree), else the float64 CPU build.
 """
 import ctypes
 import os
@@ -29,7 +30,9 @@ KERNELS = ("k_head", "k_tiles", "k_ndep", "k_faces", "k_scale", "k_update", "k_o
 # words of st (kernels_acc9.metal S_*)
 S_T, S_DT, S_TMID, S_SMAX, S_DONE, S_LAST, S_RDEPTH = 0, 1, 2, 3, 4, 5, 6
 S_VIN, S_VOUT, S_CLIP, S_RAIN, S_STEPS, S_MINDT, S_LASTDT = 7, 8, 9, 10, 11, 12, 13
-S_QIN, S_QOUT, S_QSRC = 14, 15, 16
+S_QIN, S_QOUT, S_QSRC, S_HOLD, S_FULL, S_PART, S_TO, S_W, S_LEFT = 14, 15, 16, 17, 18, 19, 20, 21, 23
+# carried from one batch to the next
+S_KEEP = (S_SMAX, S_HOLD, S_FULL, S_PART, S_TO, S_LEFT)
 S_WORDS = 24
 U_NSTEP = 4                  # ust word: steps taken + 2 (the dry-tile skip's state index)
 U_WORDS = 8
@@ -48,7 +51,8 @@ def _params_cls(real):
         """struct Params of kernels_acc9.metal, field for field."""
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
-            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "loss", "ndep")] + [(n, real) for n in (
+            "n_culv", "n_bface", "bbase", "n_zface", "zbase", "loss", "ndep",
+            "lbase", "lrow")] + [(n, real) for n in (
                 "dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max", "theta", "arr_depth",
                 "t_end", "t_soft", "t_base")]
     return Params
@@ -62,19 +66,26 @@ def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False, ndep=False):
     """[(name, dtype, count)] in the order of kernels_acc9.metal's buffer indices 0..26.
     n_cblock: reals of the culvert block that follows the series in ser_ab. loss: nm carries a
     second grid, each cell's rainfall factor (losses.py; Params.loss). ndep (Boann 14.6.0): five
-    more grids after those, the depth-varying n curves (roughness.kernel_grids; Params.ndep)."""
+    more grids after those, the depth-varying n curves (roughness.kernel_grids; Params.ndep).
+    In float32 inq holds after the cells' inflow what rounding left over of each depth, and sdh
+    after the point sources the level each point level's cell takes this step (15.0.0)."""
     cells = ny * nx
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = real, np.uint32
     return [("z", f, cells), ("nm", f, cells * (2 if loss else 1) + (5 * cells if ndep else 0)), ("ok", np.uint8, cells), ("h", f, cells),
             ("qx", f, xf), ("qy", f, yf), ("qxn", f, xf), ("qyn", f, yf), ("fac", f, cells),
-            ("inq", f, cells), ("hmax", f, cells), ("tmax", f, cells), ("arr", f, cells),
+            ("inq", f, cells * _carry(real)), ("hmax", f, cells), ("tmax", f, cells), ("arr", f, cells),
             ("vmax", f, cells), ("dvmax", f, cells), ("emax", f, cells),
             ("s_cell", u, n_src), ("s_kind", u, n_src), ("s_ser", u, n_src),
             ("ser_ab", f, 2 * n_series + n_cblock), ("ekind", u, 2 * (nx + ny)),
             ("eser", u, 2 * (nx + ny)), ("st", f, S_WORDS), ("ust", u, U_WORDS),
             ("rows", f, (ny + 1) * RW), ("tile", u, 2 * n_tiles(ny, nx)),
-            ("sdh", f, n_src)]
+            ("sdh", f, 2 * n_src)]
+
+
+def _carry(real):
+    """grids of inq: in float32 a second one (kernels_acc9.metal a9_add)"""
+    return 2 if np.dtype(real) == np.float32 else 1
 
 
 def n_tiles(ny, nx):
@@ -97,7 +108,8 @@ def _plan(p):
         ("k_faces", faces), ("k_scale", cells), ("k_update", cells), ("k_obs", cells)]
 
 
-ACC9_SPEC = be.Spec("acc9", KERNEL_SOURCE, be.SHIM, CPU_SOURCE, KERNELS, Params64, _plan)
+ACC9_SPEC = be.Spec("acc9", KERNEL_SOURCE, be.SHIM, CPU_SOURCE, KERNELS, Params64, _plan,
+                    real=np.float64, ocl_prelude="#define A9_F64 1")
 ACC9_GPU_SPEC = be.Spec("acc9g", KERNEL_SOURCE, be.SHIM, CPU32_SOURCE, KERNELS, Params32, _plan)
 
 # -- the quadtree ACC (Boann quadtree phase Q5; kernels_accq.metal, engine_accq.py) -------------
@@ -114,7 +126,7 @@ def _accq_params_cls(real):
         _fields_ = [(n, ctypes.c_uint32) for n in (
             "nx", "ny", "r0", "c0", "wr", "wc", "n_src", "n_series", "fric2d", "rain", "mode",
             "n_culv", "n_bface", "bbase", "n_zface", "zbase", "nc", "nf", "gw", "skip", "nt",
-            "loss")] + [
+            "loss", "lbase", "lrow")] + [
                 (n, real) for n in ("dx", "dt_max", "alpha", "g", "h_dry", "h_vel", "h_max",
                                     "theta", "arr_depth", "t_end", "t_soft", "t_base")]
     return Params
@@ -138,11 +150,11 @@ def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0, nt=1, loss=Fal
     f, u = real, np.uint32
     return [("z", f, nc), ("nm", f, nc * (2 if loss else 1)), ("ok", np.uint8, nc),
             ("h", f, nc), ("qf", f, nf),
-            ("qfn", f, nf), ("fac", f, nc), ("inq", f, nc), ("hmax", f, nc), ("tmax", f, nc),
+            ("qfn", f, 2 * nf), ("fac", f, nc), ("inq", f, nc * _carry(real)), ("hmax", f, nc), ("tmax", f, nc),
             ("arr", f, nc), ("vmax", f, nc), ("dvmax", f, nc), ("emax", f, nc),
             ("s_cell", u, n_src), ("s_kind", u, n_src), ("s_ser", u, n_src),
             ("ser_ab", f, 2 * n_series + n_cblock), ("st", f, S_WORDS), ("ust", u, U_WORDS),
-            ("rows", f, (accq_rows(nc, nf) + 1) * RW), ("sdh", f, n_src), ("sz", f, nc),
+            ("rows", f, (accq_rows(nc, nf) + 1) * RW), ("sdh", f, 2 * n_src), ("sz", f, nc),
             ("fcn", u, 4 * nf), ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf),
             ("coff", u, 4 * nc + 1), ("cface", u, nside),
             ("tsk", u, 2 * max(nt, 1) + nc)]
@@ -161,7 +173,8 @@ def _accq_plan(p):
 
 
 ACCQ_SPEC = be.Spec("accq", ACCQ_KERNEL_SOURCE, be.SHIM, ACCQ_CPU_SOURCE, ACCQ_KERNELS,
-                    AccqParams64, _accq_plan)
+                    AccqParams64, _accq_plan, real=np.float64,
+                    ocl_prelude="#define A9_F64 1")
 ACCQ_GPU_SPEC = be.Spec("accqg", ACCQ_KERNEL_SOURCE, be.SHIM, ACCQ_CPU32_SOURCE, ACCQ_KERNELS,
                         AccqParams32, _accq_plan)
 
@@ -173,7 +186,7 @@ class Backend:
         self.inner = inner
         self.spec = spec
         self.real = real
-        self.kind = {"acc9": "cpu", "accq": "cpu"}.get(spec.name, getattr(inner, "kind", "gpu"))
+        self.kind = getattr(inner, "kind", "gpu")
         if spec.name in ("acc9g", "accqg") and isinstance(inner, be.CpuBackend):
             self.kind = "cpu32"
         self.device = getattr(inner, "device", "?")
@@ -212,24 +225,28 @@ class Backend:
         self.inner.close()
 
 
-def make(which="auto", log=None, quadtree=False):
-    """quadtree: the quadtree ACC's kernels (kernels_accq.metal) in place of the grid's"""
+def make(which="auto", log=None, quadtree=False, prec=None):
+    """quadtree: the quadtree ACC's kernels (kernels_accq.metal) in place of the grid's.
+    prec: 'single' or 'double' (precision.py); 'auto' is float64 on the CPU build, float32 on a GPU"""
     s64, s32 = (ACCQ_SPEC, ACCQ_GPU_SPEC) if quadtree else (ACC9_SPEC, ACC9_GPU_SPEC)
-    which = (which or "auto").lower()
+    which, prec = be.choose(which, prec)
+    gpu, cpu = (s64 if prec == "double" else s32), (s32 if prec == "single" else s64)
     if which == "auto":
-        which = (os.environ.get("DAMSAFETY_MF_BACKEND") or "auto").lower()
-    if which == "auto":
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and gpu is s64:
+            if log:
+                log("Metal not used (it has no double precision); the CPU build runs instead.")
+        elif sys.platform == "darwin":
             try:
                 return Backend(be.MetalBackend(s32, log), s32, np.float32)
             except be.BackendError as e:
                 if log:
                     log("Metal not used ({}); the CPU build runs instead.".format(e))
+        arc = be.auto_arc(gpu, log)
+        if arc is not None:
+            return Backend(arc, gpu, gpu.real)
         which = "cpu"
     if which == "cpu":
-        return Backend(be.CpuBackend(s64, log), s64, np.float64)
-    if which == "cpu32":
-        return Backend(be.CpuBackend(s32, log), s32, np.float32)
+        return Backend(be.CpuBackend(cpu, log), cpu, cpu.real)
     if which in ("metal", "opencl"):
-        return Backend(be.make_backend(which, log, spec=s32), s32, np.float32)
+        return Backend(be.make_backend(which, log, spec=gpu, prec=prec), gpu, gpu.real)
     raise be.BackendError("unknown backend {!r} (auto, cpu, cpu32, metal or opencl)".format(which))

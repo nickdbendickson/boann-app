@@ -183,7 +183,8 @@ def condition(dem, cell_m, keepout=None, freeze_mask=None, min_accum_cells=20,
     fill. `keepout` is the protect mask (True = never lower), `freeze_mask` the dam-safety freeze
     (embankments / dam crests). `method` is fill.fill_dem's method ('auto' = priority-flood).
     Returns (conditioned, records, info); records are burn.reconnect_crossings records, info has
-    the step counts."""
+    the step counts and which fill ran ("fill_method", and "fill_backend": 'cpu' is the C++ build,
+    'python' the slow fallback)."""
     z = np.asarray(dem, dtype=np.float64)
     say = log or (lambda _m: None)
     t0 = time.time()
@@ -211,7 +212,7 @@ def condition(dem, cell_m, keepout=None, freeze_mask=None, min_accum_cells=20,
     lim = B.limit_refusals(records)
     info = {
         "fill_sweeps": fi["sweeps"], "fill_converged": bool(fi["converged"]),
-        "fill_method": fi.get("method", "priority-flood"),
+        "fill_method": fi.get("method", "priority-flood"), "fill_backend": fi["backend"],
         "depressions": len(items), "classes": kinds,
         "flow_dead_ends": int(finfo["interior_sinks"]),
         "flow_refilled_d4": bool(finfo.get("refilled_d4")),

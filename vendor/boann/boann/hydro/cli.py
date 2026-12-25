@@ -9,6 +9,7 @@
     boann check          which device a run would use here (Apple GPU, shipped CPU build, compiler)
     boann solvers        the solvers and the Runner engine words that pick each
     boann version        Boann's version and each solver's
+    boann DECK.par [--solver ...] [--backend ...] [-v]   the old short form of run (_legacy)
 """
 import argparse
 import importlib
@@ -134,10 +135,6 @@ def solver_versions():
             continue
         out[k] = (m.NAME, m.VERSION)
     return out
-
-
-# The engine result grids/logs an external run is checked against and watched for staleness.
-EXTERNAL_RESULT_EXTS = (".max", ".mass", ".maxVc", ".maxDV", ".inittm", ".maxtm", ".mxe", ".bed")
 
 
 def _finite_number(v):
@@ -267,9 +264,10 @@ def _shown(path):
 
 def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet=False,
         stats_json=None, out=print, profile=False, products=None, command=None,
-        restart_from=None):
+        restart_from=None, precision=None):
     """Run a .par deck, or a TOML case (tomldeck.py: written to <dirroot>/<resroot>.par first).
-    solver / backend None: the TOML's [solver] name / backend, else acc / auto."""
+    solver / backend None: the TOML's [solver] name / backend, else acc / auto.
+    precision: single or double (precision.py); None: the deck's `precision`, else auto."""
     if str(par_path).lower().endswith(".toml"):
         from . import tomldeck
         if not os.path.isfile(par_path):
@@ -299,11 +297,28 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
                                                                          s / 3600.0))
     if key == "dg2" and limiter is not None:
         kw["limiter"] = limiter
+    from . import precision as pr
+    try:
+        prec = pr.word(precision)
+        if key != "external":
+            pr.wanted(precision, deckio_par(par_path))      # a wrong word stops before anything is solved
+    except ValueError as e:
+        raise CliError(str(e))
+    if prec != "auto":
+        if key == "external":
+            raise CliError("--precision is for Boann's own solvers")
+        kw["precision"] = prec
     if not quiet:
         # getattr defaults: a validated external plugin is guaranteed run_par but not NAME/VERSION
         out("Boann {} - {} {}".format(BOANN_VERSION, getattr(mod, "NAME", key),
                                        getattr(mod, "VERSION", "?")))
-    from . import outputs
+    from . import deckwords, outputs
+    if key != "external":                       # a plugin may read words of its own
+        why = deckwords.refusal(deckio_par(par_path))    # before anything is solved (14.16.0)
+        if why:
+            raise CliError(why)
+    if restart_from and (key == "external" or key in deckwords.NO_RESTART):
+        raise CliError("--restart works with acc, fv, fv2, dg2 and nit, not {}".format(key))
     try:
         outputs.products_wanted(deckio_par(par_path), products)    # a bad outputs word stops here
     except ValueError as e:
@@ -338,26 +353,56 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     # checks run in the engine, after the derived deck is written beside the deck, so the routed
     # table goes into the results folder only once the run has finished (Boann 14.1.0): a case
     # they stop leaves an earlier run's table as it was
-    from . import reservoir
+    from . import reservoir, restart
+    resumed = restart_from or deckio_par(par_path).get("restartfile") not in (None, True, "")
+    if resumed and key in deckwords.NO_RESTART:
+        raise CliError("restartfile works with acc, fv, fv2, dg2 and nit, not {}".format(key))
     try:
+        if resumed and reservoir.passes(par_path) > 1:
+            raise CliError("a run whose reservoir has tailwater \"grid\" cannot go on from a "
+                           "restart file: it is made in several passes, which write over the "
+                           "restart file and the depth snapshots. Run the case from the start "
+                           "(without --restart / restartfile)")
         par_in = par_path
         par_path, res_summary = reservoir.prepare(par_in, log=None if quiet else out,
                                                   table_now=False)
     except reservoir.ReservoirError as e:
         raise CliError(str(e))
+    # the results already there, for left_over_warning. A resumed run takes its own out of them
+    # (restart.Checkpoints.stats, outputs.post_run); a plugin's Boann cannot tell, but for its grids
+    root = result_root(par_path)
+    earlier = outputs.run_files(root)
+    if resumed and key == "external":
+        earlier = {n: s for n, s in earlier.items()
+                   if n[len(os.path.basename(root)):] in outputs.EXTERNAL_RESULT_EXTS}
     if res_summary and res_summary["reservoir_tailwater"] == "grid":
         # Boann 13.5.0 (#695): the grid's level drowns the breach (tailwater "grid"). Each pass
         # runs the deck (points only), reads the level at the tailwater point and routes the
         # pool again against it; the table of the last routing is the one written
         peaks = [res_summary["reservoir_peak_m3s"]]
         tw_prev = None
+        # the passes write their results over each other's, so the start file must be none of them
+        start, was = deckio_par(par_path).get("startfile"), None
+        if start not in (None, True, "") and res_summary["reservoir_passes_max"] > 1:
+            start = os.path.join(os.path.dirname(os.path.abspath(par_path)), start)
+            own = ("the start file {} is a result file of this run, which is made in several passes: the "
+                   "first {} over it, and the next would start from other water. Start from a copy "
+                   "under another name")
+            if restart.writes_over(start, root, deckio_par(par_path), key)[1] or (
+                    os.path.exists(root + ".max") and os.path.exists(start) and
+                    os.path.samefile(start, root + ".max")):
+                raise CliError(own.format(start, "would write"))
+            was = outputs.sha256(start) if os.path.isfile(start) else None
         for k in range(res_summary["reservoir_passes_max"] - 1):
             from . import outputs as _o
             _o.ACTIVE = ("csv",)
             try:
-                mod.run_par(par_path, backend=backend, log=None)
+                mod.run_par(par_path, **dict(
+                    {w: v for w, v in kw.items() if w != "progress"}, log=None))
             finally:
                 _o.ACTIVE = None
+            if was and outputs.sha256(start) != was:        # by a way not foreseen above
+                raise CliError(own.format(start, "wrote"))
             pts = result_root(par_path) + "_points.csv"
             try:
                 tw = reservoir.read_tailwater(pts)
@@ -369,6 +414,12 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
             peaks.append(res_summary["reservoir_peak_m3s"])
             if abs(peaks[-1] - peaks[-2]) <= res_summary["reservoir_tol"] * max(peaks[-2], 1e-9):
                 break
+        if len(peaks) > 1 and "csv" not in outputs.products_wanted(deckio_par(par_path), products):
+            old = outputs.left_over(root, earlier)          # the passes' own are no product of this run
+            for n in (os.path.basename(root) + x for x in ("_points.csv", "_flowlines.csv")):
+                p = os.path.join(os.path.dirname(root), n)
+                if n not in old and os.path.isfile(p):
+                    os.remove(p)
         res_summary["reservoir_pass_peaks_m3s"] = peaks
         res_summary["reservoir_passes"] = len(peaks)
         if not quiet:
@@ -381,29 +432,19 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     if profile:
         os.environ[backends.PROFILE_ENV] = "1"
     outputs.ACTIVE = outputs.products_wanted(deckio_par(par_path), products)
-    from . import restart
+    outputs.EARLIER = earlier
     if restart_from:
-        if key not in ("acc", "fv", "fv2", "dg2", "nit"):
-            raise CliError("--restart works with acc, fv, fv2, dg2 and nit, not {}".format(key))
         restart.RESUME = os.path.abspath(restart_from)
-    # Boann 14.13.2: snapshot the external result files BEFORE the plugin runs, so a leftover from
-    # an earlier run in a reused results folder is not mistaken for this run's output (see below).
-    ext_before = {}
-    if key == "external":
-        _root = result_root(par_path)
-        for _ext in EXTERNAL_RESULT_EXTS:
-            try:
-                _s = os.stat(_root + _ext)
-                ext_before[_ext] = (_s.st_mtime_ns, _s.st_size)
-            except OSError:
-                pass
+    restart.CASE = par_in if res_summary else None
+    restart.SAY = None if quiet else out
     try:
         stats = mod.run_par(par_path, **kw)
     except restart.RestartError as e:
         raise CliError(str(e))
     finally:
         outputs.ACTIVE = None
-        restart.RESUME = None
+        outputs.EARLIER = {}
+        restart.RESUME = restart.CASE = restart.SAY = None
         if profile:
             if was is None:
                 os.environ.pop(backends.PROFILE_ENV, None)
@@ -416,6 +457,7 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     if res_summary:
         reservoir.write_table(res_summary["reservoir_csv"], res_table)
         stats.update(res_summary)
+        stats["case_deck"] = par_in         # names the reservoir's files; the derived deck does not
         stats["outputs_written"] = list(stats.get("outputs_written") or ()) + \
             [res_summary["reservoir_csv"]]
     stats["boann_version"] = BOANN_VERSION
@@ -432,28 +474,19 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         # never quietly understate (or fabricate) the hazard. These are warnings, not stops, so the
         # plugin's outputs and run.json are still written for review, as a built-in diverged run is.
         unverified = []
-        root = result_root(par_path)
+        exts = {os.path.basename(root) + ext for ext in outputs.EXTERNAL_RESULT_EXTS}
+        stale = exts & outputs.left_over(root, earlier)
 
         def _fresh(ext):
-            # True only if this run actually wrote (or rewrote) root+ext: a file whose (mtime, size)
-            # is unchanged since before the plugin ran is a leftover, not this run's output.
-            try:
-                s = os.stat(root + ext)
-            except OSError:
-                return False
-            return ext_before.get(ext) != (s.st_mtime_ns, s.st_size)
+            # True only if this run actually wrote (or rewrote) root+ext, not for a leftover
+            return os.path.isfile(root + ext) and os.path.basename(root) + ext not in stale
 
         if external_empty:
             unverified.append("the external solver returned no run statistics: Boann has no mass "
                               "balance, timing or grid accounting to confirm the result")
 
-        stale = [ext for ext in EXTERNAL_RESULT_EXTS
-                 if os.path.isfile(root + ext) and not _fresh(ext)]
         if stale:
-            unverified.append("the results folder holds output file(s) this run did not write "
-                              "({}): they are left over from an earlier run and are not this "
-                              "result -- clear the folder before a run, or have the plugin "
-                              "overwrite its outputs".format(", ".join(sorted(stale))))
+            unverified.append(outputs.left_over_warning(stale))
 
         # Mass balance: a non-finite reported error is divergence; an empty or stale .mass log is
         # no accounting at all; a finite mass_error_m3 or a freshly written .mass with samples is.
@@ -494,12 +527,12 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     # Boann 10.2.0: the standalone products (GeoTIFF, CSV, GeoJSON, run.json) from the result grids
     manifest = outputs.post_run(par_path, stats, solver=key, products=products,
                                 command=command, started=started,
-                                log=None if quiet else out)
+                                log=None if quiet else out, earlier=earlier)
     stats["run_json"] = manifest.get("_path")
     if not quiet:
-        root = result_root(par_path)
+        old = outputs.left_over(root, earlier)
         for ext, what in OUTPUTS:
-            if os.path.isfile(root + ext):
+            if os.path.isfile(root + ext) and os.path.basename(root) + ext not in old:
                 out("  {:<40s} {}".format(_shown(root + ext), what))
         for e in manifest.get("outputs", ()):
             p = e["path"]
@@ -531,7 +564,12 @@ def _parser():
                         "subli is a deprecated alias of nit")
     r.add_argument("--backend", "-b", default=os.environ.get("DAMSAFETY_MF_BACKEND") or None,
                    choices=("auto", "metal", "cpu", "opencl"),
-                   help="auto (Apple GPU when there is one, else the CPU build), metal, cpu, or opencl")
+                   help="auto (an Apple GPU, or on Windows an Intel Arc, when there is one, "
+                        "else the CPU build), metal, cpu, or opencl")
+    r.add_argument("--precision", default=None, type=str.lower, choices=("auto", "single", "double"),
+                   help="the numbers the run computes in: single (32-bit) or double (64-bit), on the "
+                        "CPU or a GPU that has it (Apple's have not); auto (default): double for acc, "
+                        "accq and nit on the CPU, else single")
     r.add_argument("--no-limiter", action="store_true",
                    help="dg2 only: the raw, unlimited scheme (same as 'nolimitslopes' in the .par)")
     r.add_argument("--progress", "-v", action="store_true", help="print the simulated time")
@@ -560,6 +598,8 @@ def _parser():
                    help="as for run (default: a TOML case's [solver] name, else acc)")
     e.add_argument("--backend", "-b", default=os.environ.get("DAMSAFETY_MF_BACKEND"),
                    choices=("auto", "metal", "cpu", "opencl"))
+    e.add_argument("--precision", default=None, type=str.lower, choices=("auto", "single", "double"),
+                   help="as for run")
     e.add_argument("--out", metavar="DIR", help="where the members and maps go "
                    "(default: ensemble/ beside the case)")
     e.add_argument("--sample", type=int, default=0, metavar="N",
@@ -597,18 +637,32 @@ def _parser():
 
 
 def _legacy(argv):
-    """The old form `boann.py run.par [-backend metal|cpu|opencl] [-v]`: the ACC solver."""
-    rest = argv[1:]
-    backend = "auto"
-    pars = [a for a in rest if a.lower().endswith(".par")]
-    for k, a in enumerate(rest):
-        if a in ("-backend", "--backend") and k + 1 < len(rest):
-            backend = rest[k + 1]
+    """The old form `boann.py run.par [--solver WORD] [-backend auto|metal|cpu|opencl]
+    [--precision auto|single|double] [-v]`, words in any order: ACC unless --solver names another, quiet unless -v. It takes no other word; one
+    it does not know stops it before the run."""
+    p = argparse.ArgumentParser(prog="boann", add_help=False, allow_abbrev=False,
+                                usage="boann run DECK.par [--solver ...] [--backend ...]")
+    p.add_argument("--solver", "-solver", "-s", default="acc")
+    p.add_argument("--backend", "-backend", "-b", default="auto", type=str.lower,
+                   choices=("auto", "metal", "cpu", "opencl"))
+    p.add_argument("--precision", default=None, type=str.lower, choices=("auto", "single", "double"))
+    p.add_argument("-v", dest="verbose", action="store_true")
+    # the .par is picked from the words argparse leaves, so it can stand anywhere among them
+    args, left = p.parse_known_args(argv[1:])
+    pars = [a for a in left if a.lower().endswith(".par") and not a.startswith("-")]
+    other = [a for a in left if a not in pars]
+    if other:
+        p.error("without a command only DECK.par, --solver, --backend, --precision and -v are taken, not: {} "
+                "(use `boann run DECK.par|CASE.toml ...`; `boann run -h` lists its options)".format(
+                    " ".join(other)))
+    if not args.solver.strip():             # an unset shell variable: run() would take it as ACC
+        p.error("--solver names no solver")
     if len(pars) != 1:
-        print("usage: boann run DECK.par [--solver ...] [--backend ...]", file=sys.stderr)
+        p.print_usage(sys.stderr)
         return 2
     try:
-        run(pars[0], "acc", backend, quiet="-v" not in rest)
+        run(pars[0], args.solver, args.backend, quiet=not args.verbose,
+            **({"precision": args.precision} if args.precision else {}))
     except Exception as e:  # noqa: BLE001  (the old form printed the error and returned 1)
         print("error: {}".format(e), file=sys.stderr)
         return 1
@@ -666,8 +720,9 @@ def main(argv=None):
         if ds == []:
             print("OpenCL: no device")
         for i, d in enumerate(ds or []):
-            print("OpenCL device {}: {} ({}, {}, {:.1f} GB, {} compute units{})".format(
-                i, d[2], d[0], d[3], d[5] / 2.0 ** 30, d[6], ", GPU" if d[4] else ""))
+            print("OpenCL device {}: {} ({}, {}, {:.1f} GB, {} compute units{}, {})".format(
+                i, d[2], d[0], d[3], d[5] / 2.0 ** 30, d[6], ", GPU" if d[4] else "",
+                "double precision" if ob.has_double(ob._load(), d[1]) else "single precision only"))
         return 0 if ok else 1
     if args.cmd == "init":                          # 10.13.0
         from . import case_template
@@ -717,7 +772,7 @@ def main(argv=None):
             ensemble.run(args.par, vary=args.vary or (), members_csv=args.members,
                          solver=args.solver, backend=args.backend, out_dir=args.out,
                          depths=depths, quiet=args.quiet, dists=args.dist or (),
-                         sample=args.sample, seed=args.seed)
+                         sample=args.sample, seed=args.seed, precision=args.precision)
         except (ensemble.EnsembleError, CliError, EngineError, BackendError, OSError,
                 ValueError) as e:
             print("ERROR: {}".format(e), file=sys.stderr)
@@ -731,7 +786,7 @@ def main(argv=None):
             limiter=False if args.no_limiter else None, progress=args.progress,
             quiet=args.quiet, stats_json=args.stats_json, profile=args.profile,
             products=args.outputs, command=" ".join(["boann"] + rest),
-            restart_from=args.restart)
+            restart_from=args.restart, precision=args.precision)
     except (CliError, EngineError, BackendError, OSError, ValueError) as e:
         print("ERROR: {}".format(e), file=sys.stderr)
         return 1
