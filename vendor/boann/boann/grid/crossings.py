@@ -294,22 +294,36 @@ SIZE_KEYS = ("span", "rise", "invert_up", "invert_dn", "length")
 UNITS = {"us": ("ft", FT), "si": ("m", 1.0)}
 
 
+def _shape(row, name):
+    """A row's shape, "box" or "pipe", in whatever case it was written; "box" without one. Any
+    other word is refused: as a box it would run with an opening nobody asked for."""
+    word = row.get("shape")
+    s = str(word or "box").strip().lower()
+    if s not in ("box", "pipe"):
+        raise ValueError("culvert {}: shape must be box or pipe, not {!r} (give an arch as a box "
+                         "of its span and rise)".format(name, word))
+    return s
+
+
 def to_feature(g, units="us"):
     """One row (sizes in metres, *_m keys) as a GeoJSON LineString feature (the barrel line,
     upstream end first) with its sizes in `units` ("us" feet, "si" metres). A size a row lacks is
-    the guess's; a pipe is round, so one with a single size has it for both."""
+    the guess's; a pipe is round, so one with a single size has it for both. A shape that is
+    neither box nor pipe is refused."""
     sfx, f = UNITS[units]
     line = g.get("barrel_line") or burn_line(g)
 
     def conv(v):
         return None if v is None else round(float(v) / f, 4)
 
+    name = g.get("name") or "culvert"
+    shape = _shape(g, name)
     span, rise = g.get("width_m"), g.get("height_m")
-    if g.get("shape") == "pipe":
+    if shape == "pipe":
         rise = rise or span or GUESS_RISE_M
         span = span or rise
-    props = {"name": g.get("name") or "culvert",
-             "shape": "pipe" if g.get("shape") == "pipe" else "box",
+    props = {"name": name,
+             "shape": shape,
              "span_" + sfx: conv(span or GUESS_SPAN_M),
              "rise_" + sfx: conv(rise or GUESS_RISE_M),
              "barrels": int(g.get("barrels") or 1),
@@ -369,7 +383,8 @@ def safe_name(nm):
 
 def specs(rows):
     """write_culvert_file specs from read_geojson rows (ends = the line's first and last
-    points; repeated names get "-<n>"). A row without both inverts is refused."""
+    points; repeated names get "-<n>"). A pipe's one size is its diameter. A row without both
+    inverts or a size it needs, or with a shape that is neither box nor pipe, is refused."""
     counts = {}
     for r in rows:
         counts[r.get("name") or ""] = counts.get(r.get("name") or "", 0) + 1
@@ -380,11 +395,20 @@ def specs(rows):
             nm = "{}-{}".format(nm, k + 1)
         if r.get("invert_up_m") is None or r.get("invert_dn_m") is None:
             raise ValueError("culvert {}: invert_up_m and invert_dn_m are needed".format(nm))
+        shape = _shape(r, nm)
+        span, rise = r.get("span_m"), r.get("rise_m")
+        if shape == "pipe":
+            span = rise if span is None else span
+            rise = span if rise is None else rise
+        if span is None or rise is None:
+            raise ValueError("culvert {}: {} needed for a {}".format(
+                nm, "span or rise (its diameter) is" if shape == "pipe" else
+                "span and rise are" if span is None and rise is None else
+                "span is" if span is None else "rise is", shape))
         a, b = r["line"][0], r["line"][-1]
         out.append({"name": safe_name(nm), "up": [float(a[0]), float(a[1])],
                     "dn": [float(b[0]), float(b[1])],
-                    "shape": "pipe" if r.get("shape") == "pipe" else "box",
-                    "span": float(r["span_m"]), "rise": float(r["rise_m"]),
+                    "shape": shape, "span": float(span), "rise": float(rise),
                     "inv_up": float(r["invert_up_m"]), "inv_dn": float(r["invert_dn_m"]),
                     "barrels": max(1, int(r.get("barrels") or 1)),
                     "n": float(r.get("n") or N_DEFAULT),

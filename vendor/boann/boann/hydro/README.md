@@ -1019,6 +1019,9 @@ deck's `.culvert` file and the engine stay in metres.
   The output is the ONE shared culvert file (GeoJSON LineStrings, upstream end first,
   properties name, shape, span, rise, barrels, n, invert_up, invert_dn, length (in feet or
   metres as above), source, surveyed, note, units): edit it, then hand the same file to every engine.
+  `shape` is box or pipe in any case, box when left out; any other word is refused (give an arch as a
+  box of its span and rise). A pipe may have span or rise alone, its diameter; a box needs both
+  (16.1.2).
 - `boann prep deck CULVERTS.geojson OUT.culvert [--origin X0 Y0]`: that file as the deck's
   `culvertfile`, coordinates shifted by the deck's origin. A culvert the run would refuse stops it
   with the reason, and no file is written (16.1.1).
