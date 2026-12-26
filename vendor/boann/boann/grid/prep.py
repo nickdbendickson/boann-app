@@ -28,6 +28,7 @@ elevations are taken in its CRS's linear unit unless --z-unit says otherwise. Th
 .culvert file and the engine stay in metres.
 """
 import argparse
+import os
 import sys
 import warnings
 
@@ -242,8 +243,31 @@ def cmd_culverts(a, say):
     return 0
 
 
+def _culverts(specs, ox=0.0, oy=0.0, h=1.0):
+    """The engine's culverts from crossings.specs, the ends shifted by (-ox, -oy) and times h.
+    One the engine would refuse raises CulvertError (a ValueError) with the culvert's name."""
+    from ..hydro import culvert as CV
+    out = []
+    for sp in specs:
+        try:
+            out.append(CV.Culvert(
+                sp["name"], (sp["up"][0] - ox) * h, (sp["up"][1] - oy) * h,
+                (sp["dn"][0] - ox) * h, (sp["dn"][1] - oy) * h, sp["shape"], sp["span"],
+                sp["rise"], sp["inv_up"], sp["inv_dn"], barrels=sp["barrels"], n=sp["n"],
+                length=sp["length"]))
+        except CV.CulvertError as e:
+            named = str(e).startswith(sp["name"] + ":")
+            raise CV.CulvertError(str(e) if named else "{}: {}".format(sp["name"], e))
+    return out
+
+
 def cmd_deck(a, say):
     sp = X.specs(X.read_geojson(a.geojson))
+    try:
+        # a deck the run would refuse is not written: checked as write_culvert_file rounds it
+        _culverts([dict(s, **{k: round(s[k], 4) for k in ("span", "rise", "n")}) for s in sp])
+    except ValueError as e:
+        raise ValueError("{}: {}".format(os.path.basename(a.geojson), e))
     X.write_culvert_file(a.out, sp, a.origin[0], a.origin[1])
     say("wrote {} ({:,} culverts)".format(a.out, len(sp)))
     return 0
@@ -260,13 +284,7 @@ def cmd_check(a, say):
     valid = np.isfinite(z)
     grid = bc9.Grid(nx, ny, dx * h, (x0 - ox) * h, (y0 - ny * dx - oy) * h, valid)
     if a.culverts.lower().endswith((".geojson", ".json")):
-        cs = []
-        for sp in X.specs(X.read_geojson(a.culverts)):
-            cs.append(CV.Culvert(sp["name"], (sp["up"][0] - ox) * h, (sp["up"][1] - oy) * h,
-                                 (sp["dn"][0] - ox) * h, (sp["dn"][1] - oy) * h, sp["shape"],
-                                 sp["span"],
-                                 sp["rise"], sp["inv_up"], sp["inv_dn"],
-                                 barrels=sp["barrels"], n=sp["n"], length=sp["length"]))
+        cs = _culverts(X.specs(X.read_geojson(a.culverts)), ox, oy, h)
     else:
         cs = CV.read_culverts(a.culverts)
     st = CV.Settings()

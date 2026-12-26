@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Boann 16.1.1 (boann repo 5d5e1e9), was 16.1.0. Boann now refuses a pipe culvert whose span
+  is not its rise. The app has always written a pipe's span as its rise, so no study moves and
+  none is refused. `boann prep culverts` writes a pipe with one known size as round.
 - Boann 16.1.0 (boann repo 7f27058), was 14.15.1. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. Results of existing studies move: Boann 15.0.0
   changes every ACC, ACC quadtree and NIT run (most peak depths by millimetres); 15.0.1

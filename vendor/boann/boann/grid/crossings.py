@@ -296,17 +296,22 @@ UNITS = {"us": ("ft", FT), "si": ("m", 1.0)}
 
 def to_feature(g, units="us"):
     """One row (sizes in metres, *_m keys) as a GeoJSON LineString feature (the barrel line,
-    upstream end first) with its sizes in `units` ("us" feet, "si" metres)."""
+    upstream end first) with its sizes in `units` ("us" feet, "si" metres). A size a row lacks is
+    the guess's; a pipe is round, so one with a single size has it for both."""
     sfx, f = UNITS[units]
     line = g.get("barrel_line") or burn_line(g)
 
     def conv(v):
         return None if v is None else round(float(v) / f, 4)
 
+    span, rise = g.get("width_m"), g.get("height_m")
+    if g.get("shape") == "pipe":
+        rise = rise or span or GUESS_RISE_M
+        span = span or rise
     props = {"name": g.get("name") or "culvert",
              "shape": "pipe" if g.get("shape") == "pipe" else "box",
-             "span_" + sfx: conv(g.get("width_m") or GUESS_SPAN_M),
-             "rise_" + sfx: conv(g.get("height_m") or GUESS_RISE_M),
+             "span_" + sfx: conv(span or GUESS_SPAN_M),
+             "rise_" + sfx: conv(rise or GUESS_RISE_M),
              "barrels": int(g.get("barrels") or 1),
              "n": float(g.get("n") or N_DEFAULT),
              "invert_up_" + sfx: conv(g.get("invert_up_m")),
