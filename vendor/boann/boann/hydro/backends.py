@@ -1116,8 +1116,10 @@ def build_cpu_library(spec=FV_SPEC, log=None):
                     if sys.platform == "darwin" else ""))
     if not cxx:
         raise BackendError("no C++ compiler (c++, clang++ or g++) for the engine's CPU build, and no "
-                           "prebuilt library for {} in this plugin (a release zip ships them)".format(
-                               platform_tag()))
+                           "prebuilt library of {} in {} precision for {} in this plugin (a release zip "
+                           "ships them)".format(spec.base.name,
+                                                "double" if spec.real == np.float64 else "single",
+                                                platform_tag()))
     raise BackendError("the CPU kernels did not compile:\n" + err)
 
 

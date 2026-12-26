@@ -24,6 +24,7 @@ slope volume term (one k_cont_dg2 sub-block) is skipped while the dominant inter
 slower) on a memory-bound GPU, not a step-count win; a deck without 'padaptive' is unchanged.
 
 Run it alone:  python -m metalflood.engine_dg2 run.par [-backend metal|cpu] [-nolimit] [-v]"""
+from . import precision as pr
 from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
@@ -52,6 +53,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", limi
 
 
 def main(argv):
+    prec, argv = pr.from_argv(argv)
     backend = "auto"
     for i, x in enumerate(argv):
         if x in ("-backend", "--backend") and i + 1 < len(argv):
@@ -62,7 +64,7 @@ def main(argv):
         print(NAME + " " + VERSION)
         return 0
     try:
-        stats = run_par(args[-1], log=print, backend=backend, limiter=limiter)
+        stats = run_par(args[-1], log=print, backend=backend, precision=prec, limiter=limiter)
     except (EngineError, OSError, ValueError) as e:
         print("ERROR: {}".format(e))
         return 1

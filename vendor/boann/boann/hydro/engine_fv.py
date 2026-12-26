@@ -831,6 +831,7 @@ def _run(d, bk, progress, cancel, say, limiter=False):
 
 
 def main(argv):
+    prec, argv = pr.from_argv(argv)
     args = [x for x in argv[1:] if not x.startswith("-")]
     backend = "auto"
     for i, x in enumerate(argv):
@@ -841,7 +842,7 @@ def main(argv):
         print(NAME + " " + VERSION)
         return 0
     try:
-        stats = run_par(args[-1], log=print, backend=backend,
+        stats = run_par(args[-1], log=print, backend=backend, precision=prec,
                         progress=(lambda t, s: print("t = {:.2f} h".format(t / 3600.0)))
                         if "-v" in argv else None)
     except (EngineError, OSError, ValueError) as e:

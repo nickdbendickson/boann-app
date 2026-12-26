@@ -568,8 +568,9 @@ def _parser():
                         "else the CPU build), metal, cpu, or opencl")
     r.add_argument("--precision", default=None, type=str.lower, choices=("auto", "single", "double"),
                    help="the numbers the run computes in: single (32-bit) or double (64-bit), on the "
-                        "CPU or a GPU that has it (Apple's have not); auto (default): double for acc, "
-                        "accq and nit on the CPU, else single")
+                        "CPU or a GPU that has it (Apple's have not); auto (default): what the deck "
+                        "or DAMSAFETY_MF_PRECISION says, else double for acc, accq and nit on the "
+                        "CPU and single for the rest")
     r.add_argument("--no-limiter", action="store_true",
                    help="dg2 only: the raw, unlimited scheme (same as 'nolimitslopes' in the .par)")
     r.add_argument("--progress", "-v", action="store_true", help="print the simulated time")

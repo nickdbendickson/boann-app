@@ -2,6 +2,14 @@
 
 ## 0.7.0
 
+- Boann 16.1.3 (boann repo f9367da), was 16.1.0. Boann now refuses a pipe culvert whose span
+  is not its rise (16.1.1). The app has always written a pipe's span as its rise, so no study
+  moves and none is refused. `boann prep culverts` writes a pipe with one known size as round.
+  `boann prep` reads a hand-edited culvert's shape in any case and refuses a word that is
+  neither box nor pipe (16.1.2). The app does not use `boann prep`, so nothing in it changes.
+  In double precision, FV1, FV2, DG2 and quadtree FV1 take a sudden step of an inflow, rain or
+  level series whole (16.1.3); such a run could read it one solver step late. The app sets no
+  precision, so its studies do not move unless DAMSAFETY_MF_PRECISION asks for double.
 - Boann 16.1.0 (boann repo 7f27058), was 14.15.1. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. Results of existing studies move: Boann 15.0.0
   changes every ACC, ACC quadtree and NIT run (most peak depths by millimetres); 15.0.1
