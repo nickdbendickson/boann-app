@@ -89,7 +89,7 @@ HSG = ("A", "B", "C", "D")
 # USDA texture classes in the order `boann losses greenampt --texture` numbers them (1-11)
 TEXTURES = ("sand", "loamy sand", "sandy loam", "loam", "silt loam", "sandy clay loam",
             "clay loam", "silty clay loam", "sandy clay", "silty clay", "clay")
-# What the vendored Boann 16.1.0 actually runs (hydro/version.py, hydro/tomldeck.py,
+# What the vendored Boann 16.1.2 actually runs (hydro/version.py, hydro/tomldeck.py,
 # hydro/fvdeck.py refuse_* and the engines). Screen / Everyday / Final stay acc / acc / fv.
 # Culverts and bridges: uniform acc, fv, fv2 (14.10), dg2 (14.4), subfv (14.11), nit,
 # and on the quadtree accq (12.4) and fvq (bridges 13.9).

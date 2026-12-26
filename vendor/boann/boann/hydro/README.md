@@ -738,9 +738,10 @@ barrel); coupling after Fernandez-Pato, Caviedes-Voullieme & Garcia-Navarro (202
   [length=end-to-end] [n=0.013] [ke=from inlet] [inlet=box_wingwall_30_75|...] [wall=0.15]
   [br=0] [tr=0] [bm=area|energy]`
   (metres, map coordinates; the ends are just outside the embankment toes; `rise` is the pipe
-  diameter). Every number must be finite, `length` and `n` above 0, `ke` and `wall` 0 or more; any
-  other value stops the run with the file, the line and the key (16.0.1). An empty file changes
-  nothing. Optional .par keys: `culvert_coupling patch|cell`
+  diameter, and a pipe's `span` must equal it, to within 1 %, or the run stops (16.1.1)). Every
+  number must be finite, `length` and `n` above 0, `ke` and `wall` 0 or more; any other value
+  stops the run with the file, the line and the key (16.0.1). An empty file changes nothing.
+  Optional .par keys: `culvert_coupling patch|cell`
   (default patch; cell = one cell each end, for comparison only), `culvert_sense` (m from each
   patch to the cells the levels are read on; default the rise, at least one cell; 0 = the
   patches themselves), `culvert_relax` (s, default 10), `culvert_drawcap` (default 0.5),
@@ -1018,8 +1019,12 @@ deck's `.culvert` file and the engine stay in metres.
   The output is the ONE shared culvert file (GeoJSON LineStrings, upstream end first,
   properties name, shape, span, rise, barrels, n, invert_up, invert_dn, length (in feet or
   metres as above), source, surveyed, note, units): edit it, then hand the same file to every engine.
+  `shape` is box or pipe in any case, box when left out; any other word is refused (give an arch as a
+  box of its span and rise). A pipe may have span or rise alone, its diameter; a box needs both
+  (16.1.2).
 - `boann prep deck CULVERTS.geojson OUT.culvert [--origin X0 Y0]`: that file as the deck's
-  `culvertfile`, coordinates shifted by the deck's origin.
+  `culvertfile`, coordinates shifted by the deck's origin. A culvert the run would refuse stops it
+  with the reason, and no file is written (16.1.1).
 - `boann prep check CULVERTS DEM [--origin X0 Y0]`: what a culvert file (.geojson or
   .culvert) would hit before a run: an end off the grid, no cell under the soffit, inlet and
   outlet patches that overlap or two culverts sharing cells (errors, exit 1), and an invert
