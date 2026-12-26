@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -1035,10 +1036,38 @@ def _openmp_wanted():
     return os.environ.get("DAMSAFETY_MF_OPENMP", "1").strip().lower() not in ("0", "no", "false", "off")
 
 
+# Boann 16.1.4: one build at a time in a process. Workers that all need a library nobody has built
+# yet (a batch tool's first dams after an update) each compiled it; on Windows the first to finish
+# loaded its copy, the others could not put theirs over a loaded DLL, went on to the one-core build
+# and the last of them failed with "could not replace the cached copy". The others now wait and
+# take the first one's copy.
+_BUILD_LOCK = threading.RLock()
+PUBLISH_WAIT_S = 10.0         # how long to wait for another process's hash file
+
+
+def _published(out, log=None, wait=0.0):
+    """True when `out` is a cached library that verifies and opens, waiting up to `wait` seconds
+    for the process that put it there to write its hash beside it (it replaces the library, then
+    writes the hash)."""
+    end = time.monotonic() + wait
+    while True:
+        if os.path.isfile(out) and _cache_verified(out) and _loads(out, log):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
+
+
 def build_cpu_library(spec=FV_SPEC, log=None):
     """The CPU build of the kernels, its path: a prebuilt library shipped with the plugin for
     these exact sources, else one compiled here once per source version (OpenMP first, the
-    one-core build if the compiler has no OpenMP)."""
+    one-core build if the compiler has no OpenMP). Threads of one process build one at a time, so
+    those that wait find the library the first one built."""
+    with _BUILD_LOCK:
+        return _build_cpu_library(spec, log)
+
+
+def _build_cpu_library(spec, log):
     ext = library_ext()
     kinds = [True, False] if _openmp_wanted() else [False]
     for omp in kinds:
@@ -1096,6 +1125,11 @@ def build_cpu_library(spec=FV_SPEC, log=None):
                         os.remove(tmp)
                     except OSError:
                         pass
+                    # 16.1.4: another process built the same sources while this one compiled and
+                    # has its copy open. That copy is this build: use it once its hash is written,
+                    # and do not go on to the one-core build or mark OpenMP as failed.
+                    if _published(out, log, wait=PUBLISH_WAIT_S):
+                        return out
                     err = "built the CPU library but could not replace the cached copy at {} (is " \
                           "it in use by another process?): {}".format(out, e)
                     continue
