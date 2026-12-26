@@ -292,17 +292,47 @@ def set_inverts(rows, z, x0, y0, dx, crs_unit_m=1.0):
 # DEM's own. read_geojson accepts either and hands back metres.
 SIZE_KEYS = ("span", "rise", "invert_up", "invert_dn", "length")
 UNITS = {"us": ("ft", FT), "si": ("m", 1.0)}
+GEOMETRY_WORDS = ("polyline", "line", "multiline", "point", "polygon", "geometry")
 
 
 def _shape(row, name):
-    """A row's shape, "box" or "pipe", in whatever case it was written; "box" without one. Any
-    other word is refused: as a box it would run with an opening nobody asked for."""
+    """A row's shape, "box" or "pipe", in whatever case it was written; "box" without one.
+    Anything else is refused: as a box it would run with an opening nobody asked for."""
     word = row.get("shape")
-    s = str(word or "box").strip().lower()
+    s = "box" if _blank(word) else str(word).strip().lower()
     if s not in ("box", "pipe"):
-        raise ValueError("culvert {}: shape must be box or pipe, not {!r} (give an arch as a box "
-                         "of its span and rise)".format(name, word))
+        raise ValueError("culvert {}: shape must be box or pipe, not {!r} (a round culvert is a "
+                         "pipe; give an arch as a box of its span and rise)".format(name, word))
     return s
+
+
+def _blank(v):
+    """True for a property a file leaves out: null, NaN or an empty text cell."""
+    return v is None or v != v or (isinstance(v, str) and not v.strip())
+
+
+def _any_case(p):
+    """A feature's properties with shape, barrels and the sizes under their own names where the
+    file spells them in another case ("Barrels"); the name as documented goes first unless it is
+    blank. A "Shape" that is the geometry's type (Polyline), as GIS tables have, is no shape."""
+    for k in list(p):
+        key = str(k).strip().lower()
+        base, _, unit = key.rpartition("_")
+        if key == k or not (key in ("shape", "barrels") or
+                            (unit in ("ft", "m") and base in SIZE_KEYS)):
+            continue
+        if key == "shape" and str(p[k]).strip().lower().startswith(GEOMETRY_WORDS):
+            continue
+        if _blank(p.get(key)):
+            p[key] = p[k]
+    return p
+
+
+def guessed_sizes(row, name):
+    """Which of a read_geojson row's "span" and "rise" to_feature would fill with the guess: a
+    size left out or 0. None for a pipe with either, its diameter."""
+    gone = [k for k in ("span", "rise") if not row.get(k + "_m")]
+    return [] if len(gone) == 1 and _shape(row, name) == "pipe" else gone
 
 
 def to_feature(g, units="us"):
@@ -332,7 +362,8 @@ def to_feature(g, units="us"):
              "invert_dn_" + sfx: conv(g.get("invert_dn_m")),
              "length_" + sfx: conv(g.get("barrel_len_m")),
              "source": g.get("source") or "guess",
-             "surveyed": bool(g.get("surveyed")),
+             "surveyed": bool(g.get("surveyed")) and str(g["surveyed"]).strip().lower()
+             not in ("", "false", "f", "no", "n", "0"),
              "note": g.get("note") or "",
              "units": "feet" if units == "us" else "metres"}
     return {"type": "Feature", "properties": props,
@@ -355,8 +386,9 @@ def write_geojson(path, rows, crs=None, units="us"):
 def read_geojson(path):
     """Rows of a shared culvert file: dicts with its properties, the sizes and inverts as
     span_m, rise_m, invert_up_m, invert_dn_m and length_m in metres whichever unit the file
-    used (a key ending _ft is feet), and "line" (the barrel line, upstream end first). A
-    feature without two points is refused."""
+    used (a key ending _ft is feet; a blank one is left out), shape and barrels under those
+    names whatever case the file has them in, and "line" (the barrel line, upstream end first).
+    A feature without two points, or with a size that is no number, is refused."""
     with open(path, encoding="utf-8") as f:
         fc = json.load(f)
     rows = []
@@ -367,11 +399,17 @@ def read_geojson(path):
             coords = coords[0]
         if g.get("type") not in ("LineString", "MultiLineString") or len(coords) < 2:
             raise ValueError("{} feature {}: a culvert needs a line with two ends".format(path, k))
-        p = dict(ft.get("properties") or {})
+        p = _any_case(dict(ft.get("properties") or {}))
         for key in SIZE_KEYS:
-            v_ft = p.pop(key + "_ft", None)
-            if p.get(key + "_m") is None and v_ft is not None:
-                p[key + "_m"] = float(v_ft) * FT
+            v_ft, v_m = p.pop(key + "_ft", None), p.pop(key + "_m", None)
+            v, sfx, f = (v_ft, "_ft", FT) if _blank(v_m) else (v_m, "_m", 1.0)
+            if _blank(v):
+                continue
+            try:
+                p[key + "_m"] = float(v) * f
+            except (TypeError, ValueError):
+                raise ValueError("culvert {}: {} is not a number: {!r}".format(
+                    p.get("name") or "feature {}".format(k), key + sfx, v)) from None
         p["line"] = [(float(c[0]), float(c[1])) for c in coords]
         rows.append(p)
     return rows

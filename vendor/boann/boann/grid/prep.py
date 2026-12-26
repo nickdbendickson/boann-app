@@ -222,8 +222,18 @@ def cmd_culverts(a, say):
     for n in X.set_inverts(rows, fz, fx0, fy0, fdx, crs_unit_m=h):
         say("note: " + n)
     out_rows = []
-    for r in known:                       # as given; keys already in the shared-file form
-        out_rows.append({"name": r.get("name"), "shape": r.get("shape"),
+    for k, r in enumerate(known, 1):      # as given; keys already in the shared-file form
+        nm = r.get("name") or "feature {}".format(k)
+        gone = X.guessed_sizes(r, nm)
+        if gone:                          # a size the file lacks is a guess, and says so
+            what = " and ".join("{} {}".format(key, _len(
+                X.GUESS_SPAN_M if key == "span" and X._shape(r, nm) == "box" else X.GUESS_RISE_M,
+                a.units)) for key in gone)
+            say("WARNING: known culvert {} has no {}: guessed {}, and surveyed set to false; size "
+                "it before relying on it".format(nm, " or ".join(gone), what))
+            r["surveyed"] = False
+            r["note"] = "; ".join(t for t in (str(r.get("note") or ""), "guessed " + what) if t)
+        out_rows.append({"name": r.get("name"), "shape": X._shape(r, nm),
                          "width_m": r.get("span_m"), "height_m": r.get("rise_m"),
                          "barrels": r.get("barrels"), "n": r.get("n"),
                          "invert_up_m": r.get("invert_up_m"),

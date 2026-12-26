@@ -43,6 +43,7 @@ import re
 import numpy as np
 
 from . import deckwords, outputs, roughness
+from . import precision as pr
 from .hazard import arr_classes
 from .deckio import read_par, read_bdy, _read_asc, _write_asc
 
@@ -485,6 +486,9 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
     if not members:
         raise EnsembleError("no members: give --vary key=v1,v2, --members file.csv or "
                             "--sample N with --dist")
+    if pr.word(precision) != "auto" and any("precision" in m for m in members):
+        raise EnsembleError("--precision {} would run every member in {}, and the members set `precision` "
+                            "themselves: give one or the other".format(precision, pr.word(precision)))
     warned, leave = [], []
     if cli.solver_key(solver) != "external":
         d = parse_dist(dists) if isinstance(dists[0] if dists else None, str) else dists
@@ -535,7 +539,7 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
                                   if isinstance(ext, (list, tuple)) else str(ext))
             info.append({"name": m["name"],
                          "settings": {k2: v for k2, v in m.items() if k2 != "name"},
-                         "case": p, "wall_s": st.get("wall_s"),
+                         "case": p, "precision": st.get("precision"), "wall_s": st.get("wall_s"),
                          "mass_error_m3": st.get("mass_error_m3"), "dropped": reason,
                          "warnings": own})
             dropped.append(m["name"])
@@ -563,7 +567,7 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
                 float(me), 100.0 * MASS_TOL, held_m))
         pk = np.nan_to_num(mx, nan=0.0)
         info.append({"name": m["name"], "settings": {k2: v for k2, v in m.items() if k2 != "name"},
-                     "case": p, "wall_s": st.get("wall_s"),
+                     "case": p, "precision": st.get("precision"), "wall_s": st.get("wall_s"),
                      "reservoir_peak_m3s": st.get("reservoir_peak_m3s"),
                      "reservoir_peak_h": st.get("reservoir_peak_h"),
                      "mass_error_m3": me, "dropped": reason, "warnings": own,

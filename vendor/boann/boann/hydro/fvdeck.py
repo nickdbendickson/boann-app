@@ -283,34 +283,54 @@ def step_knots(series, late=False, gap=0.0, real=np.float32):
     step across them would read one side's value for all of it. The edges of a series of blocks
     count too: each a tenth of its block or less, the block gap or 10 s long or more. The knots of a
     series that is fine throughout (a gauge's record) are none: the solver steps over them, as over
-    any ramp."""
+    any ramp.
+    In double precision a knot is not rounded onto the engine's clock, which can stand up to
+    bc9.side_tol from a step time and count as on it (next_step): a deck's massint of 7.2 s adds up
+    to a hair less than 7200. So there knots all within 4 side_tol are one step, and both knots of a
+    step, or the second of a lone one, come before every clock that counts as on it (16.1.3)."""
+    early = real != np.float32 and not late     # late: the solver step's end is always past the knot
     out, times = [], []
     for name, ts, vs in series:
         t64, v = np.asarray(ts, np.float64), np.asarray(vs, np.float64)
         t = t64.astype(real)
-        first = np.flatnonzero(np.concatenate([[True], t[1:] != t[:-1]]))
+        apart = t[1:] != t[:-1]
+        if early:
+            wide = 4.0 * bc9.side_tol(1.0) * np.maximum(1.0, t)
+            far = t[1:] - t[:-1] > wide[1:]
+            a = np.flatnonzero(np.concatenate([[True], far]))          # knots each this near the next,
+            b = np.concatenate([a[1:], [t.size]]) - 1                  # one step where all of them are:
+            fine = np.repeat(t[b] - t[a] > wide[b], b - a + 1)         # else a fine record, left as it is
+            apart = np.where(fine[1:], apart, far)
+        first = np.flatnonzero(np.concatenate([[True], apart]))
         last = np.concatenate([first[1:], [t.size]]) - 1
         apart = np.concatenate([[math.inf], t64[first[1:]] - t64[last[:-1]], [math.inf]])
         near = np.minimum(apart[:-2], apart[2:])      # each pair's distance to the next knot
         apart = apart[1:-1]                           # a block is the jump and the time to the next
+        t_kern = t.copy()
         for k in np.flatnonzero((apart < gap) & (near + apart >= np.maximum(
                 10.0 * apart, min(gap, 10.0)) * (1.0 - 1e-6))):
             b, a = last[k], first[k + 1]
             if v[a] != v[b]:
                 times += [x for x in (float(t64[b]), float(t64[a])) if x > 0.0]
+                if early:
+                    t_kern[a] = t[a] - 2.0 * bc9.side_tol(t[a])
         if not any(np.any(v[a:b + 1] != v[a]) for a, b in zip(first, last) if b > a):
-            out.append((name, ts, vs))
+            out.append((name, t_kern if early else ts, vs))
             continue
         tk, vk = [], []
         for a, b in zip(first, last):
             if b > a and t[a] > 0.0:
-                # a double run's clock comes to an event within a rounding or two of it
-                hair = np.spacing(t[a]) * (1 if real == np.float32 else 64)
-                tk += [t[a] + 2 * hair, t[a] + 3 * hair] if late else [t[a] - hair, t[a]]
+                if early:
+                    hair = bc9.side_tol(t[a])
+                    tk += [t[a] - 3 * hair, t[a] - 2 * hair]
+                else:
+                    # sub-grid FV's clock in double ends a solver step within a rounding or two of it
+                    hair = np.spacing(t[a]) * (1 if real == np.float32 else 64)
+                    tk += [t[a] + 2 * hair, t[a] + 3 * hair] if late else [t[a] - hair, t[a]]
                 vk += [v[a], v[b]]
                 times.append(float(t64[a]))
             else:
-                tk.append(t[a])                   # a step at the start: only the value after
+                tk.append(t_kern[a])              # a step at the start: only the value after
                 vk.append(v[b])
         out.append((name, np.maximum.accumulate(np.asarray(tk, real)), np.asarray(vk)))
     return out, np.unique(np.asarray(times, np.float64))

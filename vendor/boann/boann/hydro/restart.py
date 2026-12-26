@@ -41,6 +41,9 @@ class RestartError(RuntimeError):
     pass
 
 
+PRECISIONS = {"float32": "single", "float64": "double"}         # the word --precision takes
+
+
 def _case_sha(par_path, files):
     """SHA-256 of the .par without its restartfile line and without the paths of the input files
     (files: their deck words), whose contents are compared instead."""
@@ -211,6 +214,10 @@ class Checkpoints(object):
             raise RestartError("{} cannot be read as a restart file ({}: {})".format(
                 p, type(e).__name__, e))
         for k in ("boann_version", "format", "engine", "case_sha256", "shape", "precision"):
+            if k == "precision" and meta.get(k) in PRECISIONS and meta[k] != self.meta[k]:
+                raise RestartError("restart file {} was written in {} precision ({}), and this run is in {}: "
+                                   "resume with --precision {}".format(
+                                       p, PRECISIONS[meta[k]], meta[k], self.meta[k], PRECISIONS[meta[k]]))
             if meta.get(k) != self.meta[k]:
                 raise RestartError("restart file {} is for a different {} ({} here, {} in the "
                                    "file): resume with the case, solver and Boann version that "
