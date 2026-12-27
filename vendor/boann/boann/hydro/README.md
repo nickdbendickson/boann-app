@@ -72,7 +72,9 @@ Nothing to install on a Mac: Metal compiles the kernel source at run time, and t
 called with `ctypes` (no PyObjC, no Xcode). It needs a Mac with a Metal GPU (Apple silicon; no
 float atomics are used, so the paravirtual GPU of a macOS virtual machine works too). The CPU build needs a working C++ compiler (`g++`, `clang++` or `c++`, probed with a real
 compile smoke so a PATH stub without headers is skipped); it is compiled once into
-`~/Library/Caches/DamSafety/metalflood` (macOS) or `~/.cache/DamSafety/metalflood`.
+`~/Library/Caches/DamSafety/metalflood` (macOS) or `~/.cache/DamSafety/metalflood`. Runs started
+together in one process build it one at a time and share the one copy; a second process that finds
+the library open in the first uses that copy (16.1.4).
 
 ## Run it
 

@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Boann 16.1.4 (boann repo b75c6c7), was 16.1.3. No result moves. Runs that start together and
+  all need a CPU library nobody has built yet share one build. On Windows with a compiler and no
+  prebuilt library, the others could not replace the first one's copy and the last one failed.
 - Boann 16.1.3 (boann repo f9367da), was 16.1.0. Boann now refuses a pipe culvert whose span
   is not its rise (16.1.1). The app has always written a pipe's span as its rise, so no study
   moves and none is refused. `boann prep culverts` writes a pipe with one known size as round.
