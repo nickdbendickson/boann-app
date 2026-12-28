@@ -2,6 +2,15 @@
 
 ## 0.7.0
 
+- Boann 16.2.0 (boann repo aa5485d), was 16.1.4. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. 16.2.0 adds `fv2h` (FV2 in one stage); the app still
+  offers the same solvers. Results of existing studies move where: 16.1.6 NIT rain on a coarse
+  cell that is partly no-data or past the grid edge; 16.1.7 FV1 and DG2 where water comes in
+  through a water-level edge faster than the level's own waves (the app writes FREE edges);
+  16.1.9 FV2 at open edges, at water-level edges with fast inflow, and where an inflow enters
+  the last cell above an open edge. Screen, Everyday and Final stay acc, acc and fv. 16.1.8 is
+  speed only. The app still talks to Boann through `python -m boann.hydro` and the same TOML
+  case.
 - Boann 16.1.4 (boann repo b75c6c7), was 16.1.3. No result moves. Runs that start together and
   all need a CPU library nobody has built yet share one build. On Windows with a compiler and no
   prebuilt library, the others could not replace the first one's copy and the last one failed.

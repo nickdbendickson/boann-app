@@ -778,11 +778,21 @@ def _run(d, bk, progress, cancel, say):
     trk = tracker.for_run(d.par_path, d.ny, d.nx, d.xll, d.yll, d.dx, d.z, d.valid, d.sim_time,
                           d.saveint, restart.frame_sums(resumed[4]) if resumed else ())
 
+    def bed_now():
+        """The bed a sample's water surface stands on: the DEM's, with the breach cells as cut so
+        far (None without a breach: the tracker's own)."""
+        if d.breach is None:
+            return None
+        zb = np.array(d.z, np.float64)
+        rr, cc = d.breach.rows, d.breach.cols
+        zb[rr, cc] = np.asarray(eng.grid("z"), np.float64)[rr, cc]
+        return zb
+
     def track(t):
-        h = h_now()
+        vel, _faces = trk.needs(t)
         qx, qy = eng.faces()
-        u, v = tracker.cell_velocity(qx, qy, h)
-        trk.sample(t, h, u, v, faces=(qx, qy))
+        u, v = tracker.cell_velocity(qx, qy, h_now()) if vel else (None, None)
+        trk.sample(t, eng.grid("h"), u, v, faces=(qx, qy), z=bed_now() if vel else None)
 
     # the batch halts for each product sample due on its way (run_steps)
     halts = dict(due=lambda: trk.next_t, sample=track) if trk is not None else {}

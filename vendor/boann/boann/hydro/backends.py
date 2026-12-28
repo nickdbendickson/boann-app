@@ -55,6 +55,7 @@ FV_KERNEL_SOURCE = os.path.join(HERE, "kernels_fv.metal")
 FV_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_fv.cpp")
 FV2_KERNEL_SOURCE = os.path.join(HERE, "kernels_fv2.metal")
 FV2_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_fv2.cpp")
+FV2H_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_fv2h.cpp")
 DG2_KERNEL_SOURCE = os.path.join(HERE, "kernels_dg2.metal")
 DG2_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_dg2.cpp")
 
@@ -85,6 +86,9 @@ FV_KERNELS = ("k_begin_fv", "k_culv_rate", "k_culv_apply", "k_ndep_fv", "k_faces
 FV2_KERNELS = ("k_stage_p_fv2", "k_begin_fv2", "k_culv_rate_fv2", "k_culv_apply_fv2", "k_save_fv2",
                "k_faces_fv2", "k_cont_fv2", "k_stage_c_fv2", "k_end_fv2", "k_tclear_fv2",
                "k_tseed_fv2", "k_tgrow_fv2")
+# the one-stage FV2 (solver fv2h): its own faces, cells and step end, the rest FV2's
+FV2H_KERNELS = ("k_begin_fv2h", "k_culv_rate_fv2", "k_culv_apply_fv2", "k_faces_fv2h",
+                "k_cont_fv2h", "k_end_fv2h", "k_tclear_fv2", "k_tseed_fv2", "k_tgrow_fv2")
 DG2_KERNELS = ("k_stage_p_dg2", "k_begin_dg2", "k_ndep_dg2", "k_save_dg2", "k_limit_dg2",
                "k_faces_dg2",
                "k_cont_dg2", "k_stage_c_dg2", "k_end_dg2", "k_viscn_dg2", "k_viscf_dg2",
@@ -190,6 +194,19 @@ def fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n
     nhs = cells + (ny * (nx + 1) + (ny + 1) * nx if split else 0)
     return base + [("h0", f, cells), ("hu0", f, cells), ("hv0", f, cells), ("hs", f, nhs),
                    ("tseed", u, tile_count(ny, nx)), ("ton", u, tile_count(ny, nx))]
+
+
+def fv2h_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
+                       loss=False, rain=False):
+    """FV2's 30 buffers for the one-stage step (solver fv2h), which keeps nothing of the step before:
+    hu0 and hv0 are an x and a y face grid, the normal momentum each face's + side sees (FV1's fxs and
+    fys), h0 and hs are not used, and vmax carries FV1's one grid of leftovers with rain."""
+    lay = fv2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl, n_culv_src=n_culv_src,
+                            n_cblock=n_cblock, loss=loss)
+    size = {"h0": 1, "hs": 1, "hu0": ny * (nx + 1), "hv0": (ny + 1) * nx}
+    if rain:
+        size["vmax"] = 3 * ny * nx
+    return [(n, t, size.get(n, c)) for n, t, c in lay]
 
 
 def dg2_buffer_layout(ny, nx, n_src, n_series, n_values, n_wl=0, n_culv_src=0, n_cblock=0,
@@ -359,6 +376,20 @@ def _fv2_tile_plan(p):
 
 FV2_SPEC = Spec("fv2", FV2_KERNEL_SOURCE, SHIM, FV2_CPU_SOURCE, FV2_KERNELS, Params, _fv2_plan,
                 tile_plan=_fv2_tile_plan)
+
+
+def _fv2h_plan(p):
+    one = (1, 1, 1)
+    # one MUSCL-Hancock step: the faces take their cells half a step ahead themselves, then one update
+    nc = int(getattr(p, "n_culv", 0))
+    culv = [("k_culv_rate_fv2", (nc, 1, 1)), ("k_culv_apply_fv2", one)] if nc else []
+    return [("k_begin_fv2h", one)] + culv + [
+            ("k_faces_fv2h", (p.wc + 1, p.wr + 1, 1)), ("k_cont_fv2h", (p.wc, p.wr, 1)),
+            ("k_end_fv2h", one)]
+
+
+FV2H_SPEC = Spec("fv2h", FV2_KERNEL_SOURCE, SHIM, FV2H_CPU_SOURCE, FV2H_KERNELS, Params, _fv2h_plan,
+                 tile_plan=_fv2_tile_plan)
 
 
 def _dg2_plan(p):
@@ -1712,7 +1743,7 @@ class MetalBackend:
 
 # the solvers 'auto' runs on an Intel Arc: the ones timed on it (the quadtree solvers, NIT and the
 # grid tools stay on the CPU build), in single and in double ("acc9" is ACC's double)
-AUTO_ARC = frozenset(("fv", "fv2", "dg2", "subfv", "acc9g", "acc9"))
+AUTO_ARC = frozenset(("fv", "fv2", "fv2h", "dg2", "subfv", "acc9g", "acc9"))
 
 
 def auto_arc(spec, log=None):

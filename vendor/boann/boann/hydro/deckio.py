@@ -287,6 +287,18 @@ def enforce_si(par, par_dir):
         resolve_units(par)
 
 
+def word_off(v):
+    """True when the value of an on/off deck word turns it off: 0 (written any way a number can
+    be, so 0.0 too), no, false or off. A bare word (True) and any other value are on."""
+    s = str(v).strip().lower()
+    if s in ("0", "no", "false", "off"):
+        return True
+    try:
+        return float(s) == 0.0
+    except ValueError:
+        return False
+
+
 def read_par(path):
     """{keyword: value or True} from a .par deck file. Every word is kept as written; deckwords.py
     says what becomes of one Boann does not read. A byte-order mark (as Notepad writes) is dropped:

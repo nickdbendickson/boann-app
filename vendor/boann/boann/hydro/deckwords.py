@@ -102,7 +102,7 @@ culvert_relax culvert_sense extent_depths lossint outputs restartint xy_units z_
 
 # the solver a deck written for another program asks for. Boann takes its solver from --solver or
 # the TOML case, never from these, so an fv1 deck run without --solver runs ACC
-SCHEMES = {"fv1": ("fv", "fvq", "subfv"), "fv2": ("fv2",), "dg2": ("dg2",), "mwdg2": ("dg2",)}
+SCHEMES = {"fv1": ("fv", "fvq", "subfv"), "fv2": ("fv2", "fv2h"), "dg2": ("dg2",), "mwdg2": ("dg2",)}
 
 # words with nothing to say: output, logging and GPU switches of other programs, the scheme word of
 # the inertial decks every solver is given, the DG2 limiter Boann has on by default, and the note a
@@ -287,7 +287,7 @@ def restart_note(par, solver):
     """What to say of restartint in a deck run with a solver that has no restart files, or None."""
     if solver in NO_RESTART and wants(par, "restartint"):
         return ("the deck's restartint does nothing: solver {} writes no restart file, so this run "
-                "cannot be picked up if it stops (acc, fv, fv2, dg2 and nit write them)".format(
+                "cannot be picked up if it stops (acc, fv, fv2, fv2h, dg2 and nit write them)".format(
                     solver))
     return None
 

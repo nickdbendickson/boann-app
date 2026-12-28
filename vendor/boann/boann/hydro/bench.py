@@ -52,7 +52,7 @@ def _spec(solver, precision="auto"):
     if solver in ("acc", "acc9"):
         from . import acc9_backend
         return acc9_backend.ACC9_GPU_SPEC if precision == "single" else acc9_backend.ACC9_SPEC
-    spec = {"fv": be.FV_SPEC, "fv2": be.FV2_SPEC, "dg2": be.DG2_SPEC}[solver]
+    spec = {"fv": be.FV_SPEC, "fv2": be.FV2_SPEC, "fv2h": be.FV2H_SPEC, "dg2": be.DG2_SPEC}[solver]
     return be.double_spec(spec) if precision == "double" else spec
 
 

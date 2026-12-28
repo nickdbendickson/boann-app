@@ -90,7 +90,7 @@ def options(d):
     return {"tile": tile, "kmax": max(0, min(kmax, top)),
             "tol": _num(par, "qt_tol", TOL_DEFAULT),
             "plane": _relief(par),
-            "channels": "qt_channels" in par and par["qt_channels"] not in ("0", 0, "false"),
+            "channels": "qt_channels" in par and not bl.word_off(par["qt_channels"]),
             "channel_km2": _num(par, "qt_channel_km2", CHANNEL_KM2),
             "channel_buffer": _num(par, "qt_channel_buffer", CHANNEL_BUFFER),
             "line_buffer": _num(par, "qt_line_buffer", LINE_BUFFER),

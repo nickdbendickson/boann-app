@@ -135,9 +135,16 @@ class Tracker(object):
                       (DEFAULT_SAMPLEINT if DEFAULT_SAMPLEINT <= self.sim else
                        self.sim / FRAME_TARGET), 1e-6)
         self.thresholds = outputs.parse_list(par.get("arrival_depths"), DEFAULT_THRESHOLDS)
+        if not self.thresholds:
+            raise ValueError("arrival_depths {}: no depth in it".format(par.get("arrival_depths")))
+        # a depth under `reach` is under every threshold, in float32 and in float64
+        low = min((d for d in self.thresholds if d == d), default=math.inf)
+        low = min(low, float(np.finfo(np.float32).max))
+        self.reach = float(np.nextafter(np.float32(low), np.float32(-np.inf)))
         self.next_t = 0.0
         self.t_prev = None
-        self.over_prev = None
+        self.over_prev = None           # bool per threshold: over it at the last sample
+        self.box = None                 # (rows, cols) slices round every cell over_prev marks
         n = (len(self.thresholds), ny, nx)
         self.arr = np.full(n, np.nan)
         self.last_over = np.full(n, np.nan)
@@ -255,31 +262,71 @@ class Tracker(object):
     def due(self, t):
         return t >= self.next_t - 1e-9 * max(1.0, t)
 
-    def sample(self, t, h, u, v, faces=None):
+    def _frame_due(self, t):
+        return self.nc is not None and t >= self.next_frame - 1e-9 * max(1.0, t)
+
+    def needs(self, t):
+        """(velocities, faces): which of them sample() reads at time t. An engine need not work
+        out the others (None will do)."""
+        return bool(self.points) or self._frame_due(t), bool(self.lines)
+
+    def _over_box(self, h):
+        """(rows, cols) slices round every cell of h that may be at or over a threshold; None when
+        there is none."""
+        if not self.reach > 0.0:                # a threshold of 0 or less: dry cells are over it
+            return slice(0, self.ny), slice(0, self.nx)
+        return _box(h >= self.reach)
+
+    def _sample_maps(self, t, h):
+        """The threshold time maps. A cell under every threshold now and at the last sample keeps
+        its values, so only the box round the others is worked on."""
+        first = self.t_prev is None
+        span = 0.0 if first else t - self.t_prev
+        self.gap_max = max(self.gap_max, span)
+        if self.over_prev is None:
+            self.over_prev = np.zeros((len(self.thresholds), self.ny, self.nx), bool)
+        now = self._over_box(h)
+        b = _join(now, self.box)
+        self.box = now
+        if b is None:
+            return
+        hb = np.where(self.valid[b], np.asarray(h[b], np.float64), 0.0)
+        for i, d in enumerate(self.thresholds):
+            over = hb >= d
+            prev = self.over_prev[i][b]         # views: what is written below lands in the maps
+            arr, rec = self.arr[i][b], self.rec[i][b]
+            if not first:
+                self.dur[i][b] += span * 0.5 * (over.astype(np.float64) + prev)
+                rec[prev & ~over] = t
+            arr[over & np.isnan(arr)] = t
+            self.last_over[i][b][over] = t
+            rec[over] = np.nan
+            prev[...] = over
+
+    def sample(self, t, h, u=None, v=None, faces=None, z=None):
         """h: depth (m); u, v: velocity east / north (m/s), all (ny, nx) on this grid. faces:
         (qx, qy) unit discharges (m2/s) on the face grid's faces, qx (ny, nx + 1) positive
         east, qy (ny + 1, nx) positive south: the engine's own fluxes, which the flow lines
-        sum so their discharge is the water the engine moves."""
-        h = np.where(self.valid, np.asarray(h, np.float64), 0.0)
-        u = np.where(h > VEL_DEPTH, np.asarray(u, np.float64), 0.0)
-        v = np.where(h > VEL_DEPTH, np.asarray(v, np.float64), 0.0)
-        over = np.stack([h >= d for d in self.thresholds])
-        if self.t_prev is not None:
-            span = t - self.t_prev
-            self.gap_max = max(self.gap_max, span)
-            self.dur += span * 0.5 * (over.astype(np.float64) + self.over_prev)
-            fell = self.over_prev.astype(bool) & ~over
-            self.rec[fell] = t
-        rose = over & np.isnan(self.arr)
-        self.arr[rose] = t
-        self.last_over[over] = t
-        self.rec[over] = np.nan
-        self.over_prev = over.astype(np.float64)
+        sum so their discharge is the water the engine moves. z: the bed at this time where it
+        is no longer the run's first one (an in-terrain breach cuts it down); the water surface
+        of this sample stands on it (16.1.6: it stood on the uncut bed, too high by the cut).
+        u, v and faces may be None when needs(t) says they are not read; z is read with u and v.
+        Nothing handed over is kept or written to."""
+        h = np.asarray(h)
+        self._sample_maps(t, h)
         self.t_prev = t
         self.samples += 1
-        if self.nc is not None and t >= self.next_frame - 1e-9 * max(1.0, t):
+        frame = self._frame_due(t)
+        if frame or self.points:
+            if u is None or v is None:
+                raise ValueError("point gauges and NetCDF frames need the engine's velocities")
+            bed = self.z if z is None else np.asarray(z, np.float64)
+            h = np.where(self.valid, np.asarray(h, np.float64), 0.0)
+            u = np.where(h > VEL_DEPTH, np.asarray(u, np.float64), 0.0)
+            v = np.where(h > VEL_DEPTH, np.asarray(v, np.float64), 0.0)
+        if frame:
             self.nc.add(t, {"depth": np.where(self.valid, h, np.nan),
-                            "wse": np.where(self.valid & (h > outputs.DRY), self.z + h, np.nan),
+                            "wse": np.where(self.valid & (h > outputs.DRY), bed + h, np.nan),
                             "u": np.where(self.valid, u, np.nan),
                             "v": np.where(self.valid, v, np.nan)})
             self.next_frame = past(self.next_frame, self.ncint, t)
@@ -287,18 +334,17 @@ class Tracker(object):
             row = [t]
             for _name, r, c in self.points:
                 hh = h[r, c]
-                row += [hh, self.z[r, c] + hh if hh > outputs.DRY else np.nan, u[r, c], v[r, c],
+                row += [hh, bed[r, c] + hh if hh > outputs.DRY else np.nan, u[r, c], v[r, c],
                         math.hypot(u[r, c], v[r, c])]
             self.point_rows.append(row)
         if self.lines:
             if faces is None:
                 raise ValueError("flow lines need the engine's face discharges")
-            qx = np.asarray(faces[0], np.float64)
-            qy = np.asarray(faces[1], np.float64)
+            qx, qy = np.asarray(faces[0]), np.asarray(faces[1])
             row = [t]
             for _name, xr, xc, xs, yr, yc, ys in self.lines:
-                row.append((float(np.sum(xs * qx[xr, xc])) + float(np.sum(ys * qy[yr, yc])))
-                           * self.fdx)
+                row.append((float(np.sum(xs * qx[xr, xc].astype(np.float64)))
+                            + float(np.sum(ys * qy[yr, yc].astype(np.float64)))) * self.fdx)
             self.line_rows.append(row)
         self.next_t = past(self.next_t, self.dt, t)
 
@@ -315,7 +361,7 @@ class Tracker(object):
                                     np.float64),
               "frame_sums": np.asarray(self.nc.sums if self.nc is not None else [], np.uint32)}
         if self.over_prev is not None:
-            st["over_prev"] = self.over_prev
+            st["over_prev"] = self.over_prev.astype(np.float64)     # as before 16.1.8
         if self.point_rows:
             st["point_rows"] = np.asarray(self.point_rows, np.float64)
         if self.line_rows:
@@ -334,7 +380,8 @@ class Tracker(object):
         self.next_t = float(sc[0])
         self.t_prev = None if np.isnan(sc[1]) else float(sc[1])
         self.samples, self.gap_max = int(sc[2]), float(sc[3])
-        self.over_prev = st["over_prev"].copy() if "over_prev" in st else None
+        self.over_prev = st["over_prev"].astype(bool) if "over_prev" in st else None
+        self.box = None if self.over_prev is None else _box(self.over_prev.any(axis=0))
         self.point_rows = [list(r) for r in st["point_rows"]] if "point_rows" in st else []
         self.line_rows = [list(r) for r in st["line_rows"]] if "line_rows" in st else []
         self.since = float(sc[5])
@@ -454,6 +501,23 @@ class Tracker(object):
                 os.remove(p)
             except OSError:
                 pass
+
+
+def _box(mask):
+    """(rows, cols) slices round the True cells of a 2-D mask, None when it has none."""
+    r = np.flatnonzero(mask.any(axis=1))
+    if not r.size:
+        return None
+    rows = slice(int(r[0]), int(r[-1]) + 1)
+    c = np.flatnonzero(mask[rows].any(axis=0))
+    return rows, slice(int(c[0]), int(c[-1]) + 1)
+
+
+def _join(a, b):
+    """The box round two boxes (None: no cells)."""
+    if a is None or b is None:
+        return b if a is None else a
+    return tuple(slice(min(p.start, q.start), max(p.stop, q.stop)) for p, q in zip(a, b))
 
 
 def _write_csv(path, cols, rows):

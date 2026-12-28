@@ -19,7 +19,7 @@ It reads a `.par` deck (`.par`, `.dem.asc`, `.bci`, `.bdy`, optional `.n.asc`, `
 `.inittm`, `.maxtm`, `.mxe`, `-NNNN.wd`) plus `.mass`, `.discharge` and, only when a breach file is
 set, `.bed` and `.pool`.
 
-On a Mac with a Metal GPU it runs there. On Windows with an Intel Arc, ACC, FV1, FV2, DG2 and
+On a Mac with a Metal GPU it runs there. On Windows with an Intel Arc, ACC, FV1, FV2, `fv2h`, DG2 and
 sub-grid FV run on the Arc through OpenCL (Boann 14.19.0). Everything else runs on the CPU build of
 the same kernels (a C++ compiler, or a prebuilt library); another OpenCL GPU runs when asked for.
 `--backend` or `DAMSAFETY_MF_BACKEND=metal|opencl|cpu` forces one: `cpu` brings back the
@@ -31,7 +31,7 @@ numbers any solver computes in, on the CPU or a GPU:
 | Solver | CPU, `auto` | GPU, `auto` | `single` | `double` |
 |---|---|---|---|---|
 | `acc`, `accq`, `nit` | double | single | CPU, Metal, OpenCL | CPU, OpenCL |
-| `fv`, `fv2`, `dg2`, `fvq`, `subfv` | single | single | CPU, Metal, OpenCL | CPU, OpenCL |
+| `fv`, `fv2`, `fv2h`, `dg2`, `fvq`, `subfv` | single | single | CPU, Metal, OpenCL | CPU, OpenCL |
 
 Single is right for most flood maps. Double is for a small inflow or light rain on deep water, for a
 mass balance that must close, and for checking whether a result depends on rounding. It needs an OpenCL
@@ -55,13 +55,13 @@ compile. (Measured with other programs running: take them as a guide.)
 | `precision.py` | `--precision`: the words, and the double text of the finite-volume kernels, made from their float source. |
 | `fvdeck.py` | The FV family's deck (boundaries through `bc9.py`) and the terrain breach. |
 | `breach_trigger.py` | The breach file's optional level-and-duration start (`trigger_level_m`, `trigger_duration_s`), shared by every solver that cuts the notch. |
-| `engine_fv.py`, `engine_fv2.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
+| `engine_fv.py`, `engine_fv2.py`, `engine_fv2h.py`, `engine_dg2.py`, `engine_subfv.py`, `engine_nit.py` | The FV1/FV2/DG2, sub-grid FV and NIT drivers: the same deck and result files. |
 | `culvert.py`, `culvert_cases.py` | Culverts for the ACC, NIT, FV1, FV2 and DG2 engines: the culvert file reader, HDS-5 rating tables, the patches a culvert draws from and feeds, and the test decks (flat channel, closed box, valley with a road fill). See the culverts section below. |
 | `losses.py`, `losses_prep.py` | Rainfall losses for rain on the grid (SCS curve number, Green-Ampt) on ACC, NIT, FV1, FV2 and DG2, and `boann losses`, which writes their grids from land cover and soils. See the rainfall losses section below. |
 | `reservoir.py` | A level-pool reservoir with a breach as a boundary (`reservoirfile`): routes the pool through an overtopping, piping or erosion breach and puts the outflow on the grid as point inflows. See the reservoir section below. |
 | `hazard.py` | ARR 2019 hazard classes H1-H6 from a run's peak depth, speed and depth x speed (`<resroot>_hazard_arr.tif`, and the ensemble's hazard maps). |
 | `case_template.py` | `boann init`: a commented starting TOML case with the recommended settings (everyday = ACC on 4 m cells, final = FV1 on 4 m cells for a result you sign, screen = ACC on 10 m cells). |
-| `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. |
+| `tomldeck.py` | The TOML case file: tables `[domain]`, `[time]`, `[sources]`, `[output]`, `[solver]` (see its docstring), translated to a `.par` deck and run as one. In `[solver]`, `false` or `0` turns an on/off word off (Boann 16.1.6: `nitcrests = false` writes `nitcrests 0`; `nolimitslopes = 0` leaves the word out), and a whole number is written as typed (`subgrid = 4`). |
 | `deckwords.py` | The words of a `.par` deck: stops on a misspelt one, names the others a run did not use. See the deck words section below. |
 | `bc9.py` | The boundary loader (edges, points, series, gauges, breach notch), written fresh from the Boann 9 spec. |
 | `cases.py` | Synthetic valley decks for the tests and the speed test. |
@@ -81,7 +81,7 @@ the library open in the first uses that copy (16.1.4).
 **As a program of its own (Runner 3.62.0, Boann 1.0.0)** - no QGIS, only Python 3 and numpy:
 
 ```
-python3 boann.py run DECK.par [--solver acc|accq|fv|fv2|fvq|dg2|subfv|nit]
+python3 boann.py run DECK.par [--solver acc|accq|fv|fv2|fv2h|fvq|dg2|subfv|nit]
                               [--backend auto|metal|cpu|opencl]
                               [--precision auto|single|double]
                               [--no-limiter] [--progress] [--quiet] [--stats-json stats.json]
@@ -310,7 +310,7 @@ The quadtree engines (`accq`, `fvq`) and the sub-grid FV do not sample.
 |---|---|
 | `<resroot>_arrival_<d>m.tif`, `_duration_<d>m.tif`, `_recession_<d>m.tif` | For each depth d of `arrival_depths` (default 0.001 0.3 0.6 m): first time at or over d, time spent at or over d (trapezoid between samples), and the time it fell back under d for the last time (NODATA while still over at the end); hours. |
 | `<resroot>_results.nc` | With `nc`: depth, water surface, east and north velocity every `ncint` s (default `saveint`, else about 96 frames), plus the peak grids; CF-1.8. |
-| `<resroot>_points.csv` | `pointfile` (`name, x, y` per line): depth, water surface, u, v and speed at each point's cell. |
+| `<resroot>_points.csv` | `pointfile` (`name, x, y` per line): depth, water surface, u, v and speed at each point's cell. At a cell an in-terrain breach has cut, the water surface here and in the NetCDF frames stands on the bed as cut at that time (Boann 16.1.6; before, on the bed the run began with, so too high by the depth cut). |
 | `<resroot>_flowlines.csv` | `flowlines` (GeoJSON LineStrings with a `name`, or text lines `name x1 y1 x2 y2 ...`): discharge across each line, positive from its left to its right as drawn. The line is snapped to cell edges and sums the engine's own face fluxes, so it books the water the engine moves (on the test valley it matches the engine's section gauge within 0.2 %). NIT's lines follow its coarse cells. |
 
 Velocity is the cell's discharge over its depth (none under 1 cm); NIT's is the coarse cell's,
@@ -446,6 +446,13 @@ law eps = kd (tau - tau_c), tau from the opening's flow at critical depth (erosi
 mode has no headcut or slope failure, so its timing rests on kd, which varies by orders of
 magnitude between soils: sweep it with `boann ensemble --dist res_kd=...`. The full equations
 are in `reservoir.py`'s notes.
+
+The pool holds no water below the first level of its storage table (or the prism's `floor`), so
+start the table at the breach bottom or lower. Where the breach bottom, or a spillway rating, is
+below that level, the pool empties at the table's first level and then passes only its inflow
+(Boann 16.1.6; before, the flow laws went on at that head for ever, and a 450 000 m3 pool with a
+breach bottom 2 m below its table let out 9.1 million m3 in a day with the mass balance at 0 %).
+The run says so in its warnings and in `run.json`.
 
 `<resroot>.reservoir.csv` holds the routed pool every step (time, level, volume, inflow, breach
 and spillway flow, tailwater, breach invert and bottom width), written once the run has finished
@@ -965,7 +972,9 @@ The cover is fixed for the run: no break-up, jams or thermal growth. Run stats g
 **Depth-varying Manning n** (roughness.py; ACC, FV1, DG2). One curve everywhere,
 `ndepth Y1 N1 Y2 N2`, or a curve per land-cover class: `nclassfile` (a class grid on the DEM's grid)
 with `ndepthfile`, a text table of `CLASS Y1 N1 Y2 N2` lines (`#` comments and a header row
-allowed). n is N1 at or below depth Y1, N2 at or above Y2 and linear between; cells whose class is
+allowed; the header is the first row, when it does not begin with a number, and any other row
+that is not numbers stops the run: Boann 16.1.6, before which a first row with a slip in it, or
+after a byte-order mark, was dropped as a header and its class ran on the deck's n). n is N1 at or below depth Y1, N2 at or above Y2 and linear between; cells whose class is
 not in the table keep the deck's n. A kernel recomputes each cell's n from its depth at the start of
 every step (k_ndep, k_ndep_fv, k_ndep_dg2), so there is no lag. Under an ice cover the curve's n is
 composed with the cover as above. FV2, NIT, sub-grid FV and the quadtree solvers stop with a message.
@@ -1640,6 +1649,10 @@ DEM cells.
   shallow water a coarse cell holds behind face sills higher than its own low ground (David &
   Schmalz 2021: sub-grid cells of 10 m or more delay rain runoff); for rain-on-grid ACC or FV1 at
   5 m or finer stay the first choice.
+- **Rain** falls on a coarse cell's valid fine cells only (Boann 16.1.6). Before, a coarse cell
+  that is partly no-data, or partly past the grid's edge where the grid is not a multiple of
+  `subgrid`, took rain over its whole area: 19 % too much on a round 48-cell-wide watershed at
+  r 4, with the mass balance at 0 %. A grid of whole coarse cells is unchanged.
 - **Hidden barriers** (on; `nitcrests 0` turns it off): a road or levee crest a sub-cell path
   climbs over between two coarse cells is raised into the face sills when it stands 0.15 m or more
   above the lowest path (`nitcrestheight`).
@@ -1703,7 +1716,8 @@ DEM cells.
   and every other file are unchanged, and the downscaled map does not hold the run's volume.
   `boann downscale COARSE.asc FINE_DEM.asc OUT.asc [--coarse-dem DEM.asc] [--method ...]` does the
   same for any coarse result (a depth grid with its coarse DEM, or a water-surface grid) on any
-  fine DEM. Checked against FV1 at the fine cell (CSI at 0.1 ft): NIT Soukup ravine 16 m 0.577 ->
+  fine DEM. Fine ground past the coarse grid's edge stays dry (Boann 16.1.6; before, `bilinear`
+  and `costgrow` ran the edge cells' level over it as far as the fine DEM went). Checked against FV1 at the fine cell (CSI at 0.1 ft): NIT Soukup ravine 16 m 0.577 ->
   0.598, 32 m 0.378 -> 0.385; Absaraka 30 / 60 / 90 m 0.728 / 0.683 / 0.689 -> 0.732 / 0.691 /
   0.701 (`costgrow` 0.593 at Soukup 16 m, but lower than `.max` on Absaraka, which over-wets).
   Plain ACC on block-mean DEMs, blocky coarse depth -> `boann downscale`: Absaraka 30 m 0.531 ->
@@ -1770,6 +1784,33 @@ kind, closed-box mass, FREE / HFIX / HVAR / inflow / rain balance, breach cell d
   Apple GPU.
 - Shock-capturing finite-volume scheme for steep dam-break fronts.
 
+## FV2 in one stage (`--solver fv2h`, Boann 16.2.0)
+
+FV2 makes two sweeps of the grid a step (SSP-RK2). `fv2h` makes one: each cell's own state is taken half a
+step ahead with its limited slopes, the bed and the friction (MUSCL-Hancock), and one set of HLLC fluxes
+between those states makes the whole step. The reconstruction, the time step, the walls, the edges and the
+crest, bridge, structure and culvert rules are FV2's; the update is FV1's, one kernel's text (a test guards
+the copy). It takes FV2's decks and options and writes its files, and stops on what FV2 stops on (`visc`,
+`ndepth`). `fv2` itself is unchanged.
+
+- **Speed.** 1.38 times FV2 on the Intel Arc 140T (two dam-break floods of 5 hours on 10 m cells; FV1 is 1.9 times).
+- **Accuracy.** Two North Dakota dam breaks on 10 m cells against DG2 on 5 m: the flooded areas overlap by
+  0.955 and 0.969, FV2's by 0.954 and 0.969. On the same cells `fv2h` and FV2 overlap by 0.998 and 0.999.
+- **Where no half step is taken**, so that part of the step is first order in time: films under 0.01 mm, the
+  cells beside a crest, structure or bridge face (the slopes across one are no flow), and a cell that takes in
+  water from a point source or culvert, with its four neighbours. With a half step there the source cell stood
+  a third too deep, by the length of the step.
+- **Edges.** FREE edges and water levels (HFIX, HVAR) follow FV2's rules of 16.1.9: the outflow floor stops at the
+  wave speed, a cell under a level takes no FREE edge's slope, and water comes in through a level no faster than
+  its own waves. One rule is FV1's: a point inflow on a FREE edge whose ground falls outward shortens the step, so
+  it makes no water there.
+- **A sudden inflow on dry ground** (full rate from the first moment) peaks 4 to 9 % above FV2 in the source cell
+  and its neighbours, in the first few steps only. One that rises over some seconds does not.
+- **A small inflow into deep water** in single precision is rounded away less than by the other finite-volume
+  solvers (3 m3/s on a lake 70 m deep, 90 m cells: a tenth lost, FV2 98 %), but a smaller one still is.
+- The slopes are those of the step's start. Taken again from the half-time state the scheme is unstable above
+  a Courant number of 0.35.
+
 ## The shock-capturing FV scheme
 
 The full 2-D shallow-water equations in conserved form (`h`, `hu`, `hv`), first order in space,
@@ -1835,9 +1876,15 @@ forward Euler in time:
   long whatever the inflow. The peak in the source cell was then too high (22 m for 5.3 m on FV1 in
   `test_boann_first_step.py`'s case at `initial_tstep` 10), and the depth clip could make water: on
   FV2 and DG2 with any large sudden inflow, on FV1 and `fvq` less, and most where it then fell at
-  once. Where the source cell is on a FREE edge whose ground falls outward, FV1 and `fvq` count the
-  outflow speed too, also after the inflow stops (several times the steps on a steep edge); on FV2
-  and DG2 keep a point inflow a cell or more inside such an edge, or they can make water there.
+  once. Where the source cell is on a FREE edge whose ground falls outward, FV1, `fv2h` and `fvq` count the
+  outflow speed too, also after the inflow stops (several times the steps on a steep edge); FV2 needs
+  no such step from 16.1.9 where one side is open and the ground falls straight to it, as its outflow
+  floor there stops at the wave speed; in a corner between two open sides, or where the ground also
+  falls along the edge, it can still make some water at a large `initial_tstep` (the mass error shows
+  it): keep the inflow well inside, or `initial_tstep` at 0.5 s or less. On DG2 keep a point
+  inflow a cell or more inside such an edge, or it can make water there. A water level (HFIX / HVAR)
+  lets water in no faster than its own waves (FV1 and DG2 from 16.1.7, FV2 from 16.1.9, `fv2h`; see
+  the water-level edge below).
   Sub-grid FV
   takes the rule by volume, on the wet part of the cell, and for the largest inflow in the step
   (`mf_src_dt_sub`, `mf_series_max`); while its source cell is still dry it takes short steps from
@@ -1853,6 +1900,16 @@ forward Euler in time:
   surface fall alone it fed itself and backed a river up from the edge, 2.6-4.7 m over a 1.42 m
   normal depth). A river leaves at its normal depth on every edge and cell size
   (`test_boann_free_edge.py`). Closed edges are reflective walls.
+  A water-level edge (HFIX / HVAR) is a ghost cell at the level that takes the edge cell's
+  Riemann invariant. In FV1 and DG2 (16.1.7), FV2 (16.1.9) and `fv2h` water comes in through it no faster than the level's
+  own waves, which is critical flow at the level's depth: with the edge cell's speed alone a level
+  along the side of a slope that drains out of an open edge let in more at every step, without end
+  (a river held at its level along its side on a 0.2 % slope: 5.6 times its flow in FV1), and onto
+  dry flat ground it let in 1.35 (FV1) to 1.6 (DG2) times the critical flow at first. So a dry basin
+  now fills later than in 16.1.4 (a flat one behind a 1 m level is half full 12 to 25 % later), to
+  the same level, and the stage of a supercritical flood wave lets in too little water (16 to 38 %
+  short for a dam-break wave's stage, in FV2 12 to 55 %): give such a wave as a discharge
+  (`test_boann_water_level.py`).
 
 Same float32 care as the ACC scheme (bed relative to the lowest cell; host volumes in float64),
 same wet-window batching, same fixed-point atomic reductions.

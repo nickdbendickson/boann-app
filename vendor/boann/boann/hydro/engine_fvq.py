@@ -359,7 +359,7 @@ class Engine:
         a["tsk"][2 * self.nt:] = ltile.astype(np.uint32)   # each cell's tile
         self.ltile = ltile
         word = str(d.par.get("qt_dryskip", "1")).strip().lower()
-        on = (d.rain is None and be.tiles_wanted() and word not in ("0", "no", "false", "off"))
+        on = d.rain is None and be.tiles_wanted() and not bl.word_off(word)
         p.skip, p.nt = int(on), self.nt
         self.chunked = on                 # batches end at each redraw (p.skip off: tests only)
         self.skip_k = max(1, self.SKIP_D * (tile // int(m.size.max())))

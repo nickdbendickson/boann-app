@@ -7,7 +7,7 @@ DAMSAFETY_MF_PRECISION) sets the numbers a run computes in: single is 32-bit (fl
               CPU build     GPU (Metal, OpenCL)
   acc, accq   double        single
   nit         double        single
-  fv, fv2, dg2, fvq, subfv   single everywhere
+  fv, fv2, fv2h, dg2, fvq, subfv   single everywhere
 
 One kernel source per solver serves both. ACC, accq and NIT name their number type in the kernels
 (`real`, `nreal`). The finite-volume kernels are written in float; to_double() makes their double text from

@@ -17,6 +17,7 @@ from .version import BOANN_VERSION  # noqa: F401
 from .engine_acc9 import NAME, VERSION, EngineError, Cancelled, run_par  # noqa: F401
 from .engine_fv import NAME as FV_NAME, VERSION as FV_VERSION, run_par as run_par_fv  # noqa: F401
 from .engine_fv2 import NAME as FV2_NAME, VERSION as FV2_VERSION, run_par as run_par_fv2  # noqa: F401,E501
+from .engine_fv2h import NAME as FV2H_NAME, VERSION as FV2H_VERSION, run_par as run_par_fv2h  # noqa: F401,E501
 from .engine_dg2 import NAME as DG2_NAME, VERSION as DG2_VERSION, run_par as run_par_dg2  # noqa: F401,E501
 from .engine_nit import NAME as NIT_NAME, VERSION as NIT_VERSION, run_par as run_par_nit  # noqa: F401,E501
 from .engine_subfv import NAME as SUBFV_NAME, VERSION as SUBFV_VERSION, run_par as run_par_subfv  # noqa: F401,E501
@@ -28,6 +29,7 @@ __all__ = [
     "BOANN_VERSION", "NAME", "VERSION", "EngineError", "Cancelled", "run_par",
     "FV_NAME", "FV_VERSION", "run_par_fv",
     "FV2_NAME", "FV2_VERSION", "run_par_fv2",
+    "FV2H_NAME", "FV2H_VERSION", "run_par_fv2h",
     "DG2_NAME", "DG2_VERSION", "run_par_dg2",
     "NIT_NAME", "NIT_VERSION", "run_par_nit",
     "SUBFV_NAME", "SUBFV_VERSION", "run_par_subfv",
@@ -50,7 +52,7 @@ def available():
         from .opencl_backend import arc_available
         arc, name = arc_available()
         if arc:
-            return True, "{} through OpenCL (acc, fv, fv2, dg2, subfv; the CPU build for the rest)".format(name)
+            return True, "{} through OpenCL (acc, fv, fv2, fv2h, dg2, subfv; the CPU build for the rest)".format(name)
     if prebuilt_available():
         return True, "CPU build of the GPU kernels, shipped with the plugin (no Metal GPU: {})".format(why)
     if find_compiler():

@@ -29,7 +29,8 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.17.1"   # 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
+VERSION = "0.17.2"   # 0.17.2 (Boann 16.1.7): water comes in through a water-level edge no faster than the level's own wave speed (mf_ghost_level); it came in faster at every step where the water inside ran off fast.
+# was: VERSION = "0.17.1"   # 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
 # was: VERSION = "0.17.0"    # 0.17.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add), so rain on deep water is all kept; without rain nothing moves.
 # was: VERSION = "0.16.0"    # 0.16.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
 # was: VERSION = "0.15.2"    # 0.15.2 (Boann 14.16.4): wet-window fix: on a GPU a SIMD group reported its wet cells only when its first cell was wet, so in a flood a few cells wide the run window could stop growing and the water past it was lost. CPU-build results do not move.
@@ -47,6 +48,7 @@ WINDOW_MARGIN = BATCH_STEPS + 4
 # A 2-tile ring with a chunk of 8 runs more cells on a thin flood, so the shorter chunk is used.
 SKIP_CHUNK_FV = 8
 SKIP_CHUNK_FV2 = 4
+SKIP_CHUNK_FV2H = 8          # one stage: water moves one cell a step, as FV1
 SKIP_CHUNK_DG2 = 4
 
 EngineError = bl.EngineError
@@ -91,9 +93,11 @@ class Engine:
         # the three modal coefficients of each conserved variable packed (and their RK2 copy).
         self.is_dg2 = spec is be.DG2_SPEC
         is_fv2 = spec is be.FV2_SPEC
-        self.scheme = "dg2" if self.is_dg2 else ("fv2" if is_fv2 else "fv")
+        self.is_one = spec is be.FV2H_SPEC     # FV2 in one stage (solver fv2h)
+        self.scheme = ("dg2" if self.is_dg2 else "fv2" if is_fv2 else "fv2h" if self.is_one else "fv")
         lay = (be.dg2_buffer_layout if self.is_dg2 else
-               be.fv2_buffer_layout if is_fv2 else be.fv_buffer_layout)
+               be.fv2_buffer_layout if is_fv2 else
+               be.fv2h_buffer_layout if self.is_one else be.fv_buffer_layout)
         n_wl = len(mfe.wl_faces(d))
         # culverts (FV1, FV2, DG2): entries after the sources, the water-level faces, one header word
         self.culverts = list(getattr(d, "culverts", []) or [])
@@ -121,7 +125,7 @@ class Engine:
         bblock = np.concatenate([bblock, zblock]) if zblock.size else bblock
         n_cb = cpack[3].size if cpack is not None else 0
         # rainfall losses (losses.py): FV1, FV2 and DG2, as rain; n2 carries each cell's share
-        self.loss = (self.scheme in ("fv", "fv2", "dg2") and d.rain is not None
+        self.loss = (self.scheme in ("fv", "fv2", "fv2h", "dg2") and d.rain is not None
                      and getattr(d, "losses", None) is not None)
         kw = {"loss": True} if self.loss else {}
         if mfe.rains(d):
@@ -131,7 +135,7 @@ class Engine:
         # depth-varying n (roughness.py, Boann 14.6.0): five curve grids after n2's (k_ndep_*)
         self.dn = getattr(d, "depth_n", None)
         if self.dn is not None:
-            if self.scheme == "fv2":
+            if self.scheme in ("fv2", "fv2h"):
                 rough.refuse(d, "Boann FV2")
             kw["ndep"] = True
         if cpack is not None:
@@ -194,6 +198,18 @@ class Engine:
             okb = a["ok"]
             for c, bit in bbits + zbits:               # on the cell west / north of the face
                 okb[c] |= np.uint8(bit)
+        if self.is_one:
+            # MF_OK_NEAR: a cell that takes in water, and its neighbours, take no half step
+            okg = a["ok"].reshape(ny, nx)
+            fed = np.zeros((ny, nx), bool)
+            for r, c in [(s[0], s[1]) for s in d.src_cells] + list(zip(*self.c_rc)):
+                fed[r, c] = True
+            near = fed.copy()
+            near[1:] |= fed[:-1]
+            near[:-1] |= fed[1:]
+            near[:, 1:] |= fed[:, :-1]
+            near[:, :-1] |= fed[:, 1:]
+            okg[near & (okg != 0)] |= np.uint8(2)
         # first step's dt: the still-water wave speed of the deepest cell (velocities start at 0)
         hgrid = self.h2()
         h0max = float(hgrid.max()) if hgrid.size else 0.0
@@ -363,6 +379,7 @@ class Engine:
         st[S_RMIN] = st[S_CMIN] = 0xFFFFFFFF
         chunk = (SKIP_CHUNK_FV if self.scheme == "fv" else
                  SKIP_CHUNK_FV2 if self.scheme == "fv2" else
+                 SKIP_CHUNK_FV2H if self.is_one else
                  SKIP_CHUNK_DG2 if self.scheme == "dg2" else 0)
         self.b.run_batch(p, nsteps, chunk)
         out = {"t_local": _f(st, S_T), "dt": _f(st, S_LASTDT), "steps": int(st[S_STEPS]),
@@ -382,12 +399,13 @@ class Engine:
 
 
 def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", order=1,
-            limiter=None, precision=None):
+            limiter=None, precision=None, one_stage=False):
     """Run a .par file with the shock-capturing scheme. backend: 'auto', 'metal', 'opencl' or
     'cpu'. order 1 = first-order HLLC (FV1); order 2 = 2nd-order MUSCL + SSP-RK2 (FV2); order 3 = 2nd-order
     RKDG2 (discontinuous Galerkin). limiter (DG2 only): the local slope limiter; None reads the deck
     (on unless the .par has 'nolimitslopes'), True/False overrides it. precision: 'single' (the default
-    for these solvers) or 'double' (precision.py); None reads the deck."""
+    for these solvers) or 'double' (precision.py); None reads the deck. one_stage (order 2 only): FV2 with
+    one sweep a step (MUSCL-Hancock, solver fv2h) in place of SSP-RK2's two."""
     def say(msg):
         if log:
             log(msg)
@@ -399,7 +417,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         rough.refuse_visc(deck.par, "FV1" if int(order) < 2 else "FV2")
         mfe.refuse_padaptive(deck, "FV1" if int(order) < 2 else "FV2")
     spec = (be.DG2_SPEC if int(order) >= 3 else
-            be.FV2_SPEC if int(order) >= 2 else be.FV_SPEC)
+            (be.FV2H_SPEC if one_stage else be.FV2_SPEC) if int(order) >= 2 else be.FV_SPEC)
     lim = getattr(deck, "dg2_limiter", True) if limiter is None else bool(limiter)
     try:
         bk = be.make_backend(backend, spec=spec, log=say, prec=pr.wanted(precision, deck.par))
@@ -411,7 +429,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", orde
         say("Intel Arc not used ({}); the CPU build runs instead.".format(e))
     finally:
         bk.close()
-    return run_par(par_path, progress, cancel, log, "cpu", order, limiter, precision)
+    return run_par(par_path, progress, cancel, log, "cpu", order, limiter, precision, one_stage)
 
 
 def gauge_sections(gauges, ny, nx, dx, xll, yll):
@@ -499,7 +517,7 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         vin = vout = clip = vrain = 0.0
         qin = qout = 0.0
         lo = getattr(d, "losses", None)
-        if lo is not None and eng.scheme not in ("fv", "fv2", "dg2"):
+        if lo is not None and eng.scheme not in ("fv", "fv2", "fv2h", "dg2"):
             raise EngineError("losses run on FV1, FV2 and DG2 (and ACC, NIT), not on {}".format(
                 eng.scheme.upper()))
         loss_tot = {"rain_gross": 0.0, "loss": 0.0, "t_next": 0.0, "melt": 0.0, "runon": 0.0,
@@ -535,19 +553,24 @@ def _run(d, bk, progress, cancel, say, limiter=False):
             br.open_pool(root, eng)
 
         def track(tt):
-            h = h_out()
-            if eng.is_dg2:
-                hu, hv = a["Uhu"][0::3], a["Uhv"][0::3]
-            else:
-                hu, hv = a["hu"], a["hv"]
-            hu = np.asarray(hu, np.float64).reshape(ny, nx)
-            hv = np.asarray(hv, np.float64).reshape(ny, nx)
-            wet = h > tracker.VEL_DEPTH
-            hs = np.where(wet, h, 1.0)
-            # hv is positive toward increasing row (south); v is north
-            trk.sample(tt, h, np.where(wet, hu / hs, 0.0), np.where(wet, -hv / hs, 0.0),
-                       faces=(np.asarray(a["fxh"], np.float64).reshape(ny, nx + 1),
-                              np.asarray(a["fyh"], np.float64).reshape(ny + 1, nx)))
+            vel, faces = trk.needs(tt)
+            u = v = None
+            if vel:
+                h = h_out()
+                if eng.is_dg2:
+                    hu, hv = a["Uhu"][0::3], a["Uhv"][0::3]
+                else:
+                    hu, hv = a["hu"], a["hv"]
+                hu = np.asarray(hu, np.float64).reshape(ny, nx)
+                hv = np.asarray(hv, np.float64).reshape(ny, nx)
+                wet = h > tracker.VEL_DEPTH
+                hs = np.where(wet, h, 1.0)
+                # hv is positive toward increasing row (south); v is north
+                u, v = np.where(wet, hu / hs, 0.0), np.where(wet, -hv / hs, 0.0)
+            trk.sample(tt, eng.h2(), u, v,
+                       faces=(a["fxh"].reshape(ny, nx + 1), a["fyh"].reshape(ny + 1, nx))
+                       if faces else None,
+                       z=br.final_bed() if vel and br is not None else None)    # the notch as cut so far
 
         if trk is not None and not resumed:
             track(0.0)

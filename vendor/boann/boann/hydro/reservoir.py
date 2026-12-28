@@ -449,6 +449,15 @@ class Reservoir:
             raise ReservoirError("the reservoir needs a breach table")
         self.breach = Breach(b, self.crest)
         self.breach.resolve(self.storage, self.start_level)
+        # the pool is empty at its table's first level (route): said where the breach reaches lower
+        self.warnings = []
+        if self.breach.bottom < self.storage.z[0]:
+            self.warnings.append(
+                "the reservoir's breach bottom ({:g} m) is below the first level of its storage "
+                "table ({:g} m): the pool holds no water below that level, so it is empty there "
+                "and the breach then passes only the inflow. If the pool holds water lower down, "
+                "extend the table to the breach bottom".format(self.breach.bottom,
+                                                              float(self.storage.z[0])))
         inj = spec.get("inject")
         try:
             a = np.array(inj, np.float64)
@@ -512,18 +521,24 @@ class Reservoir:
         t = 0.0
         rows = []
 
-        def out(tt, vv):
+        def flows(tt, vv):
+            """(breach flow, spillway flow, level). An empty pool, at the table's first level,
+            lets out its inflow at most: its level stays there, so where the opening or the
+            spillway reaches below it their flow laws alone would go on passing water the pool
+            does not hold (16.1.6)."""
             lv = st.level(max(vv, vmin))
-            return self.q_breach(tt, lv) + self.q_spill(lv), lv
+            qb, qs = self.q_breach(tt, lv), self.q_spill(lv)
+            if vv <= vmin and qb + qs > 0.0:
+                f = min(self.q_in(tt) / (qb + qs), 1.0)
+                qb, qs = qb * f, qs * f
+            return qb, qs, lv
 
         def deriv(tt, vv):
-            o, _l = out(tt, vv)
-            return self.q_in(tt) - o
+            qb, qs, _l = flows(tt, vv)
+            return self.q_in(tt) - (qb + qs)
 
         def record(tt, vv):
-            lv = st.level(max(vv, vmin))
-            qb = self.q_breach(tt, lv)
-            qs = self.q_spill(lv)
+            qb, qs, lv = flows(tt, vv)
             tw = self.tailwater(qb + qs, tt)
             inv, bw = br.invert_width(tt, lv)
             rows.append((tt, lv, vv, self.q_in(tt), qb, qs, np.nan if tw is None else tw, inv,
@@ -548,8 +563,8 @@ class Reservoir:
             k4 = deriv(t + h, v + h * k3)
             v_new = max(v + h / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4), vmin)
             if br.mode == "erosion" and br.t0 is not None:
-                qb = self.q_breach(t, st.level(v))
-                br.erode(t, st.level(v), qb, h)
+                qb, _qs, lv = flows(t, v)
+                br.erode(t, lv, qb, h)
             v, t = v_new, t + h
             br.check_start(t, st.level(v))
             record(t, v)
@@ -823,7 +838,8 @@ def prepare(par_path, sim_time=None, log=None, tw_series=None, table_now=True):
                "reservoir_tailwater": "grid" if res.tail_grid else
                ("rating" if res.tail is not None else "free"),
                "reservoir_passes_max": res.passes, "reservoir_tol": res.tol,
-               "reservoir_notes": list(br.source), "reservoir_csv": csv_out,
+               "reservoir_notes": list(br.source), "reservoir_warnings": list(res.warnings),
+               "reservoir_csv": csv_out,
                "reservoir_deck": par_out}
     if table_now:
         write_table(csv_out, table)

@@ -266,6 +266,18 @@ inline float mf_minmod_e(float dl, float dh, bool hlo, bool hhi, bool ext) {
     return mf_minmod(dl, dh);
 }
 
+#define MF_WL_NONE (-1.0e30f)
+#define MF_WL_CUT (-1.0e29f)        // a slot above this holds a level
+
+// Is the edge face of slot j on `side` FREE, with no water level driving it? Params.free_mask marks a
+// whole side; a side can be FREE in one reach and under a water level in another, and a cell under a
+// level keeps slope 0 (given a FREE edge's slope its bed terms no longer matched the level's ghost,
+// and it blew up: hundreds of metres of water). j: the edge's slot in src (row r, ny + r, 2 ny + c,
+// 2 ny + nx + c).
+inline bool mf_open(device const float* src, uint side, uint j, constant Params& p) {
+    return (p.free_mask & side) != 0u && !(p.n_wl != 0u && src[mf_cells(p) + j] > MF_WL_CUT);
+}
+
 // minmod-limited slope of a cell-centred field across cell i, given its low and high neighbours in
 // one direction and whether each exists (a missing neighbour makes that one-sided difference 0, so
 // the slope collapses to 0 there — first order at a boundary or beside a NoData cell). The neighbour
@@ -400,8 +412,6 @@ inline F3 mf_hllc(float hL, float hnL, float htL, float hR, float hnR, float htR
 // src[cells + position] at the step start; a position that is not a water-level face holds
 // MF_WL_NONE. A deck without water levels has n_wl = 0, src has no slots past the cells, and none
 // of this runs.
-#define MF_WL_NONE (-1.0e30f)
-#define MF_WL_CUT (-1.0e29f)        // a slot above this holds a level
 #define S_QBIN 19      // uint, atomic: inflow through the water-level edges this step (MF_FIX m3/s)
 #define S_RAIN 20      // float: rainfall rate this step (m/s), added to every valid cell at each stage
 
@@ -457,6 +467,11 @@ inline float mf_free_un(float un, float und, float sgn) {
 // (u_out >= sqrt(g hi)) takes no condition from outside: the ghost copies the cell. A dry ghost,
 // or a ghost next to a dry cell, is at rest (the HLLC dry-bed solution then fills the cell).
 // At rest with the level equal to the surface the ghost equals the cell: a lake stays at rest.
+// Boann 16.1.9: water comes in no faster than the ghost's own wave speed, its speed along the edge
+// counted in: a body of water held at a level feeds critical flow at most. The ghost takes the cell's
+// velocity, so where the water ran off fast inside the grid (down to an open edge near by) each step's
+// inflow was faster than the last, without end: over 8000 m of water within 1 s from a level 1 m deep
+// along a 10 % slope. The price: the stage of a supercritical wave (HVAR) lets in critical flow only.
 inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, float sgn, float g) {
     Gh q;
     q.ut = ut;
@@ -472,7 +487,14 @@ inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, floa
         q.un = 0.0f;
         return q;
     }
-    q.un = sgn * (uo + 2.0f * (ci - sqrt(g * q.h)));
+    float cg = sqrt(g * q.h);
+    uo += 2.0f * (ci - cg);
+    if (uo < 0.0f && uo * uo + ut * ut > cg * cg) {
+        uo = fmax(uo, -cg);
+        float tm = sqrt(fmax(cg * cg - uo * uo, 0.0f));
+        q.ut = fmin(fmax(ut, -tm), tm);
+    }
+    q.un = sgn * uo;
     return q;
 }
 
@@ -1236,6 +1258,12 @@ kernel void k_save_fv2(MF_ARGS_FV2) {
 // the edge cell, which steepened the surface into it, which raised the floor, until the edge cell
 // held a few cm moving at 20 m/s and the momentum it carried out backed the river up behind it
 // (a 200 m channel at normal depth 1.42 m stood at 2.6 m at 2 m cells, 4.6 m at 1 m).
+// Boann 16.1.9: mf_edge_face holds it at the wave speed sqrt(g h). Faster water needs no help to
+// leave, and lifted to the normal-depth speed while it still speeds up (a dam break down a steep
+// slope) it carried out more momentum than came in, until the edge cell stood still and a false
+// spike stood behind it. An inflow into the edge cell of a steep slope is kept by the same cap: at the
+// uncapped speed the cell drained below 0 in one step and the depth clip made water. (Two open sides
+// at a corner cell can still drain it below 0 in a long step.)
 inline float mf_free_und(float etac, float etain, float hc, float n2c, float dx, float zc,
                          float zin) {
     float slope = fmin(etain - etac, zin - zc) / dx;
@@ -1266,7 +1294,7 @@ inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zin, 
         return fl;                    // a dry cell at a FREE or closed edge: nothing crosses
     } else if (fr) {
         float und = has_in ? mf_free_und(zi + hi, etain, hi, n2i, dx, zi, zin) : 0.0f;
-        un = mf_free_un(un, und, sgn);
+        un = mf_free_un(un, fmin(und, sqrt(g * hi)), sgn);
         gq.h = hi;
         gq.un = un;
         gq.ut = ut;
@@ -1318,10 +1346,10 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
                 // x-slopes of L and R, computed inline from their own x-neighbours
                 bool hlL = (c > 1u) && ok[l - 1u] != 0;          // L's left neighbour
                 Slp sL = mf_slopes(z, h, hu, hv, l, (c > 1u) ? l - 1u : l, rr, hlL, true,
-                                   c == 1u && (p.free_mask & MF_W) != 0u);
+                                   c == 1u && mf_open(src, MF_W, r, p));
                 bool hhR = (c + 1u < nx) && ok[rr + 1u] != 0;    // R's right neighbour
                 Slp sR = mf_slopes(z, h, hu, hv, rr, l, (c + 1u < nx) ? rr + 1u : rr, true, hhR,
-                                   c + 1u == nx && (p.free_mask & MF_E) != 0u);
+                                   c + 1u == nx && mf_open(src, MF_E, ny + r, p));
                 // reconstructed free surface at the shared face: L from its +x edge, R from its -x
                 float etaL = (z[l] + h[l]) + 0.5f * sL.e;
                 float etaR = (z[rr] + h[rr]) - 0.5f * sR.e;
@@ -1408,11 +1436,12 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
                 float lev = p.n_wl != 0u ? src[mf_cells(p) + (west ? r : ny + r)] : MF_WL_NONE;
                 uint jn = nx > 1u ? (west ? ii + 1u : ii - 1u) : ii;   // one step inward
                 bool fr = (p.free_mask & (west ? MF_W : MF_E)) != 0u;
+                bool open = fr && !(lev > MF_WL_CUT);    // no water level drives this face
                 // the edge cell's state at the edge (its slope is 0 but at a FREE edge, so
                 // elsewhere this is the cell's own state, bit for bit)
                 bool hin = nx > 1u && ok[jn] != 0;
-                Slp se = west ? mf_slopes(z, h, hu, hv, ii, ii, jn, false, hin, fr)
-                              : mf_slopes(z, h, hu, hv, ii, jn, ii, hin, false, fr);
+                Slp se = west ? mf_slopes(z, h, hu, hv, ii, ii, jn, false, hin, open)
+                              : mf_slopes(z, h, hu, hv, ii, jn, ii, hin, false, open);
                 float hs2 = west ? -0.5f : 0.5f;
                 float hi = h[ii] + hs2 * se.h;
                 fl = mf_edge_face(lev, fr, nx > 1u, z[jn] + h[jn], z[jn], z[ii], hi,
@@ -1437,10 +1466,10 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
                 // y-slopes of U and D, computed inline from their own y-neighbours (stride nx)
                 bool hlU = (r > 1u) && ok[u - nx] != 0;          // U's up neighbour
                 Slp sU = mf_slopes(z, h, hu, hv, u, (r > 1u) ? u - nx : u, d, hlU, true,
-                                   r == 1u && (p.free_mask & MF_N) != 0u);
+                                   r == 1u && mf_open(src, MF_N, 2u * ny + c, p));
                 bool hhD = (r + 1u < ny) && ok[d + nx] != 0;     // D's down neighbour
                 Slp sD = mf_slopes(z, h, hu, hv, d, u, (r + 1u < ny) ? d + nx : d, true, hhD,
-                                   r + 1u == ny && (p.free_mask & MF_S) != 0u);
+                                   r + 1u == ny && mf_open(src, MF_S, 2u * ny + nx + c, p));
                 float etaU = (z[u] + h[u]) + 0.5f * sU.e;
                 float etaD = (z[d] + h[d]) - 0.5f * sD.e;
                 float hUe = h[u] + 0.5f * sU.h;   // fv2_bed: reconstructed edge depths and bed
@@ -1519,9 +1548,10 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
                 float lev = p.n_wl != 0u ? src[mf_cells(p) + 2u * ny + (north ? c : nx + c)] : MF_WL_NONE;
                 uint jn = ny > 1u ? (north ? ii + nx : ii - nx) : ii;   // one step inward
                 bool fr = (p.free_mask & (north ? MF_N : MF_S)) != 0u;
+                bool open = fr && !(lev > MF_WL_CUT);    // no water level drives this face
                 bool hin = ny > 1u && ok[jn] != 0;
-                Slp se = north ? mf_slopes(z, h, hu, hv, ii, ii, jn, false, hin, fr)
-                               : mf_slopes(z, h, hu, hv, ii, jn, ii, hin, false, fr);
+                Slp se = north ? mf_slopes(z, h, hu, hv, ii, ii, jn, false, hin, open)
+                               : mf_slopes(z, h, hu, hv, ii, jn, ii, hin, false, open);
                 float hs2 = north ? -0.5f : 0.5f;
                 float hi = h[ii] + hs2 * se.h;
                 fl = mf_edge_face(lev, fr, ny > 1u, z[jn] + h[jn], z[jn], z[ii], hi,
@@ -1584,8 +1614,9 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     float hW = (c > 0u) ? mf_hstart(h, hs, r, c - 1u, nx, p) : h0c;
     float hE = (c + 1u < nx) ? mf_hstart(h, hs, r, c + 1u, nx, p) : h0c;
     // a FREE edge cell extends its inward slope outward (mf_minmod_e)
-    bool exx = (c == 0u && (p.free_mask & MF_W) != 0u) || (c + 1u == nx && (p.free_mask & MF_E) != 0u);
-    bool exy = (r == 0u && (p.free_mask & MF_N) != 0u) || (r + 1u == ny && (p.free_mask & MF_S) != 0u);
+    bool exx = (c == 0u && mf_open(src, MF_W, r, p)) || (c + 1u == nx && mf_open(src, MF_E, ny + r, p));
+    bool exy = (r == 0u && mf_open(src, MF_N, 2u * ny + c, p)) ||
+               (r + 1u == ny && mf_open(src, MF_S, 2u * ny + nx + c, p));
     float sxe_i = mf_sle_d(z, i, (c > 0u) ? i - 1u : i, (c + 1u < nx) ? i + 1u : i, h0c, hW, hE,
                            hlx, hhx, exx);
     bool hly = (r > 0u) && ok[i - nx] != 0;
@@ -1617,7 +1648,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     if (hhx) {                          // east neighbour i+1: its west edge bed
         bool h2 = (c + 2u < nx) && ok[i + 2u] != 0;
         float hEE = (c + 2u < nx) ? mf_hstart(h, hs, r, c + 2u, nx, p) : hE;
-        bool e2 = c + 2u == nx && (p.free_mask & MF_E) != 0u;
+        bool e2 = c + 2u == nx && mf_open(src, MF_E, ny + r, p);
         float se = mf_sle_d(z, i + 1u, i, (c + 2u < nx) ? i + 2u : i + 1u, hE, h0c, hEE, true, h2, e2);
         float sh = mf_slh_d(hE, h0c, hEE, true, h2, e2);
         zxR = fmax(zexR, ((z[i + 1u] + hE) - 0.5f * se) - (hE - 0.5f * sh));
@@ -1625,7 +1656,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     if (hlx) {                          // west neighbour i-1: its east edge bed
         bool h2 = (c > 1u) && ok[i - 2u] != 0;
         float hWW = (c > 1u) ? mf_hstart(h, hs, r, c - 2u, nx, p) : hW;
-        bool e2 = c == 1u && (p.free_mask & MF_W) != 0u;
+        bool e2 = c == 1u && mf_open(src, MF_W, r, p);
         float se = mf_sle_d(z, i - 1u, (c > 1u) ? i - 2u : i - 1u, i, hW, hWW, h0c, h2, true, e2);
         float sh = mf_slh_d(hW, hWW, h0c, h2, true, e2);
         zxL = fmax(((z[i - 1u] + hW) + 0.5f * se) - (hW + 0.5f * sh), zexL);
@@ -1633,7 +1664,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     if (hhy) {                          // south neighbour i+nx: its north edge bed
         bool h2 = (r + 2u < ny) && ok[i + 2u * nx] != 0;
         float hSS = (r + 2u < ny) ? mf_hstart(h, hs, r + 2u, c, nx, p) : hS;
-        bool e2 = r + 2u == ny && (p.free_mask & MF_S) != 0u;
+        bool e2 = r + 2u == ny && mf_open(src, MF_S, 2u * ny + nx + c, p);
         float se = mf_sle_d(z, i + nx, i, (r + 2u < ny) ? i + 2u * nx : i + nx, hS, h0c, hSS, true, h2, e2);
         float sh = mf_slh_d(hS, h0c, hSS, true, h2, e2);
         zyD = fmax(zeyD, ((z[i + nx] + hS) - 0.5f * se) - (hS - 0.5f * sh));
@@ -1641,7 +1672,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     if (hly) {                          // north neighbour i-nx: its south edge bed
         bool h2 = (r > 1u) && ok[i - 2u * nx] != 0;
         float hNN = (r > 1u) ? mf_hstart(h, hs, r - 2u, c, nx, p) : hN;
-        bool e2 = r == 1u && (p.free_mask & MF_N) != 0u;
+        bool e2 = r == 1u && mf_open(src, MF_N, 2u * ny + c, p);
         float se = mf_sle_d(z, i - nx, (r > 1u) ? i - 2u * nx : i - nx, i, hN, hNN, h0c, h2, true, e2);
         float sh = mf_slh_d(hN, hNN, h0c, h2, true, e2);
         zyU = fmax(((z[i - nx] + hN) + 0.5f * se) - (hN + 0.5f * sh), zeyU);
@@ -1880,6 +1911,639 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
                                       uint(cl / MF_FIX + 0.5f), memory_order_relaxed);
         }
     }
+}
+
+// -- the one-stage step (order 2 in one pass; solver fv2h) -------------------------------------
+//
+// MUSCL-Hancock (van Leer 1984; Toro 2001): instead of a second whole sweep, each cell's own state is
+// taken half a step ahead with its limited slopes, the bed and the friction, and one set of fluxes
+// between those half-time states makes the whole step. The slopes are those of U^n: taken again from
+// the half-time state the scheme is unstable above a Courant number of 0.35.
+//
+// Two passes over the grid, k_faces_fv2h and k_cont_fv2h. A face thread owns its cell's west and north
+// face, so it predicts three cells (mf_half); nothing is stored between. The bed terms go into the
+// normal momentum flux per side, as FV1's: fxhu / fyhv carry the - side's, hu0 / hv0 (an x and a y
+// face grid in this scheme's layout) the + side's. k_cont_fv2h then reads its own cell only.
+#define MF_HPRED 1.0e-5f          // m: a film this thin takes no half step
+
+struct H1 { float h, u, v; Slp x, y; };                // half-time state and the slopes of U^n
+struct E1 { float z, h, un, ut, se, sh, sn, st; };     // the same along one axis (normal, tangent)
+struct F1 { float h, mt, mL, mR; };                    // a face: mass, tangential, each side's normal
+
+// a cell as the slopes see it. on: it is in the grid and holds data
+struct C1 { float e, h, u, v; bool on; };
+
+inline C1 mf_cell(device const float* z, device const float* h, device const float* hu,
+                  device const float* hv, device const uchar* ok, uint i, bool in) {
+    C1 q;
+    q.on = in && ok[i] != 0;
+    q.e = 0.0f; q.h = 0.0f; q.u = 0.0f; q.v = 0.0f;
+    if (q.on) {
+        q.h = h[i];
+        q.e = z[i] + q.h;
+        q.u = mf_vel(hu[i], q.h);
+        q.v = mf_vel(hv[i], q.h);
+    }
+    return q;
+}
+
+// mf_slopes on loaded cells
+inline Slp mf_slopes1(C1 c, C1 lo, C1 hi, bool ext) {
+    Slp s;
+    s.e = mf_minmod_e(lo.on ? c.e - lo.e : 0.0f, hi.on ? hi.e - c.e : 0.0f, lo.on, hi.on, ext);
+    s.u = mf_minmod_e(lo.on ? c.u - lo.u : 0.0f, hi.on ? hi.u - c.u : 0.0f, lo.on, hi.on, ext);
+    s.v = mf_minmod_e(lo.on ? c.v - lo.v : 0.0f, hi.on ? hi.v - c.v : 0.0f, lo.on, hi.on, ext);
+    s.h = mf_minmod_e(lo.on ? c.h - lo.h : 0.0f, hi.on ? hi.h - c.h : 0.0f, lo.on, hi.on, ext);
+    if (ext) {
+        s.h = fmin(fmax(s.h, -2.0f * fmax(c.h, 0.0f)), 2.0f * fmax(c.h, 0.0f));
+    }
+    return s;
+}
+
+// cell q at (r, c) half a step ahead, from its west, east, north and south neighbours. plain: mf_plain
+inline H1 mf_half(C1 q, C1 w, C1 e, C1 n, C1 s, uint r, uint c, float n2c, bool plain, float dt,
+                  device const float* src, constant Params& p) {
+    bool exx = (c == 0u && mf_open(src, MF_W, r, p)) ||
+               (c + 1u == p.nx && mf_open(src, MF_E, p.ny + r, p));
+    bool exy = (r == 0u && mf_open(src, MF_N, 2u * p.ny + c, p)) ||
+               (r + 1u == p.ny && mf_open(src, MF_S, 2u * p.ny + p.nx + c, p));
+    float hc = q.h;
+    H1 o;
+    o.h = hc;
+    o.u = q.u;
+    o.v = q.v;
+    o.x = mf_slopes1(q, w, e, exx);
+    o.y = mf_slopes1(q, n, s, exy);
+    // no half step in a film, nor where mf_plain says so: the slopes across a crest are no flow
+    if (plain || !(hc > MF_HPRED)) {
+        return o;
+    }
+    float k = 0.5f * dt / p.dx, u = q.u, v = q.v;
+    float hh = hc - k * (u * o.x.h + hc * o.x.u + v * o.y.h + hc * o.y.v);
+    hh = fmin(fmax(hh, 0.5f * hc), 1.5f * hc);         // half a step neither empties nor doubles a cell
+    float uh = u - k * (u * o.x.u + v * o.y.u + p.g * o.x.e);
+    float vh = v - k * (u * o.x.v + v * o.y.v + p.g * o.y.e);
+    float spd = sqrt(uh * uh + vh * vh);
+    if (spd > 0.0f) {                                  // implicit Manning over the half step
+        float a = p.g * n2c * 0.5f * dt * spd / pow(hh, 4.0f / 3.0f);
+        float cf = 1.0f + 2.0f * a / (1.0f + sqrt(1.0f + 4.0f * a));
+        uh /= cf;
+        vh /= cf;
+    }
+    o.h = hh;
+    o.u = uh;
+    o.v = vh;
+    return o;
+}
+
+// true where a cell takes no half step: a crest, structure or bridge stands on one of its faces, or it or
+// a neighbour takes in water (ok bit 2, set by engine_fv.py at the point sources and culvert ends). The
+// half step knows nothing of an inflow, and stood the source cell a third too deep, by the step's length
+#define MF_OK_NEAR 2u
+inline bool mf_plain(device const uchar* ok, uint i, bool w, bool n, constant Params& p) {
+    if ((ok[i] & MF_OK_NEAR) != 0u) {
+        return true;
+    }
+    if (p.n_zface == 0u && p.n_bface == 0u) {
+        return false;
+    }
+    const uint bx = MF_OK_CX | MF_OK_BX, by = MF_OK_CY | MF_OK_BY;
+    return (ok[i] & (bx | by)) != 0u || (w && (ok[i - 1u] & bx) != 0u) || (n && (ok[i - p.nx] & by) != 0u);
+}
+
+inline E1 mf_along(H1 a, float zc, uint axis) {
+    E1 e;
+    bool x = axis == 0u;
+    e.z = zc;
+    e.h = a.h;
+    e.un = x ? a.u : a.v;
+    e.ut = x ? a.v : a.u;
+    e.se = x ? a.x.e : a.y.e;
+    e.sh = x ? a.x.h : a.y.h;
+    e.sn = x ? a.x.u : a.y.v;
+    e.st = x ? a.x.v : a.y.u;
+    return e;
+}
+
+// each side's normal momentum: the flux with the side's pressure at the face taken back out, and its
+// half of the centred bed term g h s_eta (k_cont_fv2's SxR, SxL and Scx)
+inline float mf_side(float mn, float hs, float h, float se, float sgn, float g) {
+    return mn - 0.5f * g * (hs * hs) + sgn * (0.5f * g * h * se);
+}
+
+// the face between cell l (a, the - side) and cell m (b); l2, m2: one cell further out on each side
+// where there is one, for the structures. qn, qt: hu, hv on an x face, hv, hu on a y face
+inline F1 mf_face_in(E1 a, E1 b, uint l, uint m, uint l2, uint m2, uint f, uint axis, uchar okL,
+                     device const float* z, device const float* h, device const float* qn,
+                     device const float* qt, device const uint* ser_off, device const float* ser_t,
+                     device const float* ser_q, float tm, constant Params& p) {
+    float g = p.g;
+    float etaL = (a.z + a.h) + 0.5f * a.se, etaR = (b.z + b.h) - 0.5f * b.se;
+    float hLe = a.h + 0.5f * a.sh, hRe = b.h - 0.5f * b.sh;
+    float zf = fmax(etaL - hLe, etaR - hRe);
+    float hLs = fmax(0.0f, etaL - zf), hRs = fmax(0.0f, etaR - zf);
+    bool wl = hLe > MF_HVEL, wr = hRe > MF_HVEL;
+    float nL = wl ? a.un + 0.5f * a.sn : 0.0f, tL = wl ? a.ut + 0.5f * a.st : 0.0f;
+    float nR = wr ? b.un - 0.5f * b.sn : 0.0f, tR = wr ? b.ut - 0.5f * b.st : 0.0f;
+    float bL = 0.0f, bR = 0.0f;
+    F3 fl;
+    if (p.n_zface == 0u && p.n_bface == 0u) {
+        fl = mf_hllc(hLs, nL, tL, hRs, nR, tR, g);
+    } else {                                           // k_faces_fv2's crest, structure and bridge rules
+        float pL = 0.0f, pR = 0.0f;
+        uint zo = mf_zfind(ser_q, okL, f, axis, p);
+        float zc = zo != 0xFFFFFFFFu ? ser_q[zo + 2u] : MF_NOCREST;
+        float zb = fmax(a.z, b.z);
+        bool crest = zc > zb;
+        bool sface = zo != 0xFFFFFFFFu && ser_q[zo + 3u] > 0.5f;
+        float zs = fmax(zc, zb);
+        if (crest || sface) {
+            SRM sc = mf_crest(a.z, a.h, b.z, b.h, zs, g);
+            hLs = sc.sL; hRs = sc.sR;
+            nL = a.un; tL = a.ut;
+            nR = b.un; tR = b.ut;
+        }
+        fl = mf_hllc(hLs, nL, tL, hRs, nR, tR, g);
+        if (sface) {
+            BF s = mf_structure(ser_q, zo, zs, hLs, hRs, 0.0f, 0.0f, a.h, b.h, tL, tR,
+                                z[l2] + h[l2], z[m2] + h[m2], mf_vel(qn[l2], h[l2]),
+                                mf_vel(qn[m2], h[m2]), mf_vel(qt[l2], h[l2]), mf_vel(qt[m2], h[m2]),
+                                h[l2], h[m2], g, tm, ser_off, ser_t, p);
+            fl.h = s.h; fl.mn = s.mn; fl.mt = s.mt; bL = s.bL; bR = s.bR;
+        } else if (crest) {
+            float q0 = fl.h;
+            fl = mf_crest_cap(fl, a.z + a.h, b.z + b.h, zc, ser_q[zo + 3u]);
+            if (ser_q[zo + 3u] < 0.0f) {
+                float pu = mf_crest_push(q0, fl.h, a.z + a.h, b.z + b.h, zc, ser_q[zo + 3u], g);
+                if (fl.h > 0.0f) { bL += pu; pL = pu; } else { bR += pu; pR = pu; }
+            }
+        }
+        if (p.n_bface != 0u && (okL & (axis == 0u ? MF_OK_BX : MF_OK_BY)) != 0u) {
+            uint bo = mf_bface(ser_q, f, axis, p);
+            if (bo != MF_NOFACE) {
+                BF s = mf_bridge_cap(ser_q, bo, a.z + a.h, b.z + b.h, crest ? zc : zb, hLs, hRs,
+                                     tL, tR, g, fl, bL, bR, a.h, b.h, nL, nR);
+                if (s.h != fl.h) { s.bL -= pL; s.bR -= pR; }
+                fl.h = s.h; fl.mn = s.mn; fl.mt = s.mt; bL = s.bL; bR = s.bR;
+            }
+        }
+    }
+    F1 o;
+    o.h = fl.h;
+    o.mt = fl.mt;
+    o.mL = mf_side(fl.mn + bL, hLs, a.h, a.se, 1.0f, g);
+    o.mR = mf_side(fl.mn + bR, hRs, b.h, b.se, -1.0f, g);
+    return o;
+}
+
+// a wall on the + side (sgn 1) or - side (-1) of cell e, against NoData. The cell's slope towards it is 0
+inline F1 mf_face_wall(E1 e, float sgn, float g) {
+    F3 fl = sgn > 0.0f ? mf_hllc(e.h, e.un, e.ut, e.h, -e.un, e.ut, g)
+                       : mf_hllc(e.h, -e.un, e.ut, e.h, e.un, e.ut, g);
+    F1 o;
+    o.h = fl.h;
+    o.mt = fl.mt;
+    o.mL = o.mR = mf_side(fl.mn, e.h, e.h, e.se, sgn, g);
+    return o;
+}
+
+// a face on the grid's edge; e its cell, whose slope is 0 there but at a FREE edge. The slope is that of
+// U^n, so on a depth the half step lowered it can reach below 0: cut there. The outflow floor of a FREE
+// edge (mf_free_und) is held at the wave speed: faster water needs no help to leave, and lifted to the
+// normal-depth speed while it still speeds up it carried out more momentum than came in, until the edge
+// cell stood still and a false spike stood behind it (3 m of water down a slope of 0.4: 10.7 m)
+inline F1 mf_face_out(E1 e, float lev, bool fr, bool has_in, float etain, float zin, float n2i,
+                      float sgn, constant Params& p, thread float* qout, thread float* qin) {
+    float hi = fmax(e.h + sgn * 0.5f * e.sh, 0.0f);
+    bool w = hi > MF_HVEL;
+    float un = w ? e.un + sgn * 0.5f * e.sn : 0.0f;
+    if (w && fr && has_in && !(lev > MF_WL_CUT)) {
+        float und = mf_free_und(e.z + hi, etain, hi, n2i, p.dx, e.z, zin);
+        un = mf_free_un(un, fmin(und, sqrt(p.g * hi)), sgn);
+    }
+    // the floor is in un by now: has_in false adds none
+    F3 fl = mf_edge_face(lev, fr, false, etain, zin, e.z, hi, un, w ? e.ut + sgn * 0.5f * e.st : 0.0f,
+                         n2i, sgn, p.dx, p.g, qout, qin);
+    F1 o;
+    o.h = fl.h;
+    o.mt = fl.mt;
+    o.mL = o.mR = mf_side(fl.mn, hi, e.h, e.se, sgn, p.g);
+    return o;
+}
+
+// The largest bed fall (m) into cell e from its inward neighbour across the grid's FREE edges, 0 where
+// it has none: water leaves such a cell at the floor speed (mf_free_und), which on steep ground is
+// several times its wave speed. A source there whose step did not count it filled the cell in one
+// step and drained it below 0 in the next, over and over, and the depth clip made water: up to as
+// much as went in.
+inline float mf_src_fall(device const float* z, uint e, constant Params& p) {
+    uint r = e / p.nx, c = e % p.nx;
+    float f = 0.0f;
+    if (p.nx > 1u) {
+        if (c == 0u && (p.free_mask & MF_W) != 0u) f = fmax(f, z[e + 1u] - z[e]);
+        if (c == p.nx - 1u && (p.free_mask & MF_E) != 0u) f = fmax(f, z[e - 1u] - z[e]);
+    }
+    if (p.ny > 1u) {
+        if (r == 0u && (p.free_mask & MF_N) != 0u) f = fmax(f, z[e + p.nx] - z[e]);
+        if (r == p.ny - 1u && (p.free_mask & MF_S) != 0u) f = fmax(f, z[e - p.nx] - z[e]);
+    }
+    return f;
+}
+
+// one thread: FV1's k_begin_fv, but the step that a point source cuts short (mf_src_dt) is cut to half
+// the Courant number: with one stage the cell takes the whole step's inflow before any of it leaves,
+// and a sudden inflow on dry ground stood 20 % too deep in its first steps (FV2: two stages)
+kernel void k_begin_fv2h(MF_ARGS_FV2) {
+    device float* sf = (device float*)st;
+    float t = sf[S_T];
+    float rem = p.t_end - t;
+    if (!(rem > MF_TEPS)) {
+        sf[S_DT] = 0.0f;
+        return;
+    }
+    float wm = as_type<float>(st[S_WMAX]);
+    // water levels at the step start, written where k_faces reads them
+    for (uint j = 0; j < p.n_wl; ++j) {
+        uint k = p.n_src + j;
+        float lev = mf_series(s_series[k], p.t0 + t, ser_off, ser_t, ser_q, cursor);
+        src[mf_cells(p) + s_cell[k]] = lev;
+        uint e = mf_wl_cell(s_cell[k], p);
+        // the ghost's own wave speed counts in the CFL (spec ghost, see mf_ghost_level)
+        float he = h[e];
+        bool xn = mf_wl_xnormal(s_cell[k], p);
+        float ue = mf_vel(hu[e], he);
+        float ve = mf_vel(hv[e], he);
+        Gh gq = mf_ghost_level(lev, z[e], he, xn ? ue : ve, xn ? ve : ue,
+                               mf_wl_sgn(s_cell[k], p), p.g);
+        wm = fmax(wm, sqrt(gq.un * gq.un + gq.ut * gq.ut) + sqrt(p.g * gq.h));
+    }
+    float cfl = fmin(p.alpha, MF_CFL_CAP);
+    float dt = p.dt0;
+    if (wm > 1.0e-6f) {
+        dt = fmin(dt, cfl * p.dx / wm);
+    }
+    st[S_WNEXT] = 0u;
+    st[S_QOUT] = 0u;
+    st[S_QOUT2] = 0u;
+    st[S_QBIN] = 0u;
+    st[S_QBIN2] = 0u;
+    float tm = p.t0 + t;
+    if (p.n_culv != 0u) {
+        mf_culvert_clear(src, s_cell, ser_q, p);   // before the point sources, which a cell may share
+    }
+    for (uint i = 0; i < p.n_src; ++i) {
+        src[s_cell[i]] = 0.0f;
+    }
+    float qin = 0.0f;
+    for (uint i = 0; i < p.n_src; ++i) {
+        float q = mf_series(s_series[i], tm, ser_off, ser_t, ser_q, cursor);
+        src[s_cell[i]] += q;
+        qin += q;
+    }
+    // the inflow's own wave speed counts in the CFL (mf_src_dt); sources sharing a cell are summed
+    // by now
+    for (uint i = 0; i < p.n_src; ++i) {
+        uint e = s_cell[i];
+        float he = h[e];
+        float un = fmax(fabs(mf_vel(hu[e], he)), fabs(mf_vel(hv[e], he)));
+        if (src[e] > 0.0f) {
+            dt = mf_src_dt(dt, src[e], he, un, 0.5f * cfl, p.dx, p.g);
+        }
+        // on a steep FREE edge the outflow speed counts too: at the most depth the step can reach,
+        // and at the depth already there, which an inflow that falls or stops leaves behind. Without
+        // friction there is no such speed (its floor of n^2 would stop the run)
+        float fall = mf_src_fall(z, e, p);
+        if (fall > 0.0f && n2[e] > 1.0e-8f) {
+            if (src[e] > 0.0f) {
+                float hr = he + src[e] * dt / (p.dx * p.dx);
+                un = fmax(un, mf_free_und(0.0f, fall, hr, n2[e], p.dx, 0.0f, fall));
+                dt = mf_src_dt(dt, src[e], he, un, 0.5f * cfl, p.dx, p.g);
+            }
+            float uo = mf_free_und(0.0f, fall, he, n2[e], p.dx, 0.0f, fall);
+            if (uo > 0.0f) {
+                dt = fmin(dt, cfl * p.dx / uo);
+            }
+        }
+    }
+    if (p.clip_end != 0u && dt >= rem) {
+        dt = rem;
+    }
+    sf[S_DT] = dt;
+    sf[S_QIN] = qin;
+    sf[S_VIN] += qin * dt;
+    // the culverts are planned by k_culv_rate (one thread each, parallel) and booked by
+    // k_culv_apply, dispatched after this kernel when p.n_culv != 0 (backends._fv_plan, the CPU
+    // mf_run_batch): both read the dt and the cleared patch src this kernel just set.
+    // rainfall (FV1 only): one rate (m/s) over the whole grid, sampled at the step start like the
+    // other series; k_cont_fv adds rate * dt of depth to every valid cell, wet or dry.
+    float rr = 0.0f;
+    if (p.rain != 0u) {
+        rr = fmax(mf_series(p.n_series, tm, ser_off, ser_t, ser_q, cursor), 0.0f);
+    }
+    sf[S_RAIN] = rr;
+    sf[S_RAIND] += rr * dt;
+}
+
+kernel void k_faces_fv2h(MF_ARGS_FV2) {
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (dt <= 0.0f) {
+        return;
+    }
+    uint nx = p.nx, ny = p.ny;
+    uint r = p.r0 + gid.y, c = p.c0 + gid.x;
+    float outflow = 0.0f, wlin = 0.0f;
+    bool xon = mf_face_x(st, ton, gid.x, gid.y, p);
+    bool yon = mf_face_y(st, ton, gid.x, gid.y, p);
+    float tm = p.t0 + sf[S_T];
+    uint i = r * nx + c;                       // the thread's cell, the + side of both its faces
+    bool gr = r < ny, gc = c < nx;
+    C1 qC = mf_cell(z, h, hu, hv, ok, i, gr && gc);
+    C1 qW = mf_cell(z, h, hu, hv, ok, i - 1u, gr && c > 0u);
+    C1 qN = mf_cell(z, h, hu, hv, ok, i - nx, gc && r > 0u);
+    bool inC = qC.on, inW = xon && qW.on, inN = yon && qN.on;
+    // between two dry cells nothing passes and the bed terms are 0 (MF_TILE's rule 1)
+    bool xgo = xon && (c == 0u || c == nx || qC.h > 0.0f || (inW && qW.h > 0.0f));
+    bool ygo = yon && (r == 0u || r == ny || qC.h > 0.0f || (inN && qN.h > 0.0f));
+    H1 C;
+    if (inC && (xgo || ygo)) {
+        C1 qE = mf_cell(z, h, hu, hv, ok, i + 1u, c + 1u < nx);
+        C1 qS = mf_cell(z, h, hu, hv, ok, i + nx, r + 1u < ny);
+        C = mf_half(qC, qW, qE, qN, qS, r, c, n2[i], mf_plain(ok, i, qW.on, qN.on, p), dt, src, p);
+    }
+    F1 o;
+    if (xon) {
+        uint f = r * (nx + 1u) + c;
+        o.h = 0.0f; o.mt = 0.0f; o.mL = 0.0f; o.mR = 0.0f;
+        if (xgo) {
+            E1 a, b;
+            if (inW) {
+                uint l = i - 1u;
+                C1 q2 = mf_cell(z, h, hu, hv, ok, l - 1u, c > 1u);
+                C1 qn = mf_cell(z, h, hu, hv, ok, l - nx, r > 0u);
+                C1 qs = mf_cell(z, h, hu, hv, ok, l + nx, r + 1u < ny);
+                a = mf_along(mf_half(qW, q2, qC, qn, qs, r, c - 1u, n2[l],
+                                     mf_plain(ok, l, q2.on, qn.on, p), dt, src, p), z[l], 0u);
+            }
+            if (inC) b = mf_along(C, z[i], 0u);
+            if (c > 0u && c < nx) {
+                if (inW && inC) {
+                    uint l2 = (c >= 2u && ok[i - 2u] != 0) ? i - 2u : i - 1u;
+                    uint m2 = (c + 1u < nx && ok[i + 1u] != 0) ? i + 1u : i;
+                    o = mf_face_in(a, b, i - 1u, i, l2, m2, f, 0u, ok[i - 1u], z, h, hu, hv, ser_off,
+                                   ser_t, ser_q, tm, p);
+                } else if (inW && a.h > MF_HVEL) {
+                    o = mf_face_wall(a, 1.0f, p.g);
+                } else if (inC && b.h > MF_HVEL) {
+                    o = mf_face_wall(b, -1.0f, p.g);
+                }
+            } else if (c == 0u ? inC : inW) {
+                bool west = c == 0u;
+                uint ii = west ? i : i - 1u;
+                uint jn = nx > 1u ? (west ? ii + 1u : ii - 1u) : ii;
+                float lev = p.n_wl != 0u ? src[mf_cells(p) + (west ? r : ny + r)] : MF_WL_NONE;
+                o = mf_face_out(west ? b : a, lev, (p.free_mask & (west ? MF_W : MF_E)) != 0u, nx > 1u,
+                                z[jn] + h[jn], z[jn], n2[ii], west ? -1.0f : 1.0f, p, &outflow, &wlin);
+            }
+        }
+        fxh[f] = o.h;
+        fxhu[f] = o.mL;
+        fxhv[f] = o.mt;
+        hu0[f] = o.mR;
+    }
+    if (yon) {
+        o.h = 0.0f; o.mt = 0.0f; o.mL = 0.0f; o.mR = 0.0f;
+        if (ygo) {
+            E1 a, b;
+            if (inN) {
+                uint l = i - nx;
+                C1 q2 = mf_cell(z, h, hu, hv, ok, l - nx, r > 1u);
+                C1 qw = mf_cell(z, h, hu, hv, ok, l - 1u, c > 0u);
+                C1 qe = mf_cell(z, h, hu, hv, ok, l + 1u, c + 1u < nx);
+                a = mf_along(mf_half(qN, qw, qe, q2, qC, r - 1u, c, n2[l],
+                                     mf_plain(ok, l, qw.on, q2.on, p), dt, src, p), z[l], 1u);
+            }
+            if (inC) b = mf_along(C, z[i], 1u);
+            if (r > 0u && r < ny) {
+                if (inN && inC) {
+                    uint l2 = (r >= 2u && ok[i - 2u * nx] != 0) ? i - 2u * nx : i - nx;
+                    uint m2 = (r + 1u < ny && ok[i + nx] != 0) ? i + nx : i;
+                    o = mf_face_in(a, b, i - nx, i, l2, m2, i, 1u, ok[i - nx], z, h, hv, hu, ser_off,
+                                   ser_t, ser_q, tm, p);
+                } else if (inN && a.h > MF_HVEL) {
+                    o = mf_face_wall(a, 1.0f, p.g);
+                } else if (inC && b.h > MF_HVEL) {
+                    o = mf_face_wall(b, -1.0f, p.g);
+                }
+            } else if (r == 0u ? inC : inN) {
+                bool north = r == 0u;
+                uint ii = north ? i : i - nx;
+                uint jn = ny > 1u ? (north ? ii + nx : ii - nx) : ii;
+                float lev = p.n_wl != 0u ? src[mf_cells(p) + 2u * ny + (north ? c : nx + c)] : MF_WL_NONE;
+                o = mf_face_out(north ? b : a, lev, (p.free_mask & (north ? MF_N : MF_S)) != 0u, ny > 1u,
+                                z[jn] + h[jn], z[jn], n2[ii], north ? -1.0f : 1.0f, p, &outflow, &wlin);
+            }
+        }
+        fyh[i] = o.h;
+        fyhv[i] = o.mL;
+        fyhu[i] = o.mt;
+        hv0[i] = o.mR;
+    }
+    float tot = simd_sum(outflow);
+    if (simd_is_first() && tot != 0.0f) {
+        mf_book(st, S_QOUT, S_QOUT2, tot * p.dx, p.rain != 0u);
+    }
+    if (p.n_wl != 0u) {
+        float tin = simd_sum(wlin);
+        if (simd_is_first() && tin != 0.0f) {
+            mf_book(st, S_QBIN, S_QBIN2, tin * p.dx, p.rain != 0u);
+        }
+    }
+}
+
+// every cell of the window: FV1's update (k_cont_fv) on those fluxes
+kernel void k_cont_fv2h(MF_ARGS_FV2) {
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (dt <= 0.0f) {
+        return;
+    }
+    uint nx = p.nx;
+    uint ny = p.ny;
+    uint r = p.r0 + gid.y;
+    uint c = p.c0 + gid.x;
+    // a skipped cell is far from water: it stays exactly dry (depth 0, nothing clipped, no
+    // maximum) and takes part in the SIMD-group reductions below with those zeros (see MF_TILE)
+    float hn = 0.0f;
+    float clip = 0.0f;
+    float wcell = 0.0f;
+    if (mf_on(st, ton, gid.x, gid.y, p)) {
+    uint i = r * nx + c;
+    uint fx = r * (nx + 1u) + c;      // left x-face of the cell; right is fx+1
+    float dx = p.dx;
+    float g = p.g;
+
+    float h0 = h[i];
+    // the bed source is already in the normal momentum fluxes, per side (k_faces_fv2h, mf_side): the
+    // cell is the - side of its right / south face (fxhu, fyhv) and the + side of its left / north
+    // face (hu0, hv0)
+    float invdx = dt / dx;
+    float dh  = -invdx * ((fxh[fx + 1u] - fxh[fx]) + (fyh[i + nx] - fyh[i]));
+    float dhu = -invdx * ((fxhu[fx + 1u] - hu0[fx]) + (fyhu[i + nx] - fyhu[i]));
+    float dhv = -invdx * ((fxhv[fx + 1u] - fxhv[fx]) + (fyhv[i + nx] - hv0[i]));
+
+    if (p.rain != 0u) {
+        // the rain, with losses (losses.py) the cell's share of it, n2[nx*ny + i]; the plain
+        // expression below is kept as it was so a run without rain is computed exactly as before
+        float rd = sf[S_RAIN] * dt;
+        rd = p.rain == 2u ? rd * n2[p.nx * p.ny + i] : rd;
+        hn = mf_add(vmax + 2u * mf_cells(p) + i, h0, dh + src[i] * dt / (dx * dx) + rd);
+    } else {
+        hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
+    }
+    float hun = hu[i] + dhu;
+    float hvn = hv[i] + dhv;
+    if (p.n_culv != 0u && src[i] < 0.0f && hn > 0.0f) {
+        // a culvert inlet cell: the water drawn takes its share of the cell's momentum
+        float hpre = hn - src[i] * dt / (dx * dx);
+        float f = hn / hpre;
+        hun *= f;
+        hvn *= f;
+    }
+
+    if (hn <= 0.0f) {
+        clip = -hn * dx * dx;
+        if (p.rain != 0u) {
+            vmax[2u * mf_cells(p) + i] = 0.0f;     // an empty cell has nothing left over
+        }
+        hn = 0.0f;
+        hun = 0.0f;
+        hvn = 0.0f;
+    } else {
+        // implicit Manning friction on the updated momentum (Boann 8.9.0): q solves
+        // q = q* - dt g n^2 |q| q / h^(7/3) exactly, i.e. q = q* / cf with cf = (1 + sqrt(1 + 4a)) / 2,
+        // a = g n^2 dt |u*| / h^(4/3). The old semi-implicit cf = 1 + a took the friction speed from
+        // the predicted momentum q*, which over-damps whenever a is not small (thin films, long
+        // steps): at steady state the friction came out 1 / (1 - a u / u*) times too strong.
+        // Unconditionally stable as before. The momentum is kept down to a desingularisation floor
+        // so the wet/dry front is not stalled
+        float un = mf_vel(hun, hn);
+        float vn = mf_vel(hvn, hn);
+        float spd = sqrt(un * un + vn * vn);
+        if (spd > 0.0f && hn > MF_HVEL) {
+            float a = g * n2[i] * dt * spd / pow(hn, 4.0f / 3.0f);
+            float cf = 1.0f + 2.0f * a / (1.0f + sqrt(1.0f + 4.0f * a));   // = (1 + sqrt(1 + 4a)) / 2, no cancellation near 1
+            hun /= cf;
+            hvn /= cf;
+        }
+        if (p.n_bface != 0u && hn > MF_HVEL) {
+            // pier drag of the cell's bridge faces (mf_bdrag), each component solved exactly as
+            // the friction above: q = q* / ((1 + sqrt(1 + 4a)) / 2), a = dt k |u*|
+            float e = z[i] + hn;
+            float kx = 0.0f, ky = 0.0f;
+            if (c + 1u < nx && (ok[i] & MF_OK_BX) != 0u)
+                kx += mf_bdrag(ser_q, fx + 1u, 0u, z[i], z[i + 1u], e, p);
+            if (c > 0u && (ok[i - 1u] & MF_OK_BX) != 0u)
+                kx += mf_bdrag(ser_q, fx, 0u, z[i - 1u], z[i], e, p);
+            if (r + 1u < ny && (ok[i] & MF_OK_BY) != 0u)
+                ky += mf_bdrag(ser_q, i + nx, 1u, z[i], z[i + nx], e, p);
+            if (r > 0u && (ok[i - nx] & MF_OK_BY) != 0u)
+                ky += mf_bdrag(ser_q, i, 1u, z[i - nx], z[i], e, p);
+            if (kx > 0.0f) {
+                float a = dt * kx * fabs(hun / hn);
+                hun /= 1.0f + 2.0f * a / (1.0f + sqrt(1.0f + 4.0f * a));
+            }
+            if (ky > 0.0f) {
+                float a = dt * ky * fabs(hvn / hn);
+                hvn /= 1.0f + 2.0f * a / (1.0f + sqrt(1.0f + 4.0f * a));
+            }
+        }
+    }
+    if (ok[i] == 0) {
+        hn = 0.0f; hun = 0.0f; hvn = 0.0f;
+    }
+    h[i] = hn;
+    hu[i] = hun;
+    hv[i] = hvn;
+
+    float th = (p.t0 + sf[S_T] + dt) / 3600.0f;
+    float vmagn = 0.0f;
+    if (hn > MF_HVEL) {
+        float un = mf_vel(hun, hn);
+        float vn = mf_vel(hvn, hn);
+        float cc = sqrt(g * hn);
+        wcell = fmax(fabs(un) + cc, fabs(vn) + cc);
+        vmagn = sqrt(un * un + vn * vn);
+    }
+    if (hn > p.dry) {                 // maxima and arrival on wet cells only (h > H_DRY = 1 mm, spec)
+        if (hn > hmax[i]) {
+            hmax[i] = hn;
+            tmax[i] = th;
+        }
+        if (hn > p.arr_depth && arr[i] == MF_NODATA) {
+            arr[i] = th;
+        }
+    }
+    if (vmagn > vmax[i]) {
+        vmax[i] = vmagn;
+    }
+    if (hn > p.dry) {
+        float dv = hn * vmagn;
+        uint j = mf_cells(p) + i;
+        if (dv > vmax[j]) {
+            vmax[j] = dv;
+        }
+    }
+    }   // mf_on
+
+    bool wet = hn > 0.0f;
+    float wm = simd_max(wcell);
+    uint rmin = simd_min(wet ? r : 0xffffffffu);
+    uint rmax = simd_max(wet ? r : 0u);
+    uint cmin = simd_min(wet ? c : 0xffffffffu);
+    uint cmax = simd_max(wet ? c : 0u);
+    float cl = simd_sum(clip);
+    if (simd_is_first()) {
+        if (wm > 0.0f) {
+            atomic_fetch_max_explicit((device atomic_uint*)(st + S_WNEXT), as_type<uint>(wm),
+                                      memory_order_relaxed);
+        }
+        if (rmin != 0xffffffffu) {   // any wet cell in the group, not only this first one
+            atomic_fetch_min_explicit((device atomic_uint*)(st + S_RMIN), rmin,
+                                      memory_order_relaxed);
+            atomic_fetch_max_explicit((device atomic_uint*)(st + S_RMAX), rmax,
+                                      memory_order_relaxed);
+            atomic_fetch_min_explicit((device atomic_uint*)(st + S_CMIN), cmin,
+                                      memory_order_relaxed);
+            atomic_fetch_max_explicit((device atomic_uint*)(st + S_CMAX), cmax,
+                                      memory_order_relaxed);
+        }
+        if (cl > 0.0f) {
+            atomic_fetch_add_explicit((device atomic_uint*)(st + S_CLIP),
+                                      uint(cl / MF_FIX + 0.5f), memory_order_relaxed);
+        }
+    }
+}
+
+// one thread: close the one-stage step, as FV1's k_end_fv
+kernel void k_end_fv2h(MF_ARGS_FV2) {
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (dt <= 0.0f) {
+        return;
+    }
+    sf[S_T] = sf[S_T] + dt;
+    st[S_STEPS] = st[S_STEPS] + 1u;
+    sf[S_MINDT] = fmin(sf[S_MINDT], dt);
+    sf[S_LASTDT] = dt;
+    sf[S_VOUT] += mf_booked(st, S_QOUT, S_QOUT2, p.rain != 0u) * dt;
+    if (st[S_QBIN] != 0u || st[S_QBIN2] != 0u) {
+        // water-level inflow: booked as inflow (Qin, injected volume)
+        float qb = mf_booked(st, S_QBIN, S_QBIN2, p.rain != 0u);
+        sf[S_QIN] += qb;
+        sf[S_VIN] += qb * dt;
+    }
+    st[S_WMAX] = st[S_WNEXT];
 }
 
 // one thread: close the step (only after the corrector stage).

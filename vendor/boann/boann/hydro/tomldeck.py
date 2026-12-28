@@ -58,9 +58,11 @@ writes that .par so it can be read or kept.
     restartfile = "results/run.restart.npz"     # pick a run up from a restart file
 
     [solver]
-    name = "acc"                 # acc, fv, fv2, dg2, subfv, nit (the command line's --solver wins)
-    limitslopes = true           # any other key is a .par word: true writes the bare word,
-    facerule = "slope"           # false leaves it out, a value writes "word value"
+    name = "acc"                 # acc, fv, fv2, fv2h, dg2, subfv, nit (the command line's --solver wins)
+    nolimitslopes = true         # any other key is a .par word: true writes the bare word,
+    facerule = "slope"           # a value writes "word value", and false leaves the word out,
+    nitcrests = false            # or writes "word 0" for a word read by its value (nitcrests,
+                                 # nitfloor, runon ...), so that one on by default goes off
     ndepth = "0.2 0.06 2.0 0.025"  # one depth-varying n curve everywhere (ACC, FV1, DG2; 14.6.0)
     visc = "wu"                  # DG2 Wu eddy viscosity ("wu C3D C2D"; 14.6.0)
 
@@ -160,6 +162,13 @@ FLAGS = {("sources", "physicalinflow"): "physicalinflow", ("losses", "runon"): "
 # the DEM unit contract (deckio.resolve_units): written as the .par words of the same name
 UNITS = {("domain", "z_units"): "z_units", ("domain", "xy_units"): "xy_units"}
 OFF_FLAGS = {("mesh", "dry_skip"): "qt_dryskip"}    # on by default; false writes '<word> 0'
+# [solver] words an engine reads by their value: false writes '<word> 0', so one that is on by
+# default (nitcrests, qt_dryskip) is turned off and not left on by being left out
+SOLVER_SWITCHES = frozenset("""
+nitcoarse nitcrests nitfloor nitsinuosity nitsubn qt_channels qt_dryskip runon""".split())
+# [solver] words that are on by standing in the deck, whatever follows them: 0 leaves them out
+SOLVER_BARE = frozenset("""
+1dfriction advection depthoff nolimitslopes padaptive padaptive_all sourcecfl upwind""".split())
 KEPT = {("domain", "crs"), ("domain", "dx_fine"), ("output", "arrival_depths"),
         ("output", "outputs"), ("output", "extent_depths"), ("output", "arrival_bands")}
 SPECIAL = {("domain", "dem_fine"), ("domain", "r"), ("solver", "name"), ("solver", "backend"),
@@ -410,9 +419,23 @@ def read_case(path):
             elif t == "solver":
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                     raise TomlError("[solver] {}: not a deck word".format(k))
+                word = k.lower()
+                if word in SOLVER_BARE and not isinstance(v, bool):
+                    # `nolimitslopes = 0` was written 'nolimitslopes 0.0' and switched the
+                    # limiter off, for the word is on by standing in the deck (16.1.6)
+                    if not isinstance(v, (int, float)) or v not in (0, 1):
+                        raise TomlError("[solver] {} must be true or false (the word is on by "
+                                        "standing in the deck), not {!r}".format(k, v))
+                    v = bool(v)
                 if isinstance(v, bool):
                     if v:
                         lines.append((k, None))
+                    elif word in SOLVER_SWITCHES:
+                        lines.append((k, "0"))
+                elif isinstance(v, int):
+                    # a whole number as it was typed: 0 was written '0.0', which the on/off words
+                    # took for on, and subgrid = 4 as '4.0' stopped sub-grid FV (16.1.6)
+                    lines.append((k, str(v)))
                 else:
                     lines.append((k, _plain(v, t, k)))
             else:
