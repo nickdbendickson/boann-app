@@ -1,6 +1,6 @@
 """Boann's command line: run a .par deck with any Boann solver, no QGIS needed.
 
-    boann run DECK.par [--solver acc|accq|fv|fv2|fvq|dg2|subfv|nit] [--backend auto|metal|cpu|opencl]
+    boann run DECK.par [--solver acc|accq|fv|fv2|fv2h|fvq|dg2|subfv|nit] [--backend auto|metal|cpu|opencl]
                        [--no-limiter] [--progress] [--quiet] [--stats-json PATH] [--profile]
                        [--outputs tif,csv,geojson,nc|all|none] [--restart FILE]
     boann ensemble CASE.par --vary nscale=0.8,1,1.2 [--vary qscale=...] [--members CSV]
@@ -31,6 +31,8 @@ SOLVERS = (
      ("gpu-fv", "shock", "fv1")),
     ("fv2", "engine_fv2", "shock-capturing HLLC finite volume, 2nd order (MUSCL + SSP-RK2)",
      ("gpu-fv2", "fv2")),
+    ("fv2h", "engine_fv2h", "fv2 with one sweep a step (MUSCL-Hancock) in place of two: about a third "
+     "faster, the same accuracy", ("gpu-fv2h", "fv2-hancock")),
     ("fvq", "engine_fvq", "shock-capturing HLLC finite volume, 1st order, on a block quadtree "
      "(fine cells where the ground needs them; 'qt_tol' / 'qt_maxlevel' / 'qt_levels' in the "
      ".par)", ("quadtree", "fv1q", "fv-quadtree")),
@@ -318,7 +320,7 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         if why:
             raise CliError(why)
     if restart_from and (key == "external" or key in deckwords.NO_RESTART):
-        raise CliError("--restart works with acc, fv, fv2, dg2 and nit, not {}".format(key))
+        raise CliError("--restart works with acc, fv, fv2, fv2h, dg2 and nit, not {}".format(key))
     try:
         outputs.products_wanted(deckio_par(par_path), products)    # a bad outputs word stops here
     except ValueError as e:
@@ -356,7 +358,7 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     from . import reservoir, restart
     resumed = restart_from or deckio_par(par_path).get("restartfile") not in (None, True, "")
     if resumed and key in deckwords.NO_RESTART:
-        raise CliError("restartfile works with acc, fv, fv2, dg2 and nit, not {}".format(key))
+        raise CliError("restartfile works with acc, fv, fv2, fv2h, dg2 and nit, not {}".format(key))
     try:
         if resumed and reservoir.passes(par_path) > 1:
             raise CliError("a run whose reservoir has tailwater \"grid\" cannot go on from a "
@@ -558,7 +560,7 @@ def _parser():
     r.add_argument("par", help="the .par deck (paths in it are relative to its folder) or a .toml "
                                "case (tomldeck.py)")
     r.add_argument("--solver", "-s", default=None,
-                   help="acc (default, or the TOML's [solver] name), accq (ACC on the quadtree), fv, fv2, fvq (quadtree), dg2, subfv or nit; "
+                   help="acc (default, or the TOML's [solver] name), accq (ACC on the quadtree), fv, fv2, fv2h, fvq (quadtree), dg2, subfv or nit; "
                         "the Runner's words "
                         "(gpu, gpu-fv, gpu-fv2, gpu-dg2, gpu-subfv, gpu-subli) work too; "
                         "subli is a deprecated alias of nit")
@@ -582,7 +584,7 @@ def _parser():
                         "run.json is always written")
     r.add_argument("--restart", metavar="FILE",
                    help="pick up a run from its restart file (written every restartint s of "
-                        "simulated time as <resroot>.restart.npz); acc, fv, fv2, dg2, nit")
+                        "simulated time as <resroot>.restart.npz); acc, fv, fv2, fv2h, dg2, nit")
     r.add_argument("--profile", action="store_true",
                    help="report where the time went (changes no result)")
     c = sub.add_parser("convert", help="write the .par deck of a .toml case")

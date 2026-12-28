@@ -549,6 +549,13 @@ inline float mf_free_un(float un, float und, float sgn) {
 // (u_out >= sqrt(g hi)) takes no condition from outside: the ghost copies the cell. A dry ghost,
 // or a ghost next to a dry cell, is at rest (the HLLC dry-bed solution then fills the cell).
 // At rest with the level equal to the surface the ghost equals the cell: a lake stays at rest.
+// Boann 16.1.7: water comes in no faster than the ghost's own wave speed, its speed along the edge
+// counted in: a body of water held at a level feeds critical flow at most. The ghost takes the cell's
+// velocity, so where the water ran off fast inside the grid (down to an open edge near by) each
+// step's inflow was faster than the last, without end: 900 m of water after 20 s under a level along
+// a 10 % slope (1 m deep at its top, 4 m at its foot), 23 m along a 0.2 % one. Onto flat dry ground a
+// level fed 1.35 times the critical flow at first with n 0.03, twice with n 0.001. The price: the
+// stage of a supercritical wave (HVAR) lets in critical flow only, and a dry basin fills later.
 inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, float sgn, float g) {
     Gh q;
     q.ut = ut;
@@ -564,7 +571,14 @@ inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, floa
         q.un = 0.0f;
         return q;
     }
-    q.un = sgn * (uo + 2.0f * (ci - sqrt(g * q.h)));
+    float cg = sqrt(g * q.h);
+    uo += 2.0f * (ci - cg);
+    if (uo < 0.0f && uo * uo + ut * ut > cg * cg) {
+        uo = fmax(uo, -cg);
+        float tm = sqrt(fmax(cg * cg - uo * uo, 0.0f));
+        q.ut = fmin(fmax(ut, -tm), tm);
+    }
+    q.un = sgn * uo;
     return q;
 }
 

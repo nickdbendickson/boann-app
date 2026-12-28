@@ -77,18 +77,28 @@ def _four(v, what):
     return _check(row, what)
 
 
+def _is_number(s):
+    try:
+        float(s)
+    except ValueError:
+        return False
+    return True
+
+
 def read_table(path):
     """{class code: (y1, n1, y2, n2)} of an ndepthfile."""
     out = {}
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:     # a byte-order mark is not part of row 1
             lines = f.read().splitlines()
     except OSError as e:
         raise RoughnessError("cannot read the ndepthfile: {}".format(e))
+    first = True                            # no row read yet: only that one may be a header
     for k, ln in enumerate(lines):
         s = ln.split("#", 1)[0].replace(",", " ").split()
         if not s:
             continue
+        was_first, first = first, False
         if len(s) != 5:
             raise RoughnessError("ndepthfile line {}: needs CLASS Y1 N1 Y2 N2 (got {!r})"
                                  .format(k + 1, ln.strip()))
@@ -96,7 +106,10 @@ def read_table(path):
             code = int(round(float(s[0])))
             row = tuple(float(x) for x in s[1:])
         except ValueError:
-            if k == 0 and not out:          # a header row
+            # a header row: the first row, when it names its class column. One that starts with
+            # a number is a row of the table with a slip in it, and was dropped as a header
+            # without a word, its class left on the deck's n (16.1.6)
+            if was_first and not _is_number(s[0]):
                 continue
             raise RoughnessError("ndepthfile line {}: not numbers ({!r})".format(k + 1, ln.strip()))
         if code in out:

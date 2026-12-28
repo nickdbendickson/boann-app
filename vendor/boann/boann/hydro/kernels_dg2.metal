@@ -548,6 +548,8 @@ inline float mf_free_un(float un, float und, float sgn) {
 // (u_out >= sqrt(g hi)) takes no condition from outside: the ghost copies the cell. A dry ghost,
 // or a ghost next to a dry cell, is at rest (the HLLC dry-bed solution then fills the cell).
 // At rest with the level equal to the surface the ghost equals the cell: a lake stays at rest.
+// Boann 16.1.7: water comes in no faster than the ghost's own wave speed, its speed along the edge
+// counted in (FV1's rule, mf_ghost_level in kernels_fv.metal, which tells why and at what price).
 inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, float sgn, float g) {
     Gh q;
     q.ut = ut;
@@ -563,7 +565,14 @@ inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, floa
         q.un = 0.0f;
         return q;
     }
-    q.un = sgn * (uo + 2.0f * (ci - sqrt(g * q.h)));
+    float cg = sqrt(g * q.h);
+    uo += 2.0f * (ci - cg);
+    if (uo < 0.0f && uo * uo + ut * ut > cg * cg) {
+        uo = fmax(uo, -cg);
+        float tm = sqrt(fmax(cg * cg - uo * uo, 0.0f));
+        q.ut = fmin(fmax(ut, -tm), tm);
+    }
+    q.un = sgn * uo;
     return q;
 }
 
