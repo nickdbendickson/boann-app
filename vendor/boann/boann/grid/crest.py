@@ -172,7 +172,8 @@ def pixel_size(path):
     if srs.IsGeographic():
         lat = gt[3] + gt[5] * ds.RasterYSize / 2.0
         return float(px * 111320.0 * max(math.cos(math.radians(lat)), 0.1))
-    return float(px * (srs.GetLinearUnits() or 1.0))
+    from .condition import horizontal_unit
+    return float(px * horizontal_unit(srs))
 
 
 def _horizontal(srs):
@@ -378,7 +379,7 @@ def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0
     unit_m = 1.0
     if wkt:
         srs = _srs(osr, wkt, dem_in)
-        unit_m = 1.0 if srs.IsGeographic() else (srs.GetLinearUnits() or 1.0)
+        unit_m = 1.0 if srs.IsGeographic() else CD.horizontal_unit(srs)
     cell_m = dx * unit_m
     zm = np.where(bad, np.nan, z * z_to_m)
     stats, warn = {"cell_m": cell_m}, []

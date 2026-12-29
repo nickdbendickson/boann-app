@@ -58,7 +58,7 @@ def _crs_unit_m(wkt):
         from osgeo import osr
         s = osr.SpatialReference()
         s.ImportFromWkt(wkt)
-        return 1.0 if s.IsGeographic() else float(s.GetLinearUnits() or 1.0)
+        return 1.0 if s.IsGeographic() else CD.horizontal_unit(s)
     except Exception:                                               # noqa - fall back to metres
         return 1.0
 

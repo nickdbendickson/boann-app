@@ -106,6 +106,13 @@ def _linear(g, ogr):
     return g
 
 
+def horizontal_unit(s):
+    """Metres per unit of the horizontal coordinates of the osr.SpatialReference `s`. Its own
+    GetLinearUnits gives, before GDAL 3.8 or so, the unit of the heights where `s` has a vertical part
+    too: 10 m cells with heights in feet were then 10 ft (Boann 17.0.4)."""
+    return float((s.GetTargetLinearUnits("PROJCS") if s.IsProjected() else s.GetLinearUnits()) or 1.0)
+
+
 def _crs_unit_m(wkt, what):
     """Metres per unit of the horizontal coordinates of `wkt`; 1.0 with no coordinate system.
     ValueError for one in degrees (or geocentric), naming `what`."""
@@ -122,7 +129,7 @@ def _crs_unit_m(wkt, what):
             "coordinate system first, for example gdalwarp -t_srs EPSG:26914 -r bilinear".format(
                 what, s.GetName() or "a geographic coordinate system",
                 "geocentric" if s.IsGeocentric() else "degrees"))
-    return float(s.GetLinearUnits() or 1.0)
+    return horizontal_unit(s)
 
 
 _METRE = frozenset("m metre metres meter meters masl mamsl".split())
@@ -191,7 +198,7 @@ def _z_unit(path, wkt, flag=None, opt="--z-unit", out="The conditioned DEM"):
     if wkt:
         s = osr.SpatialReference()
         GS.call("reading the coordinate system of {}".format(path), s.ImportFromWkt, wkt)
-        h = float(s.GetLinearUnits() or 1.0)
+        h = horizontal_unit(s)
         if s.GetAttrValue("VERT_CS"):
             vert = float(s.GetTargetLinearUnits("VERT_CS") or 1.0)
             unit = s.GetAttrValue("VERT_CS|UNIT") or "an unnamed unit"
@@ -565,8 +572,12 @@ def _write_dem(path, a, gt, wkt, z_m, unit, nodata=-9999.0):
     if not gone:
         return []
     try:
-        got = _z_unit(path, GS.open_raster(path).GetProjection())
-        if got[2] and _near(got[0], z_m):
+        back = GS.open_raster(path).GetProjection()
+        got = _z_unit(path, back)
+        b = osr.SpatialReference()
+        GS.call("reading a coordinate system", b.ImportFromWkt, back)
+        # GDAL 3.4 gives the coordinates that foot too, and the DEM is somewhere else (Boann 17.0.4)
+        if got[2] and _near(got[0], z_m) and abs(horizontal_unit(b) - horizontal_unit(s)) < 1e-9:
             return []
     except ValueError:                     # its band and its vertical system differ
         pass

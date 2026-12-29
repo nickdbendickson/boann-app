@@ -121,7 +121,7 @@ against the 12.0.0 clean-room rewrite and records, in the repository:
 
 - that the features added since 13.1.0 — FREE edges, culverts, bridges, breaklines, Wu eddy
   viscosity, depth-varying n with ice, rainfall, weirs/roads/gates/pumps, and the later DG2
-  work through Boann 17.0.3 (p-adaptivity, the GPU wet-window fix, breakline weir
+  work through Boann 17.0.4 (p-adaptivity, the GPU wet-window fix, breakline weir
   coefficients, the point-inflow time-step rule, rain kept on deep water, optional
   precision, the water-level edge rules, shared culvert and pump draws, partly FREE sides,
   breaches through breaklines, and eddy viscosity at levees and gates) — are the same clean-room code, or
