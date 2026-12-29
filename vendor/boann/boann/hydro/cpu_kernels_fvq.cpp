@@ -38,11 +38,18 @@ int mf_params_size(void) { return (int)sizeof(Params); }
 // n steps; the same dispatch order as backends._fvq_plan
 int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     const uint gw = p.gw > 0u ? p.gw : 1u;
     const uint hf = (p.nf + gw - 1u) / gw, hc = (p.nc + gw - 1u) / gw;
     for (int s = 0; s < nsteps; ++s) {
         mf_dispatch<k_begin_fvq>(b, p, 1, 1);
+        if (p.n_culv != 0u) mf_dispatch<k_culv_plan_fvq>(b, p, 1, 1);
         mf_dispatch<k_faces_fvq>(b, p, gw, hf);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_fvq>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_fvq>(b, p, 1, 1);
+            mf_dispatch<k_culv_book_fvq>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_fvq>(b, p, gw, hc);
         mf_dispatch<k_end_fvq>(b, p, 1, 1);
     }

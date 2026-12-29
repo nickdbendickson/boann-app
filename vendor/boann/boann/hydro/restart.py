@@ -22,6 +22,7 @@ import re
 import numpy as np
 
 from . import outputs
+from .deckio import word_on
 from .tracker import past
 from .version import BOANN_VERSION
 
@@ -67,7 +68,7 @@ def writes_over(path, root, par, engine):
     another name (a link); (None, None) when none is."""
     folder, name = os.path.split(root)
     if not path or not os.path.isfile(path) or not os.path.isdir(folder or ".") or (
-            engine in ("acc", "acc9", "accq") and "depthoff" in par):
+            engine in ("acc", "acc9", "accq") and word_on(par, "depthoff")):
         return None, None
     try:
         every, sim = float(par.get("saveint") or 0), float(par.get("sim_time") or 0)

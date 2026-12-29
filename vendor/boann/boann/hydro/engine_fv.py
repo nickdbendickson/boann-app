@@ -29,7 +29,9 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.17.2"   # 0.17.2 (Boann 16.1.7): water comes in through a water-level edge no faster than the level's own wave speed (mf_ghost_level); it came in faster at every step where the water inside ran off fast.
+VERSION = "0.18.1"    # 0.18.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
+# was: VERSION = "0.18.0"   # 0.18.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has, a breach cuts the breaklines on its notch; 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
+# was: VERSION = "0.17.2"   # 0.17.2 (Boann 16.1.7): water comes in through a water-level edge no faster than the level's own wave speed (mf_ghost_level); it came in faster at every step where the water inside ran off fast.
 # was: VERSION = "0.17.1"   # 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
 # was: VERSION = "0.17.0"    # 0.17.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add), so rain on deep water is all kept; without rain nothing moves.
 # was: VERSION = "0.16.0"    # 0.16.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
@@ -54,7 +56,6 @@ SKIP_CHUNK_DG2 = 4
 EngineError = bl.EngineError
 Cancelled = bl.Cancelled
 
-_FREE_BITS = {"N": 1, "S": 2, "E": 4, "W": 8}
 # state words (kernels_fv.metal): S_WMAX carries the max wave speed, not the max depth
 S_T, S_DT, S_WMAX, S_WNEXT, S_VIN, S_VOUT, S_CLIP, S_STEPS, S_MINDT = range(9)
 S_RMIN, S_RMAX, S_CMIN, S_CMAX, S_QIN, S_QOUT, S_LASTDT = range(9, 16)
@@ -105,7 +106,9 @@ class Engine:
         cpack = None
         if self.culverts:
             cpack = cv.kernel_pack(self.culverts, d.grid, d.culvert_settings,
-                                   len(d.src_cells) + n_wl + 1, zshift=self.zref)
+                                   len(d.src_cells) + n_wl + 1, zshift=self.zref,
+                                   points=[r * nx + c for r, c, _k in d.src_cells],
+                                   every=d.culvert_settings.drawcap > cv.DRAWCAP)
         # bridges (FV1, FV2, DG2): their block after the culverts' in ser_q, levels on the zref datum
         self.bridges = list(getattr(d, "bridges", []) or [])
         bblock, bbits = np.zeros(0), []
@@ -130,6 +133,9 @@ class Engine:
         kw = {"loss": True} if self.loss else {}
         if mfe.rains(d):
             kw["rain"] = True      # vmax: what rounding leaves over of each depth (mf_add)
+        shut = mfe.shut_bytes(d)
+        if shut.any():
+            kw["part"] = True      # ok: which cells of a side FREE in part are not
         if is_fv2 and bblock.size:
             kw["split"] = True     # FV2: the bridge / structure faces' + side surplus (hs)
         # depth-varying n (roughness.py, Boann 14.6.0): five curve grids after n2's (k_ndep_*)
@@ -140,7 +146,8 @@ class Engine:
             kw["ndep"] = True
         if cpack is not None:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
-                         n_culv_src=len(cpack[0]), n_cblock=n_cb + bblock.size, **kw)
+                         n_culv_src=len(cpack[0]), n_cblock=n_cb + bblock.size,
+                         n_share=cv.share_words(cpack[3], len(self.culverts)), **kw)
         elif bblock.size:
             layout = lay(ny, nx, len(d.src_cells), len(self.series), n_values, n_wl=n_wl,
                          n_cblock=bblock.size, **kw)
@@ -162,7 +169,8 @@ class Engine:
             a["Uh"][0::3] = d.h0.ravel()
         else:
             a["h"][:] = d.h0.ravel()
-        a["ok"][:] = d.valid.ravel()
+        a["ok"][:ny * nx] = d.valid.ravel()
+        a["ok"][ny * nx:] = shut[:a["ok"].size - ny * nx]
         a["hmax"][:] = 0.0
         a["tmax"][:] = NODATA
         a["arr"][:] = NODATA
@@ -200,7 +208,7 @@ class Engine:
                 okb[c] |= np.uint8(bit)
         if self.is_one:
             # MF_OK_NEAR: a cell that takes in water, and its neighbours, take no half step
-            okg = a["ok"].reshape(ny, nx)
+            okg = a["ok"][:ny * nx].reshape(ny, nx)
             fed = np.zeros((ny, nx), bool)
             for r, c in [(s[0], s[1]) for s in d.src_cells] + list(zip(*self.c_rc)):
                 fed[r, c] = True
@@ -221,10 +229,12 @@ class Engine:
                           else None)
         p = self.p = backend.spec.params_cls()
         p.nx, p.ny = nx, ny
-        p.free_mask = sum(_FREE_BITS[e] for e in d.free)
+        p.free_mask = mfe.free_mask(d)
         p.n_src, p.n_series = len(d.src_cells), len(d.series)
         p.n_wl = len(mfe.wl_faces(d))
         p.n_culv = len(self.culverts)
+        self.c_block = cpack[3] if cpack is not None else np.zeros(0)
+        p.shared_cells = cv.shared_cells(self.c_block, p.n_culv)      # backends.draw_plan
         p.ndep = ndep
         n_bf = len(bbits)
         if n_bf:
@@ -232,6 +242,11 @@ class Engine:
         if zblock.size:
             p.n_zface = (zblock.size - n_slaw * stc.SBLK) // brk.BLOCK
             p.zbase = b0 + n_bf * brg.BLOCK
+        # the breaklines the breach cuts, and where their crests are in ser_q
+        self.notch_faces = brk.notch_faces(self.crest, getattr(d, "breach", None), nx,
+                                           self.structures, getattr(d, "breakline_warnings", None))
+        if self.notch_faces is not None:
+            self.notch_at = int(p.zbase) + brk.crest_words(zblock, self.notch_faces, p.n_zface)
         p.dx, p.dt0, p.alpha, p.g = d.dx, d.dt0, d.cfl, G
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.rain = int(mfe.rains(d))                # FV1 / FV2 / DG2 rainfall (ACC-matched)
@@ -259,10 +274,34 @@ class Engine:
                     # redraw (MF_OK_BREACH = bit 7 of ok, unused by every kernel); a breach cell dry
                     # or sub-threshold at a redraw would otherwise sit first order through the chunk.
                     br, bc = np.asarray(self.breach_rc[0], int), np.asarray(self.breach_rc[1], int)
-                    a["ok"].reshape(ny, nx)[br, bc] |= np.uint8(128)
+                    a["ok"][:ny * nx].reshape(ny, nx)[br, bc] |= np.uint8(128)
             if getattr(d, "visc", None) is not None:
                 p.visc3d, p.visc2d = d.visc          # Boann 14.6.0 Wu eddy viscosity
         self.win = self._window_from(hgrid > 0)
+
+    def cut_crests(self, notch):
+        """Lower the breaklines on the edges of the breach cells to the notch (m, per breach
+        cell)."""
+        low = self.notch_faces.lower(notch)
+        if low.size:
+            at = self.notch_at[low]
+            self.a["ser_q"][at] = self.notch_faces.z[low] - self.zref
+            if self.is_one:
+                self._unmark(self.notch_faces.key[low], self.a["ser_q"][at])
+
+    def _unmark(self, key, crest):
+        """fv2h: the cells beside a crest face take no half step (mf_plain), so a face whose crest
+        (from zref) a breach has cut to the bed loses its mark. It stays cut: the bed beside it
+        falls no further than the notch does."""
+        f, axis = key >> 1, key & 1
+        nx = self.d.nx
+        right = np.where(axis == 0, f - f // (nx + 1), f)         # breakline.face_cells
+        left = np.where(axis == 0, right - 1, right - nx)
+        z = self.a["z"]
+        gone = ~(crest > np.maximum(z[left], z[right]))
+        if gone.any():
+            bit = np.where(axis == 0, brk.OK_CX, brk.OK_CY)[gone].astype(np.uint8)
+            np.bitwise_and.at(self.a["ok"], left[gone], ~bit)
 
     def culvert_state(self):
         """[(Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max)] per culvert (levels on the
@@ -275,6 +314,10 @@ class Engine:
                 v[k] += self.zref
             out.append(tuple(v))
         return out
+
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.a["src"], self.c_state, self.c_block, len(self.culverts))
 
     def set_rain_factor(self, f):
         """Each cell's share of the rain from now on (losses.py), the second grid of n2. The rain
@@ -532,6 +575,7 @@ def _run(d, bk, progress, cancel, say, limiter=False):
             """The loss interval just ended: run-on soaks in, the dry soil recovers."""
             if not lo.t1 > lo.t0:
                 return
+            lo.ran_to(t)
             if lo.runon:
                 cap = lo.runon_capacity(h_out())
                 if cap is not None:
@@ -829,7 +873,9 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         stats["depth_n"] = dn.summary(dx)
     if eng.culverts:
         cv.write_series(root, eng.culverts, culvert_rows)
-        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
+        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say,
+                                       eng.culvert_cuts())
+        stats.update(cv.cut_warnings(stats["culverts"]))       # run.json
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, eng.d.bridge_settings, say)
     if struct_on:
@@ -837,12 +883,17 @@ def _run(d, bk, progress, cancel, say, limiter=False):
         peaks = [max([abs(r[1][k]) for r in struct_rows] or [0.0])
                  for k in range(len(eng.structures.rows))]
         stats["structures"] = stc.summary(eng.structures, peaks, say)
+        if eng.structures.warnings:
+            stats["structure_warnings"] = list(eng.structures.warnings)     # run.json
     bw = list(getattr(eng.d, "breakline_warnings", None) or [])
     if getattr(eng, "crest", None) or bw:
         stats["breaklines"] = brk.summary(getattr(eng, "crest", None) or {}, eng.d.z, eng.d.nx,
                                           eng.d.dx)
         say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
             "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
+        if eng.notch_faces is not None:
+            stats["breaklines"]["breach"] = eng.notch_faces.stats()
+            say(eng.notch_faces.line())
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     if trk is not None:

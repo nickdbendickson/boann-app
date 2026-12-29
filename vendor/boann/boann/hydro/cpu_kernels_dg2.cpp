@@ -40,19 +40,30 @@ int mf_params_size(void) { return (int)sizeof(Params); }
 // sweep. k_save_dg2 copies U^n once at stage 0; k_limit_dg2 is a no-op when the limiter is off.
 int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     for (int s = 0; s < nsteps; ++s) {
         mf_dispatch<k_stage_p_dg2>(b, p, 1, 1);
         mf_dispatch<k_begin_dg2>(b, p, 1, 1);
+        if (p.n_culv != 0u) mf_dispatch<k_culv_plan_dg2>(b, p, 1, 1);
         if (p.ndep != 0u) mf_dispatch<k_ndep_dg2>(b, p, p.wc, p.wr);  // Boann 14.6.0 (_dg2_plan)
         mf_dispatch<k_save_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_limit_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_dg2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_dg2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_dg2>(b, p, 1, 1);
+        }
         mf_dispatch<k_cont_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_stage_c_dg2>(b, p, 1, 1);
         mf_dispatch<k_begin_dg2>(b, p, 1, 1);
         mf_dispatch<k_save_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_limit_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_dg2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_dg2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_dg2>(b, p, 1, 1);
+            mf_dispatch<k_culv_book_dg2>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_dg2>(b, p, p.wc, p.wr);
         if (p.visc3d > 0.0f || p.visc2d > 0.0f) {      // Boann 14.6.0 eddy viscosity (_dg2_plan)
             mf_dispatch<k_viscn_dg2>(b, p, p.wc, p.wr);
@@ -67,6 +78,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
 // The GPU's dry-tile skip (kernels_dg2.metal MF_TILE). ton is buffer 29. The host sets st[S_TILES].
 long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
     const uint* ton = (const uint*)b[29];
     long long run = 0;
@@ -90,16 +102,26 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
         }
         mf_dispatch<k_stage_p_dg2>(b, p, 1, 1);
         mf_dispatch<k_begin_dg2>(b, p, 1, 1);
+        if (p.n_culv != 0u) mf_dispatch<k_culv_plan_dg2>(b, p, 1, 1);
         if (p.ndep != 0u) mf_dispatch<k_ndep_dg2>(b, p, p.wc, p.wr);  // Boann 14.6.0 (_dg2_plan)
         mf_dispatch<k_save_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_limit_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_dg2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_dg2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_dg2>(b, p, 1, 1);
+        }
         mf_dispatch<k_cont_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_stage_c_dg2>(b, p, 1, 1);
         mf_dispatch<k_begin_dg2>(b, p, 1, 1);
         mf_dispatch<k_save_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_limit_dg2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_dg2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_dg2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_dg2>(b, p, 1, 1);
+            mf_dispatch<k_culv_book_dg2>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_dg2>(b, p, p.wc, p.wr);
         if (p.visc3d > 0.0f || p.visc2d > 0.0f) {      // Boann 14.6.0 eddy viscosity (_dg2_plan)
             mf_dispatch<k_viscn_dg2>(b, p, p.wc, p.wr);

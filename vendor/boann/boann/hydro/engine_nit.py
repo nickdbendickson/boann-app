@@ -42,8 +42,9 @@ Spec gaps decided here (reported to the spec owner; see also nit_ref.py):
     as q per deck (fine) cell width, so the hydrograph's volume enters unchanged.
   * A coarse cell's Manning n is the mean of its valid fine pixels' n (then x sinuosity^1.5).
   * A start-depth grid (fine) is placed as volume: V0 = a_f x the sum of its fine depths per cell.
-  * The fine grid is padded to a whole number of coarse cells with walls (no storage); an edge in
-    the padding takes its sills from the deck's last real row / column.
+  * The fine grid is padded to a whole number of coarse cells with walls (no storage); the south
+    and east edges take their sills from the deck's last real row / column, and are walls past its ends.
+  * Rain falls on a coarse cell's valid pixels only: padding and no-data take none.
 """
 import math
 import os
@@ -72,7 +73,7 @@ from . import fvdeck
 from . import tracker
 
 NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
-VERSION = "3.6.0"   # 3.6.0 (Boann 14.6.0): ice cover on the fine grids (ice.py), off by default; 3.5.0 (Boann 14.3.0): face structures (weirs, roads, gates on coarse faces; pumps; structure.py); 3.4.0 (Boann 14.2.0): opt-in per-sub-edge roughness (nitsubn) and fine-terrain downscaled peak outputs (nitdownscale); 3.3.0 (Boann 13.3.0): run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 3.2.0 (Boann 13.2.0): nitfloor; 3.1.0 (Boann 13.1.0): opt-in conveyance ladders (nitconvtable); 3.0.0 (Boann 13.0.0): friction on the new discharge, clamp after the rain; 2.1.0 (Boann 11.2.0): rainfall losses (losses.py; off by default) and the .mass rain column as a running total; 2.0.0 (Boann 11.0.0): bridge cap on the upstream energy level; 1.2.0 (Boann 10.11.0): bridges (bridgefile); 1.1.0 (Boann 10.7.0): culverts
+VERSION = "3.7.1"   # 3.7.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 3.7.0 (Boann 17.0.0): rain and mean bed over the pixels that hold ground, open edges end where the DEM ends, links that share a cell are held to the water it has; 3.6.0 (Boann 14.6.0): ice cover on the fine grids (ice.py), off by default; 3.5.0 (Boann 14.3.0): face structures (weirs, roads, gates on coarse faces; pumps; structure.py); 3.4.0 (Boann 14.2.0): opt-in per-sub-edge roughness (nitsubn) and fine-terrain downscaled peak outputs (nitdownscale); 3.3.0 (Boann 13.3.0): run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 3.2.0 (Boann 13.2.0): nitfloor; 3.1.0 (Boann 13.1.0): opt-in conveyance ladders (nitconvtable); 3.0.0 (Boann 13.0.0): friction on the new discharge, clamp after the rain; 2.1.0 (Boann 11.2.0): rainfall losses (losses.py; off by default) and the .mass rain column as a running total; 2.0.0 (Boann 11.0.0): bridge cap on the upstream energy level; 1.2.0 (Boann 10.11.0): bridges (bridgefile); 1.1.0 (Boann 10.7.0): culverts
 DEFAULT_R = 4
 MAX_R = 16
 DEFAULT_CONV_LEVELS = 32   # "nitconvtable" with no number
@@ -89,7 +90,9 @@ EngineError = dio.EngineError
 Cancelled = dio.Cancelled
 H_DRY = nref.H_DRY
 
-KIND = {"FREE": nref.FREE, "HFIX": nref.HFIX, "HVAR": nref.HVAR}
+KIND = {"CLOSED": nref.CLOSED, "FREE": nref.FREE, "HFIX": nref.HFIX, "HVAR": nref.HVAR}
+# how a .bci comment starts: '#' in the other solvers too, the others were passed over here up to 16.1.0
+COMMENT = ("#", ";", "//", "!", "*")
 
 
 def _flag(par, key, default):
@@ -99,6 +102,46 @@ def _flag(par, key, default):
     if v is True:
         return True
     return not dio.word_off(v)              # 0.0 is off too, as a TOML case's 0 was written
+
+
+def check_bci(path, series):
+    """Refuse, naming file and line, every line of a .bci file that NIT would not run, as the other
+    solvers do (bc9.load_boundaries): the readers leave such a line out, and a QFIX, a misspelt kind
+    or an HFIX without its level ran as if no boundary stood there. Words past a line's value are
+    not read; the notes returned say so, unless they are a comment."""
+    notes = []
+    for n, p in dio.bci_lines(path):
+        if p[0].startswith(COMMENT):
+            continue
+        where = "{} line {}".format(path, n)
+        side = p[0].upper()
+        if side not in ("N", "S", "E", "W", "P"):
+            raise EngineError("{}: '{}' is not an edge (N, S, E, W) or point (P) line; start a "
+                              "comment with '#'".format(where, " ".join(p)))
+        point = side == "P"
+        if len(p) < 4:
+            raise EngineError("{}: {}".format(where, "a point line is 'P <x> <y> <kind> <value>'"
+                                              if point else
+                                              "an edge line is '<side> <from> <to> <kind> [value]'"))
+        try:
+            a, b = float(p[1]), float(p[2])
+        except ValueError:
+            a = b = math.nan
+        if math.isnan(a) or math.isnan(b):
+            raise EngineError("{}: '{} {}' is not two numbers".format(where, p[1], p[2]))
+        used = 4 if p[3].upper() in ("FREE", "CLOSED") else 5
+        try:
+            kind, _value, _name = bc9._kind_and_value(series, where, p[:used], 3)
+        except bc9.DeckError as e:
+            raise EngineError(str(e))
+        if point and kind in ("FREE", "CLOSED"):
+            raise EngineError("{}: {} is an edge kind, not a point kind".format(where, kind))
+        if not point and kind == "QVAR":
+            raise EngineError("{}: a QVAR edge is not supported; use P point lines".format(where))
+        if len(p) > used and not p[used].startswith(COMMENT):
+            notes.append("{}: '{}' is not read: NIT takes nothing after '{}'.".format(
+                where, " ".join(p[used:]), " ".join(p[:used])))
+    return notes
 
 
 class Deck:
@@ -243,7 +286,9 @@ class Deck:
         if not self.massint > 0:
             self.massint = self.sim
         self.saveint = float(par.get("saveint", self.sim + 10.0))
-        self.arr_depth = float(par.get("inittm_depth", 0.0))
+        # 16.2.1: 1 mm by default, as the product says ("deeper than 1 mm") and as ACC; it was 0,
+        # so rain made every cell arrive at the first wet step
+        self.arr_depth = float(par.get("inittm_depth", H_DRY))
         dirroot = os.path.join(wd, str(par.get("dirroot", "results")))
         os.makedirs(dirroot, exist_ok=True)
         self.root = os.path.join(dirroot, str(par.get("resroot", "run")))
@@ -262,6 +307,7 @@ class Deck:
         self.qvar, self.levels_p, self.edge_lines = [], [], []
         bci = path("bcifile")
         if bci:
+            notes.extend(dio._load("boundary file", check_bci, bci, named))
             pts, _free = dio._load("boundary file", dio.read_bci, bci)
             for x, y, name in pts:
                 self.qvar.append((x, y, ser(name), name))
@@ -328,8 +374,6 @@ class Model:
         hi = float(np.nanmax(d.z)) + 1000.0
         dem = np.full((nyp, nxp), hi)
         dem[:nyf, :nxf] = np.where(d.valid, d.z, hi)
-        # the edges' own sills: the padding repeats the deck's last real row and column
-        edge = np.pad(np.where(d.valid, d.z, hi), ((0, nyp - nyf), (0, nxp - nxf)), mode="edge")
         self.dem = dem
         vpad = np.zeros((nyp, nxp), bool)
         vpad[:nyf, :nxf] = d.valid
@@ -344,8 +388,8 @@ class Model:
             cx, cy, rec = nterr.barrier_crests(dem, r, d.crest_height)
             rec["scan_s"] = round(time.perf_counter() - t0, 3)
             self.records["auto_crests"] = rec
-        t = self.t = ntab.Tables(dem, r, d.dxf, edge_dem=edge, crest_x=cx, crest_y=cy,
-                                 conv_levels=d.conv_levels, conv_pad=d.conv_pad)
+        t = self.t = ntab.Tables(dem, r, d.dxf, fine_shape=(nyf, nxf), crest_x=cx, crest_y=cy,
+                                 conv_levels=d.conv_levels, conv_pad=d.conv_pad, valid=vpad)
         npad = np.zeros((nyp, nxp))
         npad[:nyf, :nxf] = np.where(d.valid, d.n, 0.0)
         cnt = vpad.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
@@ -353,7 +397,7 @@ class Model:
         ncell = np.where(cnt > 0, nsum / np.maximum(cnt, 1), 0.05)
         # the share of each coarse cell that is valid ground (1 for a whole one): rain falls on
         # that share, not on its no-data cells or on the padding (16.1.6)
-        self.ashare = np.where(ok, cnt / float(r * r), 0.0)
+        self.ashare = np.where(ok, t.share, 0.0)
         if d.sub_n and r > 1:
             nsx, nsy = ntab.subedge_n(npad, r, vpad)
             wx, wy = ntab.roughness_weights(nsx, nsy, ncell)
@@ -414,6 +458,10 @@ class Model:
             else:
                 ks = np.flatnonzero((yc >= lo) & (yc <= hi_) & ok[:, 0 if side == "W" else nxc - 1])
             if not ks.size:
+                if kind == "CLOSED":                     # all wall there as it is
+                    d.notes.append("the boundary line '{} {:g} {:g} CLOSED' covers no edge cell."
+                                   .format(side, a, b))
+                    continue
                 raise EngineError("the boundary line '{} {:g} {:g} {}' covers no edge cell"
                                   .format(side, a, b, kind))
             e = nref.edge_index(side, 0, nxc, nyc) + ks
@@ -443,8 +491,9 @@ class Model:
                                                             t.zbed, d.par)
                 d.notes.extend(cnotes)
                 if self.culverts:
-                    cells, kinds, _ci, cblock = cv.kernel_pack(self.culverts, cgrid, _cs,
-                                                               len(points))
+                    cells, kinds, _ci, cblock = cv.kernel_pack(
+                        self.culverts, cgrid, _cs, len(points),
+                        points=[j * nxc + i for j, i, *_pt in points])
                     cpts = (cells, kinds, _ci)
             except cv.CulvertError as e:
                 raise EngineError(str(e))
@@ -465,7 +514,8 @@ class Model:
                 if pumps:
                     _ps = cv.Settings.from_par(d.par)
                     cells, kinds, _ci, pblock = cv.kernel_pack(
-                        self.culverts + pumps, cgrid, _ps, len(points))
+                        self.culverts + pumps, cgrid, _ps, len(points),
+                        points=[j * nxc + i for j, i, *_pt in points])
                     self.culverts = self.culverts + pumps
                     cpts, cblock = (cells, kinds, _ci), pblock
                 stc.crossings(self.structures, [lk.c.name for lk in self.culverts])
@@ -473,6 +523,7 @@ class Model:
                 raise EngineError(str(e))
             except OSError as e:
                 raise EngineError("cannot read the structure file: {}".format(e))
+        self.c_block = cblock
         n_cp = len(cpts[0])
         # bridges: rules on the coarse faces the deck line crosses (road crest and opening read
         # on the deck's own DEM); their block goes after the culverts' in ser_v
@@ -511,12 +562,13 @@ class Model:
         # without losses the valid share of a grid that has a partly valid coarse cell. A grid of
         # whole cells without losses keeps the plain rain, computed as it always was
         self.share = d.rain_index is not None and (
-            self.loss or bool(np.any(ok & (cnt < r * r))))
+            self.loss or bool((self.ashare[ok] < 1.0).any()))
         a = self.a = bk.allocate(nb.layout(nyc, nxc, r, len(points) + n_cp, len(d.series),
                                            n_values + cblock.size + bblock.size + sblock.size,
                                            real=real,
                                            loss=self.share, nlev=d.conv_levels,
-                                           rain=d.rain_index is not None))
+                                           rain=d.rain_index is not None,
+                                           n_share=cv.share_words(cblock, len(self.culverts))))
         a["s"][:] = t.s.reshape(-1)
         if d.conv_levels:          # each face: its r sills, then its ladder (kernels_nit.metal)
             a["sx"][:] = np.concatenate([t.sx, t.cx], axis=-1).reshape(-1)
@@ -567,6 +619,7 @@ class Model:
                 a["pval"][s0 + 4] = a["pval"][s0 + 5] = big
                 self.c_state.append(s0)
             p.n_culv, p.cblk = len(self.culverts), n_values
+            p.shared_cells = cv.shared_cells(cblock, p.n_culv)       # backends.draw_plan
         if bblock.size:
             b0 = n_values + cblock.size
             a["ser_v"][b0:b0 + bblock.size] = bblock
@@ -603,6 +656,7 @@ class Model:
         if d.slope_gate is not None:
             cst[C["GLO"]], cst[C["GHI"]] = d.slope_gate
         cst[C["FLOOR"]] = 1.0 if d.depth_floor else 0.0
+        cst[C["WALL"]] = min(t.wall, 1e30)
         # float32 rain: a power of two of some 2^-34 m on the cell, the spacing at a millimetre
         cst[C["GRAIN"]] = 2.0 ** (math.floor(math.log2(dxc * dxc)) - 34)
         cst[C["MINDT"]] = 1e30
@@ -620,6 +674,8 @@ class Model:
                                     .max()) if wet.any() else 0.0
         # storage rate of the start state, by the reference's own rule
         a["cst"][C["RATE"]] = self._start_rate() if wet.any() else 0.0
+        for k, v in zip(("WSIG", "RATE"), ref.outside()):       # the water outside a level edge
+            a["cst"][C[k]] = max(float(a["cst"][C[k]]), v)
         mx = a["mx"].reshape(self.nyc, self.nxc, nb.NM)
         mx[..., nb.M_ETA] = np.where(wet & ok, ref.eta, -1e30)
         mx[..., nb.M_H] = np.where(ok, h, 0.0)
@@ -656,6 +712,10 @@ class Model:
         left them."""
         pv = self.a["pval"]
         return [tuple(float(v) for v in pv[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
+
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.a["pval"], self.c_state, self.c_block, len(self.culverts))
 
     def eta(self):
         return self.a["eta"].reshape(self.nyc, self.nxc).astype(np.float64)
@@ -888,7 +948,7 @@ def _run(d, bk, progress, cancel, say):
             qin = ((tot["vin"] - tot["vrain"]) - (last["vin"] - last["vrain"])) / span
             qout = (tot["vout"] - last["vout"]) / span
             h = np.maximum(m.eta() - m.t.zbed, 0.0)
-            area = float(((h > H_DRY) & m.ok).sum()) * dxc * dxc
+            area = float(m.t.share[(h > H_DRY) & m.ok].sum()) * dxc * dxc    # inside the grid
             mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
                          "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
                              tt, st["last_dt"], st["min_dt"] if st["min_dt"] else st["last_dt"],
@@ -1185,7 +1245,9 @@ def _run(d, bk, progress, cancel, say):
         stats["losses"] = lo.summary()
     if m.culverts:
         cv.write_series(root, m.culverts, culvert_rows)
-        stats["culverts"] = cv.summary(m.culverts, m.culvert_state(), say)
+        stats["culverts"] = cv.summary(m.culverts, m.culvert_state(), say,
+                                       m.culvert_cuts())
+        stats.update(cv.cut_warnings(stats["culverts"]))       # run.json
     if m.bridges:
         stats["bridges"] = br.summary(m.bridges, m.bridge_settings, say)
     if struct_on:
@@ -1193,6 +1255,8 @@ def _run(d, bk, progress, cancel, say):
         peaks = [max([abs(r[1][k]) for r in struct_rows] or [0.0])
                  for k in range(len(m.structures.rows))]
         stats["structures"] = stc.summary(m.structures, peaks, say)
+        if m.structures.warnings:
+            stats["structure_warnings"] = list(m.structures.warnings)     # run.json
     stats["profile"] = bk.profile() if hasattr(bk, "profile") else None
     if ck is not None:
         stats.update(ck.stats())

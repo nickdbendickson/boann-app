@@ -38,6 +38,7 @@ int mf_params_size(void) { return (int)sizeof(Params); }
 // n steps on the window in p; the same dispatch order as the Metal backend's FV plan
 int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     for (int s = 0; s < nsteps; ++s) {
         mf_dispatch<k_begin_fv>(b, p, 1, 1);
         if (p.n_culv != 0u) {
@@ -46,6 +47,11 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         }
         if (p.ndep != 0u) mf_dispatch<k_ndep_fv>(b, p, p.wc, p.wr);   // Boann 14.6.0 (_fv_plan)
         mf_dispatch<k_faces_fv>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw>(b, p, 1, 1);
+            mf_dispatch<k_culv_book>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_fv>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_fv>(b, p, 1, 1);
     }
@@ -56,6 +62,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
 // ton is buffer 27. Returns the window cells the marked tiles held, summed over the steps.
 long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
     const uint* ton = (const uint*)b[27];
     long long run = 0;
@@ -84,6 +91,11 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
         }
         if (p.ndep != 0u) mf_dispatch<k_ndep_fv>(b, p, p.wc, p.wr);   // Boann 14.6.0 (_fv_plan)
         mf_dispatch<k_faces_fv>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw>(b, p, 1, 1);
+            mf_dispatch<k_culv_book>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_fv>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_fv>(b, p, 1, 1);
         run += (long long)cells;

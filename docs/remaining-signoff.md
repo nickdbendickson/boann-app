@@ -55,10 +55,13 @@ breaklines (14.5.0), Wu eddy viscosity and depth-varying n with ice (14.6.0, bot
 default), rainfall (14.8.0), weirs, roads, gates and pumps (14.9.0), p-adaptivity (14.15.0,
 off by default), a GPU wet-window fix (14.16.4), a breakline weir coefficient (14.17.0, off
 by default), a point-inflow time-step rule (15.0.1), rain kept on deep water (16.0.0),
-optional single or double precision (16.1.0), and a water-level edge inflow cap (16.1.7) —
-see `CHANGELOG.md` and the engine's own version log in `engine_dg2.py`. FREE edges, the GPU
-wet-window fix, the point-inflow rule, rain on deep water and the water-level edge rule
-move existing results; the rest are new-input-only or off by default.
+optional single or double precision (16.1.0), a water-level edge inflow cap (16.1.7), draws
+held to what a cell shared by culverts or pumps has, sides that are FREE on some cells only,
+breaches that cut the breakline over them, and eddy viscosity that stops at levees and shut
+gates (17.0.0), and a high water level that comes in against fast outflow (17.0.1) —
+see `CHANGELOG.md` and Boann's version log in `vendor/boann/boann/hydro/version.py`. FREE
+edges, the GPU wet-window fix, the point-inflow rule, rain on deep water, the water-level edge
+rules and the 17.0.0 fixes move existing results; the rest are new-input-only or off by default.
 That later work has not been through the same check. `docs/dg2-signoff-technical-record.md`
 is a technical characterization of the 13.1.0 → 14.11.3 delta, prepared to support (not
 replace) the sign-off below; DG2 has changed further since that record.
@@ -118,9 +121,10 @@ against the 12.0.0 clean-room rewrite and records, in the repository:
 
 - that the features added since 13.1.0 — FREE edges, culverts, bridges, breaklines, Wu eddy
   viscosity, depth-varying n with ice, rainfall, weirs/roads/gates/pumps, and the later DG2
-  work through Boann 16.2.0 (p-adaptivity, the GPU wet-window fix, breakline weir
+  work through Boann 17.0.4 (p-adaptivity, the GPU wet-window fix, breakline weir
   coefficients, the point-inflow time-step rule, rain kept on deep water, optional
-  precision, and the water-level edge inflow cap) — are the same clean-room code, or
+  precision, the water-level edge rules, shared culvert and pump draws, partly FREE sides,
+  breaches through breaklines, and eddy viscosity at levees and gates) — are the same clean-room code, or
 - what was rewritten and where.
 
 `docs/dg2-signoff-technical-record.md` sets this out per feature and leaves a concrete

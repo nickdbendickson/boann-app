@@ -50,6 +50,7 @@ from .nit_tables import conv_lookup
 G = 9.81
 H_DRY = 1e-3
 H_VEL = 0.01
+FILL = 1.25          # how much deeper than its cell a level edge's water is, to count in the step (outside)
 A_DRY = 1e-9           # m2: a face with less wet area carries no flow
 K_MIN = 1e-10          # m: conveyance-depth floor (see the gaps above)
 CFL_MAX = 0.7
@@ -167,16 +168,24 @@ class Model:
             d = d * gate_weight(np.abs(zL - zR) / self.t.dx, *self.gate)
         return d
 
-    def _floor(self, d, eL, eR, VL, VR, sill, top):
+    def _floor(self, d, eL, eR, hL, hR, sill, top):
         """With the depth floor on (nitfloor 1, 13.2.0): the drop held so the face's depth over its
         mean sill stays at least the upstream (higher-surface, L on a tie) cell's mean depth
-        V / dx^2 (kernels_nit.metal nit_face_level). Off: d unchanged."""
+        V / dx^2 (kernels_nit.metal nit_face_level). Both means leave out what lies outside the grid
+        (Tables.wall). Off: d unchanged."""
         if not self.floor:
             return d
-        sm = np.cumsum(sill, axis=-1)[..., -1] / sill.shape[-1]
-        hu = np.where(eL >= eR, VL, VR) / (self.t.dx * self.t.dx)
+        up = sill < self.t.wall
+        sm = np.cumsum(np.where(up, sill, 0.0), axis=-1)[..., -1] / np.maximum(up.sum(axis=-1), 1)
+        hu = np.where(eL >= eR, hL, hR)
         dm = np.maximum(top - (sm + hu), 0.0)
         return np.where((d > 0.0) & (d > dm), dm, d)
+
+    def _mean_depth(self):
+        """Each cell's water over its plan area inside the grid."""
+        t = self.t
+        n = np.maximum((t.s < t.wall).sum(axis=-1), 1)
+        return self.V / (t.dx * t.dx * (n / t.m))
 
     def _inner_x(self, eta):
         """(face (A, h, K), wet top level max(eL, eR)) on the inner x faces 1..nx-1."""
@@ -184,7 +193,8 @@ class Model:
         eL, eR = eta[:, :-1], eta[:, 1:]
         top = np.maximum(eL, eR)
         drop = self._drop(eL, eR, t.zmean[:, :-1], t.zmean[:, 1:])
-        ef = top - self._floor(drop, eL, eR, self.V[:, :-1], self.V[:, 1:], t.sx[:, 1:-1, :], top)
+        hc = self._mean_depth() if self.floor else self.V
+        ef = top - self._floor(drop, eL, eR, hc[:, :-1], hc[:, 1:], t.sx[:, 1:-1, :], top)
         return self._face(ef, t.sx[:, 1:-1, :], None if t.cx is None else t.cx[:, 1:-1, :]), top
 
     def _inner_y(self, eta):
@@ -192,7 +202,8 @@ class Model:
         eL, eR = eta[:-1, :], eta[1:, :]
         top = np.maximum(eL, eR)
         drop = self._drop(eL, eR, t.zmean[:-1, :], t.zmean[1:, :])
-        ef = top - self._floor(drop, eL, eR, self.V[:-1, :], self.V[1:, :], t.sy[1:-1, :, :], top)
+        hc = self._mean_depth() if self.floor else self.V
+        ef = top - self._floor(drop, eL, eR, hc[:-1, :], hc[1:, :], t.sy[1:-1, :, :], top)
         return self._face(ef, t.sy[1:-1, :, :], None if t.cy is None else t.cy[1:-1, :, :]), top
 
     def _face(self, ef, sill, lad):
@@ -310,13 +321,45 @@ class Model:
     def depth(self):
         return np.where(self.ok, np.maximum(self.eta - self.t.zbed, 0.0), 0.0)
 
+    def outside(self):
+        """(wave speed, storage rate) of the water outside the level edges, over the cells it is about
+        to fill: those it stands over FILL times as deep as (17.0.2; kernels_nit.metal k_track_nit,
+        and why: kernels_acc9.metal a9_outside). The level is the higher of now's and the one dt_max on."""
+        t, h = self.t, self.depth()
+        sig = rate = 0.0
+        for side in "NSWE":
+            j, i, sill, _jn, _in, _s = self._edge_cells(side)
+            k0 = edge_index(side, 0, self.nx, self.ny)
+            kind = self.ekind[k0:k0 + len(j)]
+            lev = np.array(self.elev[k0:k0 + len(j)], np.float64)
+            for k in np.nonzero(kind == HVAR)[0]:
+                s = self.series[self.eser[k0 + k]]
+                lev[k] = max(series_at(s, self.time), series_at(s, self.time + self.dt_max))
+            on = self.ok[j, i] & ((kind == HFIX) | (kind == HVAR))
+            H = np.where(on, lev - t.zbed[j, i], 0.0)
+            on &= (H > H_DRY) & (H > FILL * h[j, i])
+            if not on.any():
+                continue
+            sig = max(sig, float(np.sqrt(G * H[on]).max()))
+            _A, hf, _K = self._face(np.where(on, lev, self.eta[j, i]), sill, self._edge_lad(side))
+            a = np.maximum(np.sum(t.s[j, i] < lev[:, None], axis=-1) * t.asub, t.asub)
+            on &= hf > H_DRY
+            if on.any():
+                rate = max(rate, float(np.sqrt(G * hf[on] / a[on]).max()))
+        return sig, rate
+
     def stable_dt(self):
         """dt <= alpha dx / max_wet(sqrt(g h) + |u|), <= alpha sqrt(A_store / (g h_f)) on every wet
-        inner face, <= dt_max; a dry grid steps dt_max (spec ACC "Time step" + NIT storage limit)."""
+        inner face, <= dt_max, and by outside(); a dry grid steps dt_max but for that (spec ACC "Time step" + NIT storage limit)."""
         t = self.t
         h = self.depth()
         wet = h > H_DRY
         dt = self.dt_max
+        out, fill = self.outside()
+        if out > 0.0:
+            dt = min(dt, self.alpha * t.dx / out)
+        if fill > 0.0:
+            dt = min(dt, self.alpha / fill)
         if not wet.any():
             return dt
         ux, uy = self.cell_speed()
@@ -404,7 +447,7 @@ class Model:
         for k, (j, i, kind, si, _v) in enumerate(self.points):
             if kind == "QVAR":
                 src[j, i] += max(samp[si], 0.0) * dx * dt
-        avail = avail + src + np.where(ok, rain_rate * dt * dx * dx, 0.0)
+        avail = avail + src + np.where(ok, rain_rate * dt * dx * dx * t.share, 0.0)
         out = (np.maximum(qx[:, 1:], 0.0) + np.maximum(-qx[:, :-1], 0.0)
                + np.maximum(qy[1:, :], 0.0) + np.maximum(-qy[:-1, :], 0.0)) * dt * dx
         lim = np.ones((ny, nx))
@@ -438,9 +481,9 @@ class Model:
                 add = -V[j, i] if V[j, i] > 0.0 else 0.0
             V[j, i] += add
             self.vol_in += add
-        # 8. rainfall
+        # 8. rainfall, on the cell's ground inside the grid
         if rain_rate > 0.0:
-            r = np.where(ok, rain_rate * dt * dx * dx, 0.0)
+            r = np.where(ok, rain_rate * dt * dx * dx * t.share, 0.0)
             V = V + r
             self.vol_rain += float(r.sum())
             self.vol_in += float(r.sum())

@@ -59,7 +59,7 @@ from . import qtmesh
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC on a quadtree (local inertial, block quadtree)"
-VERSION = "1.4.1"     # 1.4.1 (Boann 14.14.1): reports runon_subgrid: how many coarse leaves run run-on over ground that is not uniform, where the one-level-per-leaf pour can soak MORE than the uniform grid and leave the result shallow (post_run warns); no computed result moves. 1.4.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
+VERSION = "1.5.1"     # 1.5.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 1.5.0 (Boann 17.0.0): links that share a cell are held to the water it has (culvert.share_table); a breach cuts the breaklines on its notch; 1.4.1 (Boann 14.14.1): reports runon_subgrid: how many coarse leaves run run-on over ground that is not uniform, where the one-level-per-leaf pour can soak MORE than the uniform grid and leave the result shallow (post_run warns); no computed result moves. 1.4.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 1.3.0 (Boann 13.8.0): rainfall losses. 1.2.0 (Boann 13.7.0): dry-tile skip. 1.1.0 (Boann 13.6.0): in-terrain breach. 1.0.0 (Boann 13.0.0): friction on the new discharge (as ACC). 0.2.0 (Boann 12.4.0): culvert links and bridges. 0.1.0 (Boann 12.3.0): first quadtree ACC (CPU, Metal, OpenCL)
 
 G, H_DRY, H_VEL, H_MAX = e9.G, e9.H_DRY, e9.H_VEL, e9.H_MAX
 NODATA = e9.NODATA
@@ -254,6 +254,10 @@ class Engine:
             if (lv < 0).any() or (m.size[np.maximum(lv, 0)] != 1).any():
                 raise EngineError("a breach cell is not a fine quadtree cell (mesh bug)")
             self.breach_leaf = lv.astype(np.int64)
+        # the breaklines the breach cuts, and their faces (fine, as Mesh holds every crest)
+        self.notch_faces = bl.notch_faces(d.crest, d.breach, d.nx, None, d.breakline_warnings)
+        if self.notch_faces is not None:
+            self.notch_at = m.fine_faces(self.notch_faces.key)
         series, (s_cell, s_kind, s_ser), _ek, _es, rain, cblock = e9._kernel_tables(d)
         consts = {}
 
@@ -277,12 +281,11 @@ class Engine:
         self.nt = nty * ntx
         self.loss = d.losses is not None and rain != 0
         self.level_rows = e9.LevelRows(series, np.concatenate([
-            np.asarray(sers)[np.asarray(kinds) == ab.LEVEL] for kinds, sers in codes.values()]
-            + [s_ser[s_kind == ab.PLEVEL]]),
-            d.dt_max)
+            np.asarray(sers)[np.asarray(kinds) == ab.LEVEL] for kinds, sers in codes.values()]),
+            s_ser[s_kind == ab.PLEVEL], d.dt_max)
         lay = ab.accq_layout(nc, nf, m.cface.size, len(s_cell), len(series), real,
                              n_cblock=cblock.size + bblock.size + self.level_rows.size, nt=self.nt,
-                             loss=self.loss)
+                             loss=self.loss, n_share=cv.share_words(cblock, len(d.culverts)))
         a = self.a = backend.allocate(lay)
         a["z"][:] = m.z
         a["nm"][:nc] = m.n
@@ -344,7 +347,7 @@ class Engine:
         a["cface"][:] = m.cface
         self.has_level_edge = bool((ek == ab.LEVEL).any())
         self.n_culv = len(d.culverts)
-        self.c_state = []
+        self.c_state, self.c_block = [], cblock
         if self.n_culv:
             base = 2 * len(series)
             a["ser_ab"][base:base + cblock.size] = cblock
@@ -368,6 +371,7 @@ class Engine:
         p.wr = ab.accq_rows(nc, nf)
         p.n_src, p.n_series = len(s_cell), len(series)
         p.n_culv = self.n_culv
+        p.shared_cells = cv.shared_cells(cblock, self.n_culv)      # backends.draw_plan
         p.n_bface, p.bbase = self.n_bface, self.bbase
         p.fric2d = 1 if d.fric2d else 0
         p.rain = rain
@@ -392,6 +396,13 @@ class Engine:
                                           "bug)".format(g.index))
                     fs.append(f)
                 self.gauge_faces.append((g.sign, fs))
+
+    def cut_crests(self, notch):
+        """Lower the breaklines on the edges of the breach cells to the notch (m, per breach
+        cell)."""
+        low = self.notch_faces.lower(notch)
+        if low.size:
+            self.bk.arrays["fzc"][self.notch_at[low]] = self.notch_faces.z[low]
 
     # -- dry-tile skip (Boann 13.7.0) ---------------------------------------------------------
     # As engine_fvq.Engine: a step wets at most one more cell across a face (two dry cells carry
@@ -496,6 +507,10 @@ class Engine:
         sdh = self.bk.arrays["sdh"]
         return [tuple(float(v) for v in sdh[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
 
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.bk.arrays["sdh"], self.c_state, self.c_block, self.n_culv)
+
     # -- rainfall losses (Boann 13.7.0): losses.py works on the fine grid; a leaf takes the mean
     # of its fine cells' factors, and water given back lands on the leaf over its fine cells
     def set_rain_factor(self, f):
@@ -556,8 +571,8 @@ class Engine:
         self.bk.run_batch(p, 1)
         p.mode = 0
 
-    set_series, held_step, run_steps = (e9.Engine.set_series, e9.Engine.held_step,
-                                        e9.Engine.run_steps)
+    set_series, look_outside, held_step, run_steps = (
+        e9.Engine.set_series, e9.Engine.look_outside, e9.Engine.held_step, e9.Engine.run_steps)
 
     def batch(self, t0, t_end, t_soft, nsteps):
         if not self.chunked:
@@ -604,7 +619,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     m = eng.mesh
     os.makedirs(d.dirroot, exist_ok=True)
     root = os.path.join(d.dirroot, d.resroot)
-    blocks = qtbuild.write_block_map(qtbuild.blockmap_stem(eng.proxy), eng.levels, eng.proxy,
+    blocks = qtbuild.write_block_map(qtbuild.blockmap_stem(eng.proxy, say), eng.levels, eng.proxy,
                                      eng.tile, qtbuild.case_crs(eng.proxy))
     say("{} {} on {}: {:,} cells for {:,} fine cells of {:g} m ({}x fewer), sim {:g} s, cfl {:g}, "
         "theta {:g}".format(NAME, VERSION, bk.device, m.nc, int(d.valid.sum()), d.dx,
@@ -635,6 +650,8 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         if d.breach.apply(eng.zfine, t):
             r, c = np.asarray(d.breach.rows, int), np.asarray(d.breach.cols, int)
             eng.a["z"][eng.breach_leaf] = eng.zfine[r, c]
+        if eng.notch_faces is not None and not d.breach.waiting():
+            eng.cut_crests(d.breach.notch(t))
         if pool is not None:
             pool.record(t, eng.h_leaf(), np.asarray(bk.arrays["qf"][:m.nf], np.float64))
 
@@ -801,7 +818,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
             for r in culvert_rows:
                 f.write("{:.3f} ".format(r[0]) + " ".join("{:.4f}".format(v) for v in r[1:])
                         + "\n")
-        culverts_out = cv.summary(d.culverts, eng.culvert_state(), say)
+        culverts_out = cv.summary(d.culverts, eng.culvert_state(), say, eng.culvert_cuts())
     if d.breach is not None:
         d.breach.write_bed(root + ".bed", eng.zfine)
         if pool is not None:
@@ -842,11 +859,15 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         stats["losses"] = lo.summary()
     if culverts_out:
         stats["culverts"] = culverts_out
+        stats.update(cv.cut_warnings(culverts_out))       # run.json
     if d.bridges:
         stats["bridges"] = br.summary(d.bridges, d.bridge_settings, say)
     bw = list(getattr(d, "breakline_warnings", None) or [])
     if d.crest or bw:
         stats["breaklines"] = bl.summary(d.crest, d.z, d.nx, d.dx)
+        if eng.notch_faces is not None:
+            stats["breaklines"]["breach"] = eng.notch_faces.stats()
+            say(eng.notch_faces.line())
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     if d.breach is not None and d.breach.trigger is not None:     # 14.13.0

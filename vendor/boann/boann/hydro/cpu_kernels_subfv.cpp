@@ -43,6 +43,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         }
         mf_dispatch<k_faces_subfv>(b, p, p.wc + 1, p.wr + 1);
         mf_dispatch<k_limit_subfv>(b, p, p.wc, p.wr);
+        if (p.n_culv != 0u) mf_dispatch<k_culv_draw_subfv>(b, p, 1, 1);
         mf_dispatch<k_cont_subfv>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_subfv>(b, p, 1, 1);
     }

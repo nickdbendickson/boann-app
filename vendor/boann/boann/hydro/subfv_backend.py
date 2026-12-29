@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SUBFV_KERNEL_SOURCE = os.path.join(HERE, "kernels_subfv.metal")
 SUBFV_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_subfv.cpp")
 SUBFV_KERNELS = ("k_begin_subfv", "k_eta_subfv", "k_faces_subfv", "k_limit_subfv", "k_cont_subfv",
-                 "k_end_subfv", "k_culv_rate_subfv", "k_culv_apply_subfv")
+                 "k_end_subfv", "k_culv_rate_subfv", "k_culv_apply_subfv", "k_culv_draw_subfv")
 
 
 class SubFVParams(ctypes.Structure):
@@ -36,7 +36,7 @@ class SubFVParams(ctypes.Structure):
 
 
 def subfv_buffer_layout(ny, nx, n_src, n_series, n_values, r, n_culv_src=0, n_cblock=0,
-                        side=False):
+                        side=False, n_share=0):
     """[(name, dtype, count)] in the order of kernels_subfv.metal's buffer indices 0..29. Each cell
     keeps its r*r sorted sub-elevations (s, stride m = r*r); the conserved state is volume V and the
     two momenta Px/Py (eta is inverted from V into its own buffer each step). The HLLC face fluxes are
@@ -58,7 +58,7 @@ def subfv_buffer_layout(ny, nx, n_src, n_series, n_values, r, n_culv_src=0, n_cb
     nsrc, nsrcb = n_src, cells
     if n_culv_src:
         nsrc += 1 + n_culv_src
-        nsrcb += n_culv_src
+        nsrcb += n_culv_src + n_share
     k = 2 if side else 1
     return [("s", f, cells * m), ("nc2", f, cells), ("V", f, cells), ("Px", f, cells),
             ("Py", f, cells), ("eta", f, cells), ("src", f, nsrcb), ("hmax", f, cells),
@@ -82,8 +82,8 @@ def _subfv_plan(p):
     nc = int(getattr(p, "n_culv", 0))
     if nc:
         out += [("k_culv_rate_subfv", (nc, 1, 1)), ("k_culv_apply_subfv", one)]
-    return out + [("k_faces_subfv", faces), ("k_limit_subfv", cells), ("k_cont_subfv", cells),
-                  ("k_end_subfv", one)]
+    return out + [("k_faces_subfv", faces), ("k_limit_subfv", cells)] + be.draw_plan(
+        p, "k_culv_draw_subfv") + [("k_cont_subfv", cells), ("k_end_subfv", one)]
 
 
 SUBFV_SPEC = be.Spec("subfv", SUBFV_KERNEL_SOURCE, be.SHIM, SUBFV_CPU_SOURCE, SUBFV_KERNELS,

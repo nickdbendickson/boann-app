@@ -45,7 +45,7 @@ from . import deckwords
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC (local inertial)"
-VERSION = "14.7.0"    # 14.7.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py), off by default: without it every result is bit for bit as before.
+VERSION = "14.8.1"    # 14.8.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 14.8.0 (Boann 17.0.0): links that share a cell are held to the water it has (culvert.share_table); a breach cuts the breaklines on its notch; 14.7.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py), off by default: without it every result is bit for bit as before.
 # was: VERSION = "14.6.0"   # 14.6.0: ice cover (ice.py) and depth-varying n (roughness.py, k_ndep), off by default; 14.3.0: face structures (weirs, roads, gates; pumps on the culvert link; structure.py); 13.3.0: run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 13.0.0: friction on the new discharge (thin-sheet pulses); 11.2.0: rainfall losses (losses.py; off by default); 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
 
 G = 9.81                 # spec constant g
@@ -107,7 +107,9 @@ class LevelRows:
     REACH = 1.5 * 1.06            # a full step is at most 1.05 dt_max (a9_step)
     FAR = 3.0e37
 
-    def __init__(self, series, used, dt_max):
+    def __init__(self, series, edges, points, dt_max):
+        self.edges = np.unique(np.asarray(edges, np.int64))         # the level edges' own series
+        used = np.concatenate([self.edges, points])
         self.n = len(series)
         self.reach = self.REACH * float(dt_max)
         self.rows = [(k, series[k].series) for k in sorted({int(k) for k in used})
@@ -193,8 +195,8 @@ class Deck:
         if not 0.0 <= self.theta <= 1.0:
             raise EngineError("theta must be in [0, 1] (the .par gives {})".format(self.theta))
         self.arr_depth = num("inittm_depth", H_DRY)
-        self.fric2d = "1dfriction" not in par
-        self.depthoff = "depthoff" in par
+        self.fric2d = not dio.word_on(par, "1dfriction")
+        self.depthoff = dio.word_on(par, "depthoff")
         if "advection" in par:
             notes.append("'advection' is not part of the 9.0 ACC engine (spec decision 4): this "
                          "deck runs plain ACC.")
@@ -355,7 +357,7 @@ def _kernel_tables(d):
     if d.culverts:
         kind_code = {"in": ab.CULV, "out": ab.CULV, "sense": ab.CSTATE, "state": ab.CSTATE}
         cells, kinds, cidx, cblock = cv.kernel_pack(d.culverts, d.grid, d.culvert_settings,
-                                                    len(s_cell))
+                                                    len(s_cell), points=list(s_cell), twice=True)
         s_cell += cells
         s_kind += [kind_code[k] for k in kinds]
         s_ser += cidx
@@ -434,12 +436,13 @@ class Engine:
             zblock, zbits = (bl.kernel_pack(d.crest, d.nx) if d.crest else (np.zeros(0), []))
             self.n_slaw = 0
         self.loss = d.losses is not None and rain != 0
-        self.level_rows = LevelRows(series, np.concatenate([
-            eser[ekind == ab.LEVEL], s_ser[s_kind == ab.PLEVEL]]), d.dt_max)
+        self.level_rows = LevelRows(series, eser[ekind == ab.LEVEL],
+                                    s_ser[s_kind == ab.PLEVEL], d.dt_max)
         lay = ab.layout(d.ny, d.nx, len(s_cell), len(series), self.real,
                         n_cblock=cblock.size + bblock.size + zblock.size + self.level_rows.size,
                         loss=self.loss,
-                        ndep=d.depth_n is not None)
+                        ndep=d.depth_n is not None,
+                        n_share=cv.share_words(cblock, len(d.culverts)))
         a = backend.allocate(lay)
         self.a = a
         cells = d.ny * d.nx
@@ -473,7 +476,7 @@ class Engine:
         a["ekind"][:] = ekind
         a["eser"][:] = eser
         self.n_culv = len(d.culverts)
-        self.c_state = []
+        self.c_state, self.c_block = [], cblock
         if self.n_culv:
             base = 2 * len(series)
             a["ser_ab"][base:base + cblock.size] = cblock
@@ -491,6 +494,11 @@ class Engine:
         self.zbase = self.bbase + bblock.size
         if self.n_zface:
             a["ser_ab"][self.zbase:self.zbase + zblock.size] = zblock
+        # the breaklines the breach cuts, and where their crests are in ser_ab
+        self.notch_faces = bl.notch_faces(d.crest, d.breach, d.nx, d.structures,
+                                          d.breakline_warnings)
+        if self.notch_faces is not None:
+            self.notch_at = self.zbase + bl.crest_words(zblock, self.notch_faces, self.n_zface)
         self.lbase = self.zbase + zblock.size
         if self.level_rows.size:
             self.level_rows.pack(a["ser_ab"][self.lbase:self.lbase + self.level_rows.size])
@@ -510,6 +518,7 @@ class Engine:
         p.nx, p.ny = d.nx, d.ny
         p.n_src, p.n_series = len(s_cell), len(series)
         p.n_culv = self.n_culv
+        p.shared_cells = cv.shared_cells(cblock, self.n_culv)      # backends.draw_plan
         p.n_bface, p.bbase = self.n_bface, self.bbase
         p.n_zface, p.zbase = self.n_zface, self.zbase
         p.fric2d = 1 if d.fric2d else 0
@@ -526,11 +535,22 @@ class Engine:
         n = self.d.ny * self.d.nx
         return self.bk.arrays[name][:n].reshape(self.d.ny, self.d.nx)
 
+    def cut_crests(self, notch):
+        """Lower the breaklines on the edges of the breach cells to the notch (m, per breach
+        cell)."""
+        low = self.notch_faces.lower(notch)
+        if low.size:
+            self.bk.arrays["ser_ab"][self.notch_at[low]] = self.notch_faces.z[low]
+
     def culvert_state(self):
         """[(Q, eta_in, eta_out, |Q| max, eta_in max, eta_out max)] per culvert, as k_head left
         them (the last step's)."""
         sdh = self.bk.arrays["sdh"]
         return [tuple(float(v) for v in sdh[s0:s0 + cv.N_STATE]) for s0 in self.c_state]
+
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.bk.arrays["sdh"], self.c_state, self.c_block, self.n_culv)
 
     def set_rain_factor(self, f):
         """Each cell's share of the rain from now on (losses.py), the second grid of nm."""
@@ -615,6 +635,25 @@ class Engine:
         if self.level_rows.size:
             self.level_rows.fill(ab_[self.lbase:self.lbase + self.level_rows.size], t0, t1)
 
+    def look_outside(self, span):
+        """Before a batch of span seconds: where a level edge's level stands higher at its start, or
+        rises more in a longest step, than the last step's end could see, the next step counts the
+        wave speed of the water outside (17.0.2; kernels_acc9.metal a9_outside, Params.mode 3). So
+        does the run's first."""
+        k = self.level_rows.edges
+        if not k.size:
+            return
+        ab_ = np.asarray(self.bk.arrays["ser_ab"][:2 * len(self.series)], np.float64)
+        a, b = ab_[2 * k], ab_[2 * k + 1]
+        top = np.maximum(a, a + b * min(self.d.dt_max, span))
+        seen, self.level_seen = getattr(self, "level_seen", None), a + b * span
+        if seen is None or np.any(top > seen + 1e-6 * np.maximum(1.0, np.abs(seen))):
+            self.p.mode = 3
+            try:
+                self.bk.run_batch(self.p, 1)
+            finally:
+                self.p.mode = 0
+
     def run_steps(self, t0, nsteps, due=None, sample=None):
         """nsteps steps of the batch from t0. due(): the time of the next product sample (tracker.py),
         and sample(t) takes it. The steps then run in as many launches as it takes to stop at the
@@ -671,6 +710,7 @@ class Engine:
         p.t_end = t_end - t0
         p.t_soft = (t_soft - t0) if t_soft < t_end else (t_end - t0) * 2.0 + 1.0
         self.set_series(t0, t_end)
+        self.look_outside(t_end - t0)
         self.run_steps(t0, nsteps, due, sample)
         st = self.bk.arrays["st"]
         tr = float(st[ab.S_T])
@@ -755,15 +795,23 @@ def _run(d, bk, progress, cancel, say):
     pool = bc9.PoolLog(d.breach.pool_mask, d.dx) if (d.breach is not None and
                                                     d.breach.pool_mask.any()) else None
 
+    # the bed now, for the product samples: the host's own copy, as looking the grid up on a GPU
+    # with its own memory would send it back up before the next batch
+    bed = np.array(d.z, np.float64) if d.breach is not None else None
+
     def apply_bed(t):
         z = eng.grid("z")
         zz = np.array(z, np.float64)
         if d.breach.waiting():                   # 14.13.0 level trigger
             wr, wc = d.breach.watch_rows, d.breach.watch_cols
             d.breach.check(t, h_now()[wr, wc], zz[wr, wc])
+        if eng.notch_faces is not None and not d.breach.waiting():
+            eng.cut_crests(d.breach.notch(t))
         n = d.breach.apply(zz, t)
         if n:
             z[...] = zz
+            r, c = d.breach.rows, d.breach.cols
+            bed[r, c] = z[r, c]                  # as the engine holds it (float32 on a GPU)
         if pool is not None:
             qx, qy = eng.faces()
             pool.record(t, h_now(), np.asarray(qx, np.float64), np.asarray(qy, np.float64))
@@ -778,21 +826,11 @@ def _run(d, bk, progress, cancel, say):
     trk = tracker.for_run(d.par_path, d.ny, d.nx, d.xll, d.yll, d.dx, d.z, d.valid, d.sim_time,
                           d.saveint, restart.frame_sums(resumed[4]) if resumed else ())
 
-    def bed_now():
-        """The bed a sample's water surface stands on: the DEM's, with the breach cells as cut so
-        far (None without a breach: the tracker's own)."""
-        if d.breach is None:
-            return None
-        zb = np.array(d.z, np.float64)
-        rr, cc = d.breach.rows, d.breach.cols
-        zb[rr, cc] = np.asarray(eng.grid("z"), np.float64)[rr, cc]
-        return zb
-
     def track(t):
         vel, _faces = trk.needs(t)
         qx, qy = eng.faces()
         u, v = tracker.cell_velocity(qx, qy, h_now()) if vel else (None, None)
-        trk.sample(t, eng.grid("h"), u, v, faces=(qx, qy), z=bed_now() if vel else None)
+        trk.sample(t, eng.grid("h"), u, v, faces=(qx, qy), z=bed)
 
     # the batch halts for each product sample due on its way (run_steps)
     halts = dict(due=lambda: trk.next_t, sample=track) if trk is not None else {}
@@ -1013,7 +1051,7 @@ def _run(d, bk, progress, cancel, say):
             for r in culvert_rows:
                 f.write("{:.3f} ".format(r[0]) + " ".join("{:.4f}".format(v) for v in r[1:])
                         + "\n")
-        culverts_out = cv.summary(d.culverts, eng.culvert_state(), say)
+        culverts_out = cv.summary(d.culverts, eng.culvert_state(), say, eng.culvert_cuts())
     if d.breach is not None:
         d.breach.write_bed(root + ".bed", np.asarray(eng.grid("z"), np.float64))
         if pool is not None:
@@ -1054,6 +1092,7 @@ def _run(d, bk, progress, cancel, say):
         stats["depth_n"] = dn.summary(d.dx)
     if culverts_out:
         stats["culverts"] = culverts_out
+        stats.update(cv.cut_warnings(culverts_out))       # run.json
     if d.bridges:
         stats["bridges"] = br.summary(d.bridges, d.bridge_settings, say)
     if struct_on:
@@ -1061,11 +1100,16 @@ def _run(d, bk, progress, cancel, say):
         peaks = [max([abs(r[1][k]) for r in struct_rows] or [0.0])
                  for k in range(len(d.structures.rows))]
         stats["structures"] = stc.summary(d.structures, peaks, say)
+        if d.structures.warnings:
+            stats["structure_warnings"] = list(d.structures.warnings)     # run.json
     bw = list(getattr(d, "breakline_warnings", None) or [])
     if d.crest or bw:
         stats["breaklines"] = bl.summary(d.crest, d.z, d.nx, d.dx)
         say("Breaklines: {faces} faces ({length_m} m), crest {rise_m_mean} m above the cells on "
             "average, {rise_m_max} m at most.".format(**stats["breaklines"]))
+        if eng.notch_faces is not None:
+            stats["breaklines"]["breach"] = eng.notch_faces.stats()
+            say(eng.notch_faces.line())
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     if d.breach is not None and d.breach.trigger is not None:     # 14.13.0

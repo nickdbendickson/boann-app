@@ -23,9 +23,11 @@ the culvert file it is given. Vector inputs are GeoJSON in the DEM's coordinates
 Units: US by default (--units us): sizes, inverts, raises and messages in feet, drainage areas
 in square miles, and the shared culvert file carries span_ft / rise_ft / invert_up_ft ...;
 --units si gives metres and km2 (span_m ...). Either file is read back by deck and check.
-Distances on the ground follow the DEM's CRS unit (a US-foot CRS is handled), and a DEM's
-elevations are taken in its CRS's linear unit unless --z-unit says otherwise. The deck's
-.culvert file and the engine stay in metres.
+Distances on the ground follow the DEM's CRS unit (a US-foot CRS is handled). A DEM's elevations
+are in the unit --z-unit gives, else the one its band or its vertical coordinate system names, as
+`boann.grid condition` reads them; when nothing names one, in feet in a foot CRS (with a warning) and
+in metres otherwise. Each command says which it took. The deck's .culvert file and the engine stay in
+metres.
 """
 import argparse
 import os
@@ -34,6 +36,7 @@ import warnings
 
 import numpy as np
 
+from . import condition as CD
 from . import crest as C
 from . import crossings as X
 
@@ -55,20 +58,35 @@ def _crs_unit_m(wkt):
         from osgeo import osr
         s = osr.SpatialReference()
         s.ImportFromWkt(wkt)
-        return 1.0 if s.IsGeographic() else float(s.GetLinearUnits() or 1.0)
+        return 1.0 if s.IsGeographic() else CD.horizontal_unit(s)
     except Exception:                                               # noqa - fall back to metres
         return 1.0
 
 
-def _z_to_m(flag, wkt):
-    """Elevation unit to metres: --z-unit ft|m when given, else the CRS's linear unit (feet
-    for a foot CRS, metres otherwise)."""
-    if flag == "ft":
-        return X.FT
-    if flag == "m":
-        return 1.0
+def _heights(path, wkt, flag, say, opt="--z-unit", out=None):
+    """The unit of the elevations of the DEM `path`, as condition reads it (condition._z_unit): `flag`
+    (what the option `opt` gave), else its band's or its vertical CRS'. When nothing states one, feet in
+    a foot CRS, with a warning, and metres otherwise. Says what it took. Returns (metres per unit, the
+    text for the band of `out`, the DEM to be written, and that DEM's coordinate system)."""
+    z_m, name, stated, out_wkt, warn = CD._z_unit(path, wkt, flag, opt=opt, out=out)
     h = _crs_unit_m(wkt)
-    return h if abs(h - X.FT) < 1e-5 else 1.0
+    h = h if CD._near(h, X.FT) else 1.0
+    if z_m is None:
+        why = "nothing in it states the unit; its coordinate system is in feet"
+        warn.append("{}: its coordinate system is in feet, and nothing in it says whether its elevations "
+                    "are in feet or in metres: they are taken to be in feet. If they are in metres pass "
+                    "{} m ({} ft says they are in feet)".format(path, opt, opt))
+    else:
+        why = ("{} says so".format(opt) if flag else
+               "its band or its vertical coordinate system says so" if stated else
+               "nothing in it states another unit")
+    was = h if flag is None else X.FT if flag == "ft" else 1.0
+    if z_m is None or CD._near(z_m, was):
+        z_m = was                           # one kind of foot or the other: the numbers stay as they were
+    say("elevations of {}: read in {} ({})".format(path, "metres" if CD._near(z_m, 1.0) else "feet", why))
+    for w in warn:
+        say("WARNING: " + w)
+    return z_m, name, out_wkt
 
 
 def _raster_wkt(path):
@@ -119,10 +137,10 @@ def _parser():
                    "(radius_m property = half the span)")
     c.add_argument("--max-raise", type=float, help="largest raise, in --units (default "
                    "{:.1f} ft / {:g} m)".format(C.MAX_RAISE_M / X.FT, C.MAX_RAISE_M))
-    c.add_argument("--z-unit", choices=("ft", "m"), help="the DEM's elevation unit (default: "
-                   "its CRS's linear unit)")
-    c.add_argument("--fine-z-unit", choices=("ft", "m"), help="the fine DEM's elevation unit "
-                   "(default: its CRS's linear unit)")
+    z_help = ("the {} elevation unit (default: what its band or its vertical coordinate system says, "
+              "else feet in a foot CRS and metres otherwise)")
+    c.add_argument("--z-unit", choices=("ft", "m"), help=z_help.format("DEM's"))
+    c.add_argument("--fine-z-unit", choices=("ft", "m"), help=z_help.format("fine DEM's"))
     units(c)
     g = sub.add_parser("culverts", help="guess culverts at road / drainage crossings")
     g.add_argument("dem")
@@ -137,9 +155,8 @@ def _parser():
                    "{:.0f} ft ({:g} m) of one are dropped, and they are written first".format(
                        X.MATCH_M / X.FT, X.MATCH_M))
     g.add_argument("--fine", help="a finer DEM for the inverts, same CRS (default the DEM)")
-    g.add_argument("--z-unit", choices=("ft", "m"), help="the DEM's elevation unit (default: "
-                   "its CRS's linear unit)")
-    g.add_argument("--fine-z-unit", choices=("ft", "m"))
+    g.add_argument("--z-unit", choices=("ft", "m"), help=z_help.format("DEM's"))
+    g.add_argument("--fine-z-unit", choices=("ft", "m"), help=z_help.format("fine DEM's"))
     g.add_argument("--crs", help="recorded in the file (default: the DEM's EPSG code if any)")
     units(g)
     d = sub.add_parser("deck", help="the shared culvert file as a deck's culvertfile")
@@ -151,8 +168,7 @@ def _parser():
     k.add_argument("dem")
     k.add_argument("--origin", nargs=2, type=float, default=(0.0, 0.0), metavar=("X0", "Y0"),
                    help="the deck origin a .culvert file's coordinates are relative to")
-    k.add_argument("--z-unit", choices=("ft", "m"), help="the DEM's elevation unit (default: "
-                   "its CRS's linear unit)")
+    k.add_argument("--z-unit", choices=("ft", "m"), help=z_help.format("DEM's"))
     units(k)
     return p
 
@@ -174,12 +190,13 @@ def _epsg(wkt):
 def cmd_crest(a, say):
     f = UNIT[a.units][1]
     max_raise_m = C.MAX_RAISE_M if a.max_raise is None else a.max_raise * f
+    z_m, unit, out_wkt = _heights(a.dem, _raster_wkt(a.dem), a.z_unit, say, out="The burned DEM")
+    fine_z_m = _heights(a.fine, _raster_wkt(a.fine), a.fine_z_unit, say, "--fine-z-unit")[0]
     st = C.burn_file(a.dem, a.out, _lines(a.lines), a.fine,
                      paths=_lines(a.keep_open), points=sum(
                          (C.read_points(p) for p in a.bridges or []), []),
-                     z_to_m=_z_to_m(a.z_unit, _raster_wkt(a.dem)),
-                     fine_z_to_m=_z_to_m(a.fine_z_unit, _raster_wkt(a.fine)),
-                     max_raise_m=max_raise_m)
+                     z_to_m=z_m, fine_z_to_m=fine_z_m, max_raise_m=max_raise_m, unit=unit,
+                     out_wkt=out_wkt)
     if st.get("skipped"):
         say("crest burn skipped: cells are {}, finer than {}".format(
             _len(st["cell_m"], a.units), _len(C.MIN_CELL_M, a.units)))
@@ -189,6 +206,8 @@ def cmd_crest(a, say):
                 st["raised"], st["line_cells"], _len(st["mean_raise_m"], a.units),
                 _len(st["max_raise_m"], a.units), st["kept_open"], st["skipped_over_max"],
                 _len(max_raise_m, a.units), st["fine_missing"]))
+    for w in st.get("warnings", ()):
+        say("WARNING: " + w)
     say("wrote " + a.out)
     return 0
 
@@ -214,9 +233,9 @@ def cmd_culverts(a, say):
     rows, dropped = X.drop_near(rows, [r["line"] for r in known], X.MATCH_M / h)
     if a.fine:
         fz, fx0, fy0, fdx, fwkt = _read_dem(a.fine)
-        fz = fz * _z_to_m(a.fine_z_unit, fwkt)
+        fz = fz * _heights(a.fine, fwkt, a.fine_z_unit, say, "--fine-z-unit")[0]
     else:
-        fz, fx0, fy0, fdx = z * _z_to_m(a.z_unit, wkt), x0, y0, dx
+        fz, fx0, fy0, fdx = z * _heights(a.dem, wkt, a.z_unit, say)[0], x0, y0, dx
     for r in rows:
         r["barrel_line"] = X.burn_line(r, X.BURN_MARGIN_M / h, h)
     for n in X.set_inverts(rows, fz, fx0, fy0, fdx, crs_unit_m=h):
@@ -287,7 +306,7 @@ def cmd_check(a, say):
     from ..hydro import bc9
     from ..hydro import culvert as CV
     z, x0, y0, dx, wkt = _read_dem(a.dem)
-    z = z * _z_to_m(a.z_unit, wkt)          # checked in metres, as the engine runs
+    z = z * _heights(a.dem, wkt, a.z_unit, say)[0]      # checked in metres, as the engine runs
     h = _crs_unit_m(wkt)                    # a foot CRS: the grid and the culverts in metres
     ny, nx = z.shape
     ox, oy = a.origin

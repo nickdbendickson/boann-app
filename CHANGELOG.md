@@ -2,6 +2,17 @@
 
 ## 0.7.0
 
+- Boann 17.0.4 (boann repo 1fd4e8b), was 16.2.0. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. Results of existing studies move only where: culverts
+  or pumps that share a cell asked for more water than it held (17.0.0); a breakline, weir or
+  road runs past or along the edge of the grid, where it left a gap of one cell (17.0.0); a NIT
+  study has no-data cells or open edges at the end of its DEM (17.0.0); or an fv, fv2 or
+  quadtree fv study uses run-on, return flow or soil recovery (16.2.1). NIT arrival times now
+  start at 1 mm of water (16.2.1). The water-level edge, breach-under-a-breakline and partly
+  open side fixes of 17.0.0 to 17.0.2 do not reach the app's studies: it opens whole sides only
+  and gives a breach as an inflow. Boann now stops on soil values outside their range. 17.0.4 fixes
+  `boann prep` and the terrain conditioner, which the app does not use. Screen,
+  Everyday and Final stay acc, acc and fv.
 - Boann 16.2.0 (boann repo aa5485d), was 16.1.4. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. 16.2.0 adds `fv2h` (FV2 in one stage); the app still
   offers the same solvers. Results of existing studies move where: 16.1.6 NIT rain on a coarse

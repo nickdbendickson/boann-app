@@ -82,7 +82,8 @@ Deck words (.par; [losses] in a TOML case):
                               (default 0: none); needs a rain or snowmelt series
   return_k_h K                the store's time constant, hours (needed with return_frac)
 A grid's no-data cells take the single value if one is given, else the no-loss value (CN 100,
-Ks 0, frozen_cap 0, swe 0). Grids derived from land cover and soils: losses_prep.py.
+Ks 0, frozen_cap 0, swe 0). A curve number outside 1-100, a dtheta outside 0-1 and a negative Ks
+or psi on a cell of the DEM stop the run (soil_grid). Grids derived from land cover and soils: losses_prep.py.
 
 Outputs: <resroot>.infil, the cumulative infiltrated depth per cell (m); with snow, <resroot>.swe,
 the snow water equivalent left (m). Run stats: rain_gross_m3 (the water that reached the ground:
@@ -135,6 +136,42 @@ def _grid(par, wd, key, shape, fallback):
     a = np.asarray(a, np.float64)
     good = np.isfinite(a) & ~np.isclose(a, nod, atol=1e-4)
     return np.where(good, a, fallback if one is None else one), True
+
+
+# the soil parameters a grid or a value must keep to: (lowest, highest, the rounding let through, the
+# unit). The rounding is a float32 raster's: 100 may read 100.00001
+SOIL = {"cn": (1.0, 100.0, 1e-4, ""), "ga_dtheta": (0.0, 1.0, 1e-6, ""),
+        "ga_ks": (0.0, math.inf, 1e-4, " mm/h"), "ga_psi": (0.0, math.inf, 1e-4, " mm")}
+
+
+def soil_grid(par, wd, key, valid, fallback):
+    """_grid of a SOIL parameter, refused when a cell the DEM covers holds a value outside its range.
+    They used to be clipped to it without a word: a curve number of 0.75 ran as 1 and a dtheta of 30
+    as 1, and the soil took in nearly all of the rain."""
+    a, from_file = _grid(par, wd, key, np.shape(valid), fallback)
+    lo, hi, tol, unit = SOIL[key]
+    at = a[np.asarray(valid, bool)]
+    bad = ~(np.isfinite(at) & (at >= lo - tol) & (at <= hi + tol))
+    if bad.any():
+        least, most = float(at[bad].min()), float(at[bad].max())
+        slip = ""
+        if key == "cn" and 0.0 < least and most < 1.0:
+            slip = "Give a curve number of 75 as 75, not 0.75. "
+        elif key == "ga_dtheta" and least > 1.0:
+            slip = "Give a moisture deficit of 30 per cent as 0.3, not 30. "
+        what = "the deck's {} {}".format(key, par.get(key))
+        found = ""
+        if from_file:
+            what = "the {}file {}".format(key, par.get(key + "file"))
+            if _given(par, key):
+                what += " (its no-data cells take {} {})".format(key, par.get(key))
+            found = " on {} of the DEM's {} cells: they hold {:g} to {:g}".format(
+                int(bad.sum()), at.size, least, most)
+        raise EngineError("{} is outside the valid range, {}{}{}. {}{}".format(
+            what, "{:g} to {:g}".format(lo, hi) if hi < math.inf else "{:g} or more".format(lo), unit,
+            found, slip, "Correct the grid, or if those cells have no data declare "
+            "their value as its NODATA_value" if from_file else "Correct the value"))
+    return a
 
 
 def read_series(path, allow_negative=False):
@@ -265,7 +302,7 @@ def from_par(par, wd, shape, valid, has_rain=True):
     if m == "scs":
         if not (_given(par, "cn") or _given(par, "cnfile")):
             raise EngineError("losses scs needs cn or cnfile")
-        cn, _ = _grid(par, wd, "cn", shape, 100.0)
+        cn = soil_grid(par, wd, "cn", valid, 100.0)
         lam = _num(par, "scs_lambda", SCS_LAMBDA_DEFAULT)
         if not 0.0 <= lam <= 1.0:
             raise EngineError("scs_lambda must be in [0, 1]")
@@ -279,9 +316,9 @@ def from_par(par, wd, shape, valid, has_rain=True):
         for k in ("ga_ks", "ga_psi", "ga_dtheta"):
             if not (_given(par, k) or _given(par, k + "file")):
                 raise EngineError("losses greenampt needs {0} or {0}file".format(k))
-        ks, _ = _grid(par, wd, "ga_ks", shape, 0.0)
-        psi, _ = _grid(par, wd, "ga_psi", shape, 0.0)
-        dth, _ = _grid(par, wd, "ga_dtheta", shape, 0.0)
+        ks = soil_grid(par, wd, "ga_ks", valid, 0.0)
+        psi = soil_grid(par, wd, "ga_psi", valid, 0.0)
+        dth = soil_grid(par, wd, "ga_dtheta", valid, 0.0)
         f0 = _num(par, "ga_f0", 0.0)
         if f0 < 0.0:
             raise EngineError("ga_f0 must not be negative")
@@ -760,6 +797,14 @@ class Losses:
     def stored(self):
         """Water (m per cell) that has not come back yet."""
         return self.store + self.owed
+
+    def ran_to(self, t):
+        """The interval's last solver step ended at t, past its planned end (FV1, FV2, fv2h and
+        the quadtree FV1 run the first step past it): run-on, return flow and recovery get the time
+        that really passed. The next interval starts at t, so up to 16.2.0 the time between was
+        nobody's: 2 to 5 % of the run at the default lossint, more where a step is near it."""
+        if self.t1 > self.t0 and t > self.t1:
+            self.t1 = float(t)
 
     def end_interval(self, h=None):
         """After the interval [t0, t1] and any run-on: the dry cells' soil recovers."""

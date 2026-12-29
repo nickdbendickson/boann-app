@@ -27,7 +27,9 @@ start stay at the finest level.
 
 The block map (qt_blockmap STEM, default <resroot>_blocks in the results folder): STEM.asc (cell
 size in metres per tile; edit it and give it back as qt_levels), STEM.tif (the same as a GeoTIFF
-in the case's coordinate system) and STEM.geojson (one polygon per cell size).
+in the case's coordinate system) and STEM.geojson (one polygon per cell size). Where one of them
+is a file the deck itself names (the edited map given back under its own name), the three are
+written as STEM_run instead: a run does not write over its own input.
 
 Pure numpy; the channel rule uses BoannGrid's fill and flow accumulation (grid/flow.py)."""
 import importlib
@@ -38,6 +40,7 @@ import os
 import numpy as np
 
 from . import deckio as bl
+from . import deckwords
 from . import qtmesh
 
 TOL_DEFAULT = 0.10
@@ -45,6 +48,7 @@ CHANNEL_KM2 = 1.0
 CHANNEL_BUFFER = 20.0
 LINE_BUFFER = 20.0
 POINT_RADIUS = 300.0
+ROUNDED = 0.000501      # m: a cell size of a block map with 3 decimals may lie this far below its own
 
 EngineError = bl.EngineError
 
@@ -79,7 +83,8 @@ def options(d):
         if cm < d.dx * (1 - 1e-6):
             raise EngineError("qt_coarsest ({} m) is finer than the DEM's cells ({} m)".format(
                 cm, d.dx))
-        kmax = int(math.floor(math.log2(cm / d.dx) + 1e-6))
+        # a map given back may hold the coarsest cells rounded, as may the word that allows them
+        kmax = level_of(cm, d.dx, top, ROUNDED if _path(d, "qt_levels") else 0.0)
     else:
         kmax = int(_num(par, "qt_maxlevel", qtmesh.MAX_LEVEL))
     if "qt_finest" in par:
@@ -203,9 +208,12 @@ def read_areas(path):
     return out
 
 
-def level_of(cell_m, dx, kmax):
+def level_of(cell_m, dx, kmax, slack=0.0):
+    """the coarsest level whose cells are at most cell_m, or slack more: ROUNDED where cell_m has 3
+    decimals (13.333 for the 13.3333 m of four 3.33333 m cells)"""
     if cell_m is None or cell_m <= dx:
         return 0
+    cell_m += min(slack, 0.01 * cell_m)
     return int(max(0, min(kmax, math.floor(math.log2(cell_m / dx) + 1e-6))))
 
 
@@ -221,7 +229,7 @@ def read_levels(path, d, tile, kmax):
             from . import outputs
             a, _x, _y, _c = outputs.read_grid(path)
             a = np.where(np.isfinite(a), a, d.dx)
-            lv = np.vectorize(lambda v: level_of(float(v), d.dx, kmax))(a).astype(np.int64)
+            lv = np.vectorize(lambda v: level_of(float(v), d.dx, kmax, ROUNDED))(a).astype(np.int64)
         else:
             lv = np.loadtxt(path, dtype=np.int64, ndmin=2)
     except (OSError, ValueError) as e:
@@ -241,7 +249,8 @@ def levels_for_deck(d, log=None):
     notes = {}
     if o["levels"]:
         lv = read_levels(o["levels"], d, tile, kmax)
-        notes["block_map"] = os.path.basename(o["levels"])
+        # by the deck word's name: block_map in a run's or a mesh's stats is the files written
+        notes["qt_levels"] = os.path.basename(o["levels"])
     else:
         lv = qtmesh.levels_by_relief(d.z, d.valid, o["tol"], kmax, tile, plane=o["plane"])
         notes["relief_tol_m"] = o["tol"]
@@ -317,7 +326,9 @@ def write_block_map(stem, lv, d, tile, crs=None):
     folder = os.path.dirname(os.path.abspath(stem))
     os.makedirs(folder, exist_ok=True)
     out = []
-    bl._write_asc(stem + ".asc", cell, d.xll, yll, tdx, fmt="%.3f")
+    # 3 decimals where they hold the cell size, else more (3.333 is not a 3.33333 m cell)
+    fmt = "%.3f" if abs(round(dx, 3) - dx) <= 1e-7 * dx else "%.9f"
+    bl._write_asc(stem + ".asc", cell, d.xll, yll, tdx, fmt=fmt)
     out.append(stem + ".asc")
     outputs.write_geotiff(stem + ".tif", cell, d.xll, yll, tdx, crs=crs, units="m",
                           description="Boann quadtree cell size (m) per {}-cell tile".format(tile))
@@ -331,11 +342,33 @@ def write_block_map(stem, lv, d, tile, crs=None):
     return out
 
 
-def blockmap_stem(d):
+def blockmap_stem(d, log=None):
+    """where deck d's block map goes: qt_blockmap or <resroot>_blocks, with _run added where that
+    would write over a file the deck names (the edited map given back as qt_levels); log is told"""
     o = options(d)
-    if o["blockmap"]:
-        return os.path.splitext(o["blockmap"])[0]
-    return d.root + "_blocks"
+    stem = first = os.path.splitext(o["blockmap"])[0] if o["blockmap"] else d.root + "_blocks"
+    own = None
+    while True:
+        hit = _own_input(d, stem)
+        if hit is None:
+            break
+        own = own or hit
+        stem += "_run"
+    if own and log:
+        log("Block map: written as {}.asc / .tif / .geojson, not as {}: {} is the deck's own {} "
+            "file, which is left as it is".format(stem, os.path.basename(first), own[1], own[0]))
+    return stem
+
+
+def _own_input(d, stem):
+    """(deck word, path) of an input file of deck d that a block map at stem would write over, or
+    None"""
+    outs = [p for p in (stem + e for e in (".asc", ".tif", ".geojson")) if os.path.exists(p)]
+    for k in deckwords.FILES if outs else ():
+        p = _path(d, k)
+        if p and os.path.isfile(p) and any(os.path.samefile(p, q) for q in outs):
+            return k, p
+    return None
 
 
 def case_crs(d):
@@ -349,12 +382,11 @@ def case_crs(d):
 def mesh_command(par_path, log=print):
     """`boann mesh`: build the deck's quadtree, write its block map and say what it holds"""
     from .fvdeck import Deck
-    from . import deckwords
     d = Deck(par_path)
     d.boann_par_path = os.path.abspath(par_path)
     tile, lv, notes = levels_for_deck(d)
     m = qtmesh.Mesh(d.z, d.valid, d.n, d.h0, d.dx, lv, tile, crest=getattr(d, "crest", None))
-    paths = write_block_map(blockmap_stem(d), lv, d, tile, case_crs(d))
+    paths = write_block_map(blockmap_stem(d, log), lv, d, tile, case_crs(d))
     st = m.stats()
     st.update(notes)
     st["block_map"] = paths
@@ -368,7 +400,7 @@ def mesh_command(par_path, log=print):
             st["leaf_cells"], st["fine_cells"], st["reduction"], st["faces"]))
         log("  cells by side: " + ", ".join("{:g} m: {:,}".format(s * d.dx, n)
                                             for s, n in sorted(st["cells_by_size"].items())))
-        for k in ("relief_tol_m", "channel_cells", "areas", "inflow_points", "block_map"):
+        for k in ("relief_tol_m", "channel_cells", "areas", "inflow_points", "qt_levels"):
             if k in notes:
                 log("  {}: {}".format(k, notes[k]))
         for p in paths:

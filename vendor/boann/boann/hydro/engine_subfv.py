@@ -35,7 +35,7 @@ from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.5.1"   # 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
+VERSION = "0.6.0"   # 0.6.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has; 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
 # was: VERSION = "0.5.0"    # 0.5.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
 # was: VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
 G = bl.G
@@ -99,7 +99,14 @@ class Engine:
         # a coarse cell is active if any of its fine sub-cells is valid
         okc = vpad.reshape(nyc, r, nxc, r).any(axis=(1, 3))
         self.okc = okc
+        self.share = vpad.reshape(nyc, r, nxc, r).mean(axis=(1, 3))    # of the cell, inside the grid
         zfx, nf2x, zfy, nf2y = sg.all_faces(t)
+        # a side that is FREE on some cells only: the others' sub-edges stand as high as a NoData
+        # cell's do (hi), so the coarse edge face passes water over its FREE sub-edges alone
+        for side, shut in mfe.shut_cells(d).items():
+            prof = {"W": zfx[:, 0], "E": zfx[:, nxc], "N": zfy[0], "S": zfy[nyc]}[side]
+            for k in np.flatnonzero(shut):
+                prof[k // r, k % r] = hi
         # culverts, pumps, bridges, breaklines and weirs / roads / gates on the coarse grid
         self.notes = []
         self._place(d, t, okc)
@@ -134,9 +141,12 @@ class Engine:
         self.series, self.steps = inflow + gates, np.union1d(t_in, t_gate)
         n_values = sum(len(s[1]) for s in self.series)
         n_src = len(d.src_cells)
+        # each fine source cell's coarse cell (several in one cell just accumulate)
+        src_at = [(rr // r) * nxc + cc // r for rr, cc, _k in d.src_cells]
         cpack = None
         if self.culverts:
-            cpack = cv.kernel_pack(self.culverts, self.cgrid, self.culvert_settings, n_src + 1)
+            cpack = cv.kernel_pack(self.culverts, self.cgrid, self.culvert_settings, n_src + 1,
+                                   points=src_at)
         bblock, bbits = np.zeros(0), []
         if self.bridges:
             bblock, bbits = brg.kernel_pack(self.bridges, self.bridge_settings)
@@ -152,7 +162,8 @@ class Engine:
         layout = sb.subfv_buffer_layout(nyc, nxc, n_src, len(self.series), n_values, r,
                                         n_culv_src=len(cpack[0]) if cpack is not None else 0,
                                         n_cblock=cblock.size + bblock.size + zblock.size,
-                                        side=side)
+                                        side=side,
+                                        n_share=cv.share_words(cblock, len(self.culverts)))
         a = self.a = backend.allocate(layout)
         a["s"][:] = t.s.reshape(-1)
         a["nc2"][:] = (t.ncell ** 2).reshape(-1)
@@ -175,7 +186,7 @@ class Engine:
             a["ser_q"][off:off + len(ts)] = qs
             off += len(ts)
         a["ser_off"][len(self.series)] = off
-        self.c_state = []
+        self.c_state, self.c_block = [], cblock
         if cpack is not None:
             cells, _kinds, _ci, block = cpack
             cb = n_src + 1
@@ -196,9 +207,8 @@ class Engine:
         okb = a["ok"]
         for c, bit in bbits + zbits:                   # on the cell west / north of the face
             okb[c] |= np.uint8(bit)
-        # map each fine source cell to its coarse cell (several in one cell just accumulate)
-        for i, (rr, cc, k) in enumerate(d.src_cells):
-            a["s_cell"][i] = (rr // r) * nxc + (cc // r)
+        for i, (_r, _c, k) in enumerate(d.src_cells):
+            a["s_cell"][i] = src_at[i]
             a["s_series"][i] = k
         self.src_rc = (np.array([s[0] // r for s in d.src_cells], int),
                        np.array([s[1] // r for s in d.src_cells], int))
@@ -211,6 +221,7 @@ class Engine:
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.wsub = dxf
         p.n_culv = len(self.culverts)
+        p.shared_cells = cv.shared_cells(cblock, p.n_culv)      # backends.draw_plan
         if bbits:
             p.n_bface, p.bbase = len(bbits), b0
         if zblock.size:
@@ -273,7 +284,8 @@ class Engine:
                 width = float(par.get("breakline_width", brk.WIDTH_DEFAULT))
                 self.crest = brk.place(brk.read_lines(path("breaklinefile")), cg, zb, src, width,
                                        brk.weir_number(par.get("breakline_weir_c"),
-                                                       "breakline_weir_c"))
+                                                       "breakline_weir_c"),
+                                       ext=brk._extent(d.grid))
         except (cv.CulvertError, stc.StructureError, brg.BridgeError, brk.BreaklineError) as e:
             raise EngineError(str(e))
         except OSError as e:
@@ -284,6 +296,10 @@ class Engine:
         step left them."""
         src = self.a["src"]
         return [tuple(float(x) for x in src[w:w + cv.N_STATE]) for w in self.c_state]
+
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.a["src"], self.c_state, self.c_block, len(self.culverts))
 
     def face_q(self):
         """The coarse faces' discharges per metre, (ny, nx + 1) and (ny + 1, nx)."""
@@ -390,7 +406,7 @@ def _run(d, bk, progress, cancel, say):
         # the mean since the last row: the kernels clear the step's own rate before it can be read
         span = tt - write_mass.last_t
         qout = (vout - write_mass.last_out) / span if span > 0 else 0.0
-        area = float((eng.depth2() > DRY_M).sum()) * eng.dxc * eng.dxc
+        area = float(eng.share[eng.depth2() > DRY_M].sum()) * eng.dxc * eng.dxc
         mass_f.write("{:<12.3f} {:<10.4f} {:<10.4f} {:<12d} {:<12.1f} {:<12.3f} {:<12.4f} "
                      "{:<10.4f} {:<13.4f} {:<14.6f} {:<12.4f} {:<12.4f}\n".format(
                          tt, last_dt, min_dt if steps else last_dt, steps, area, vol, qin,
@@ -498,7 +514,9 @@ def _run(d, bk, progress, cancel, say):
         stats["notes"] = list(eng.notes)
     if eng.culverts:
         cv.write_series(root, eng.culverts, culvert_rows)
-        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
+        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say,
+                                       eng.culvert_cuts())
+        stats.update(cv.cut_warnings(stats["culverts"]))       # run.json
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, eng.bridge_settings, say)
     if struct_on:
@@ -506,6 +524,8 @@ def _run(d, bk, progress, cancel, say):
         peaks = [max([abs(rw[1][k]) for rw in struct_rows] or [0.0])
                  for k in range(len(eng.structures.rows))]
         stats["structures"] = stc.summary(eng.structures, peaks, say)
+        if eng.structures.warnings:
+            stats["structure_warnings"] = list(eng.structures.warnings)     # run.json
     # breaklines: the crest faces on the coarse grid (their rise over the coarse cells' lowest
     # sub-cells); breakline.load's warnings from the deck go into the run record, as on the other
     # engines

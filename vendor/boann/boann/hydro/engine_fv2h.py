@@ -10,7 +10,9 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, shock-capturing 2nd order in one stage (MUSCL-Hancock)"
-VERSION = "0.1.0"    # 0.1.0: new
+VERSION = "0.2.1"    # 0.2.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
+# was: VERSION = "0.2.0"    # 0.2.0 (Boann 17.0.0): FREE is taken per edge cell and links that share a cell are held to the water it has, as in FV2 0.13.0.
+# was: VERSION = "0.1.0"    # 0.1.0: new
 
 
 def run_par(par_path, progress=None, cancel=None, log=None, backend="auto",

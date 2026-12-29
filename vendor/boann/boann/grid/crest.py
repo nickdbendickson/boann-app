@@ -172,33 +172,147 @@ def pixel_size(path):
     if srs.IsGeographic():
         lat = gt[3] + gt[5] * ds.RasterYSize / 2.0
         return float(px * 111320.0 * max(math.cos(math.radians(lat)), 0.1))
-    return float(px * (srs.GetLinearUnits() or 1.0))
+    from .condition import horizontal_unit
+    return float(px * horizontal_unit(srs))
+
+
+def _horizontal(srs):
+    """The WKT of the osr.SpatialReference `srs` without its vertical part, or None when it has none."""
+    from .condition import _strip_vertical
+    if not (srs.IsCompound() or srs.GetAxesCount() > 2):
+        return None
+    _strip_vertical(srs)
+    return srs.ExportToWkt()
+
+
+def _datum(srs):
+    """What the heights of a raster in the osr.SpatialReference `srs` are above, or None when it does not
+    say (no vertical part)."""
+    if srs is None:
+        return None
+    v = srs.GetAttrValue("VERT_CS|VERT_DATUM")
+    if v or srs.GetAxesCount() <= 2:
+        return v
+    flat = srs.Clone()
+    _horizontal(flat)                   # strips it; two frames' ellipsoids can be a metre apart
+    return "the ellipsoid of " + (flat.GetAttrValue("DATUM") or "a datum it does not name")
+
+
+def _height_unit(srs):
+    """Metres per unit of the heights in the osr.SpatialReference `srs`: that of its height axis, whatever
+    the other two are in and whether or not its vertical system has a name."""
+    try:
+        crs = json.loads(srs.ExportToPROJJSON())
+        crs = crs.get("source_crs", crs)            # one bound to another by its shift
+        crs = (crs.get("components") or [crs])[-1]
+        u = crs.get("source_crs", crs)["coordinate_system"]["axis"][-1]["unit"]
+        return float(u["conversion_factor"]) if isinstance(u, dict) else 1.0        # "metre"
+    except (AttributeError, RuntimeError, LookupError, TypeError, ValueError):      # a GDAL without it
+        if srs.GetAttrValue("VERT_CS") is not None:
+            return float(srs.GetTargetLinearUnits("VERT_CS") or 1.0)
+        return 1.0 if srs.IsGeographic() or srs.IsGeocentric() else float(srs.GetLinearUnits() or 1.0)
+
+
+def _points(ct, pts):
+    """The points `pts` (tuples) through the osr.CoordinateTransformation `ct`, one row each, not finite
+    where it has no answer. With GDAL's exceptions on one such point fails them all: then one by one."""
+    try:
+        return np.array(ct.TransformPoints(pts))
+    except RuntimeError:
+        out = np.full((len(pts), 3), np.nan)
+        for i, p in enumerate(pts):
+            try:
+                out[i] = ct.TransformPoint(*p)[:3]
+            except RuntimeError:
+                pass
+        return out
+
+
+def _datum_shift(osr, src, dst, x, y):
+    """Metres to add to heights above the vertical datum of the osr.SpatialReference `src` to have them
+    above that of `dst`, at the points `x`, `y` of `dst`; NaN where PROJ knows no way better than a guess
+    (it lacks the geoid grid, or the point is off it)."""
+    from osgeo import gdal
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    none = np.full(x.shape, np.nan)
+    if not x.size:
+        return none
+    a, b, deg, flat = src.Clone(), dst.Clone(), osr.SpatialReference(), osr.SpatialReference()
+
+    def shift(box):
+        opts = osr.CoordinateTransformationOptions()
+        opts.SetBallparkAllowed(False)
+        if box is not None:
+            opts.SetAreaOfInterest(*box)
+        # a point at 0 above the datum of dst is so high above that of src; the way back is the inverse
+        # of the way there, as in gdal.Warp, for PROJ may choose another one. No date (inf): without one
+        # TransformPoints takes the year 0, and two frames drift apart by metres
+        back = getattr(osr.CoordinateTransformation(a, b, opts), "GetInverse", None)
+        back = back() if back else osr.CoordinateTransformation(b, a, opts)     # not in every GDAL
+        h = _points(back, [(float(u), float(v), 0.0, math.inf) for u, v in zip(x.ravel(), y.ravel())])[:, 2]
+        h = -h.reshape(x.shape) * _height_unit(a)
+        return np.where(np.isfinite(h), h, np.nan)
+    gdal.PushErrorHandler("CPLQuietErrorHandler")
+    try:
+        deg.ImportFromEPSG(4326)
+        flat.ImportFromWkt(_horizontal(dst.Clone()) or dst.ExportToWkt())
+        for s in (a, b, deg, flat):
+            s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        # which of PROJ's ways holds here depends on where here is, as for gdal.Warp; and some it only
+        # gives when not asked for a place
+        box = _points(osr.CoordinateTransformation(flat, deg),
+                      [(float(u), float(v)) for u in (x.min(), x.max()) for v in (y.min(), y.max())])[:, :2]
+        w, s, e, n = (float(v) for v in (*(box.min(0) - 0.01), *(box.max(0) + 0.01)))
+        inside = -180.0 <= w <= e <= 180.0 and -90.0 <= s <= n <= 90.0      # False for inf and NaN
+        got = none
+        for where in ((w, s, e, n), None) if inside else (None,):
+            try:
+                by = shift(where)
+            except (RuntimeError, TypeError, ValueError, AttributeError, IndexError):
+                continue                            # it knows none
+            got = np.where(np.isfinite(got), got, by)
+            if np.isfinite(got).all():
+                break
+        return got
+    except (RuntimeError, TypeError, ValueError, AttributeError, IndexError):
+        return none
+    finally:
+        gdal.PopErrorHandler()
+        gdal.ErrorReset()
 
 
 def fine_max(path, bounds, shape, dst_srs, z_to_m=1.0, nodata=None):
     """Per-cell maximum of the fine DEM `path` on the grid `bounds` (xmin, ymin, xmax, ymax)
     x `shape` (ny, nx) in `dst_srs` (WKT or 'EPSG:n'), in metres (x z_to_m); NaN where the
-    fine DEM has no data."""
+    fine DEM has no data. Only z_to_m converts the heights: gdal.Warp would too, between two vertical
+    systems in different units (it takes a DEM without one as metres, and a band's unit before that of
+    its vertical system), so it is given neither. A shift between two vertical datums is the caller's
+    (_datum_shift)."""
     gdal, osr = _gdal()
     what = "reading the fine DEM {}".format(path)
     if not dst_srs:
         raise RuntimeError("{} failed: the model DEM has no coordinate system to warp it to"
                            .format(what))
-    GS.call("{} (the model DEM's coordinate system)".format(what),
-            osr.SpatialReference().SetFromUserInput, dst_srs)
+    dst = osr.SpatialReference()
+    GS.call("{} (the model DEM's coordinate system)".format(what), dst.SetFromUserInput, dst_srs)
+    src = GS.open_raster(path)      # given a path it cannot open, gdal.Warp raises TypeError
+    own = src.GetProjection()
+    own = _srs(osr, own, path) if own else None
     ny, nx = shape
+    dst_srs = _horizontal(dst) or dst_srs
+    own = _horizontal(own) if own else None
     gdal.ErrorReset()
     try:
         opts = _warp_options(gdal, format="MEM", dstSRS=dst_srs, outputBounds=bounds,
                              width=nx, height=ny, resampleAlg="max", dstNodata=NODATA,
-                             srcNodata=nodata, outputType=gdal.GDT_Float32, multithread=True)
+                             srcNodata=nodata, outputType=gdal.GDT_Float32, multithread=True,
+                             **({"srcSRS": own} if own else {}))
     except RuntimeError as e:
         raise RuntimeError("{} failed: {}".format(what, e)) from None
     # with exceptions off a bad option gives an options object holding nothing, and gdal.Warp
     # then raises TypeError: check it here
     if getattr(opts[0] if isinstance(opts, tuple) else opts, "this", True) is None:
         raise RuntimeError("{} failed: {}".format(what, GS.last_error(gdal) or "warp options"))
-    src = GS.open_raster(path)      # given a path it cannot open, gdal.Warp raises TypeError
     out = GS.call(what, gdal.Warp, "", src, options=opts)
     a = GS.call(what, GS.band(out, path).ReadAsArray).astype(np.float64)
     a[a == NODATA] = np.nan
@@ -240,12 +354,16 @@ def read_points(path, radius_key="radius_m"):
 
 
 def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0,
-              fine_z_to_m=1.0, max_raise_m=MAX_RAISE_M, min_cell_m=MIN_CELL_M):
+              fine_z_to_m=1.0, max_raise_m=MAX_RAISE_M, min_cell_m=MIN_CELL_M, unit=None,
+              out_wkt=None):
     """Crest-burn the GeoTIFF / ASCII DEM `dem_in` into `dem_out` (GeoTIFF). `lines`,
     `paths` and `points` are in the DEM's CRS (`points` = (x, y, radius)); the DEM's elevations
-    are x z_to_m to metres and are written back in the DEM's own unit. Returns the stats dict
-    (with "skipped" set when the DEM's cells are finer than min_cell_m)."""
-    gdal, osr = _gdal()
+    are x z_to_m to metres and are written back in the DEM's own unit, which the output's band names:
+    `unit` (its text) and `out_wkt` (the coordinate system to write) when given, else what the DEM says.
+    Returns the stats dict (with "skipped" set when the DEM's cells are finer than min_cell_m, and
+    "warnings" when the output's coordinate system had to differ from the DEM's)."""
+    from . import condition as CD
+    _g, osr = _gdal()
     ds = GS.open_raster(dem_in)
     gt = ds.GetGeoTransform()
     if abs(gt[2]) > 0 or abs(gt[4]) > 0 or abs(abs(gt[1]) - abs(gt[5])) > 1e-9 * abs(gt[1]):
@@ -261,10 +379,10 @@ def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0
     unit_m = 1.0
     if wkt:
         srs = _srs(osr, wkt, dem_in)
-        unit_m = 1.0 if srs.IsGeographic() else (srs.GetLinearUnits() or 1.0)
+        unit_m = 1.0 if srs.IsGeographic() else CD.horizontal_unit(srs)
     cell_m = dx * unit_m
     zm = np.where(bad, np.nan, z * z_to_m)
-    stats = {"cell_m": cell_m}
+    stats, warn = {"cell_m": cell_m}, []
     if cell_m < min_cell_m:
         stats["skipped"] = "cells are {:.2f} m, finer than {:g} m".format(cell_m, min_cell_m)
         out = zm
@@ -275,28 +393,33 @@ def burn_file(dem_in, dem_out, lines, fine_path, paths=(), points=(), z_to_m=1.0
         if (mask & ~keep).any():
             fm = fine_max(fine_path, (x0, y0 - ny * dx, x0 + nx * dx, y0), z.shape, wkt,
                           fine_z_to_m)
+            fw = GS.open_raster(fine_path).GetProjection()
+            srs = [_srs(osr, w, f) if w else None for w, f in ((wkt, dem_in), (fw, fine_path))]
+            vert = [_datum(s) for s in srs]
+            r, c = np.nonzero(mask & ~keep & np.isfinite(fm))
+            if None not in vert and vert[0] != vert[1] and len(r):
+                by = _datum_shift(osr, srs[1], srs[0], x0 + (c + 0.5) * dx, y0 - (r + 0.5) * dx)
+                fm[r, c] += np.where(np.isfinite(by), by, 0.0)
+                left = int(np.isnan(by).sum())
+                if left:
+                    vert = ["a datum it does not name" if CD._NO_DATUM_RE.search(v) else v for v in vert]
+                    warn.append("the heights of {} are above {}, those of {} above {}, and PROJ has no shift "
+                                "between the two here: {} are compared as they are, with no shift between "
+                                "the two".format(dem_in, vert[0], fine_path, vert[1], "they" if left == len(r)
+                                                 else "{:,} of {:,} line cells".format(left, len(r))))
         out, st = burn(zm, fm, mask, keep, max_raise_m)
         st["fine_missing"] = int((mask & ~keep & ~np.isfinite(fm)).sum())
         stats.update(st)
-    res = np.where(np.isfinite(out), out / z_to_m, NODATA if nd is None else nd).astype(np.float32)
-    drv = gdal.GetDriverByName("GTiff")
-    o = GS.create(drv, dem_out, nx, ny, 1, gdal.GDT_Float32, ["COMPRESS=DEFLATE", "TILED=YES"])
-    what = "writing {}".format(dem_out)
-    ob = None
-    try:
-        GS.call(what, o.SetGeoTransform, gt)
-        if wkt:
-            GS.call(what, o.SetProjection, wkt)
-        ob = GS.band(o, dem_out)
-        GS.call(what, ob.SetNoDataValue, NODATA if nd is None else nd)
-        GS.call(what, ob.WriteArray, res)
-    except BaseException:
-        ob = None
-        GS.abandon(o)               # close it now; the error above is the one to report
-        o = None                    # (before GDAL 3.8, dropping it is what closes it)
-        raise
-    ob = None
-    GS.close(o, what)
-    o = None
-    GS.reads_back(dem_out, res, what)       # a write error GDAL did not report
+    z_m = z_to_m
+    if unit is None:
+        unit = (band.GetUnitType() or "").strip()
+        try:
+            z_m, unit, stated, _w, _warn = CD._z_unit(dem_in, wkt)
+            z_m = z_m if stated else None
+        except ValueError:                  # it names another unit, or two: its own words, as they are
+            z_m = None
+    warn += CD._write_dem(dem_out, out / z_to_m, gt, out_wkt or wkt, z_m, unit,
+                          nodata=NODATA if nd is None else nd) or []
+    if warn:
+        stats["warnings"] = warn
     return stats

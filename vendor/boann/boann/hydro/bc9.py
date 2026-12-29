@@ -27,7 +27,7 @@ SIDES = ("N", "S", "E", "W")
 
 # edge kind codes in the dense per-side arrays
 CLOSED, FREE, HFIX, HVAR = 0, 1, 2, 3
-KIND_CODE = {"FREE": FREE, "HFIX": HFIX, "HVAR": HVAR}
+KIND_CODE = {"CLOSED": CLOSED, "FREE": FREE, "HFIX": HFIX, "HVAR": HVAR}
 KIND_NAME = {CLOSED: "closed", FREE: "FREE", HFIX: "HFIX", HVAR: "HVAR"}
 
 _UNITS = {"seconds": 1.0, "second": 1.0, "secs": 1.0, "sec": 1.0, "s": 1.0,
@@ -409,8 +409,8 @@ def load_boundaries(bci_path, bdy_path, grid):
     """Read a .bci (and its .bdy, may be None) onto grid. Raises DeckError on any line that
     cannot run, naming the file and line.
 
-    Edge lines '<N|S|E|W> a b <FREE | HFIX v | HVAR name>' cover the valid edge cells on that side
-    whose centre coordinate (x for N/S, y for E/W) lies in [min(a,b), max(a,b)]. Lines apply in
+    Edge lines '<N|S|E|W> a b <FREE | CLOSED | HFIX v | HVAR name>' cover the valid edge cells on that
+    side whose centre coordinate (x for N/S, y for E/W) lies in [min(a,b), max(a,b)]. Lines apply in
     deck order; a later line replaces an earlier one on the cells they share. A line that covers
     no cell is an error. Point lines 'P x y <QVAR name | HFIX v | HVAR name>' sit in the cell
     holding (x, y), which must be on the grid and valid."""
@@ -440,9 +440,9 @@ def _kind_and_value(series, where, p, k):
         raise DeckError("{}: no boundary kind".format(where))
     kind = p[k].upper()
     rest = p[k + 1:]
-    if kind == "FREE":
+    if kind in ("FREE", "CLOSED"):
         if rest:
-            raise DeckError("{}: FREE takes no value".format(where))
+            raise DeckError("{}: {} takes no value".format(where, kind))
         return kind, None, None
     if kind == "HFIX":
         if len(rest) != 1:
@@ -496,8 +496,8 @@ def _point_line(b, grid, series, where, n, p):
     except ValueError:
         raise DeckError("{}: point '{} {}' is not two numbers".format(where, p[1], p[2]))
     kind, value, sname = _kind_and_value(series, where, p, 3)
-    if kind == "FREE":
-        raise DeckError("{}: FREE is an edge kind, not a point kind".format(where))
+    if kind in ("FREE", "CLOSED"):
+        raise DeckError("{}: {} is an edge kind, not a point kind".format(where, kind))
     j, i = grid.cell_of(x, y)
     if not grid.inside(j, i):
         raise DeckError("{}: point ({}, {}) is off the grid".format(where, x, y))
@@ -629,6 +629,7 @@ class Breach:
         self.update_s = float(spec["update_s"])
         self.rows, self.cols, self.offset = rows, cols, offset
         self.pool_mask = pool_mask
+        self.valid = grid.valid
         # 14.13.0: optional level-and-duration start (breach_trigger.py)
         from . import breach_trigger as btr
         try:
@@ -674,6 +675,10 @@ class Breach:
         if self.side_slope_h > 0.0:
             cand[~inside] = invert + (a[~inside] - half) / self.side_slope_h
         return np.where(np.isnan(cand), cand, np.maximum(cand, self.invert_final_m))
+
+    def final_notch(self):
+        """notch() at the end of the formation."""
+        return self.notch(self.start_s + max(self.formation_s, 0.0))
 
     def update_times(self, t_end):
         """float64 array of the bed-update times start_s + k*update_s within [0, t_end]."""
@@ -738,6 +743,13 @@ def load_breach(path, grid, solver=None, rain=math.inf):
         raise DeckError("{}: formation_s is negative".format(path))
     if not float(spec["update_s"]) > 0.0:
         raise DeckError("{}: update_s must be positive".format(path))
+    # an instant breach (formation_s 0) goes straight to invert_final_m and never uses invert_start_m
+    if (float(spec["formation_s"]) > 0.0
+            and float(spec["invert_final_m"]) > float(spec["invert_start_m"])):
+        raise DeckError("{}: the breach file's invert_final_m is above invert_start_m ({:g} m above "
+                        "{:g} m), so the notch would not fall: swap them if they are the wrong way "
+                        "round".format(path, float(spec["invert_final_m"]),
+                                       float(spec["invert_start_m"])))
     if float(spec["side_slope_h"]) < 0.0 or float(spec["bottom_width_final_m"]) < 0.0:
         raise DeckError("{}: side_slope_h and bottom_width_final_m cannot be negative"
                         .format(path))
@@ -762,6 +774,17 @@ def load_breach(path, grid, solver=None, rain=math.inf):
     if np.any(bad):
         k = int(np.argmax(bad))
         raise DeckError("{}: cell [{}, {}] is a no-data cell".format(path, rows[k], cols[k]))
+    _flat, first, back = np.unique(rows * grid.nx + cols, return_index=True, return_inverse=True)
+    if first.size < rows.size:
+        other = first[back.ravel()]                      # each entry's first one for the same cell
+        differ = np.flatnonzero(arr[:, 2] != arr[other, 2])
+        if differ.size:
+            k = int(differ[0])
+            raise DeckError("{}: breach cell ({}, {}) is listed twice, with offset_m {:g} and {:g}: "
+                            "keep the entry with its right offset_m".format(
+                                path, rows[k], cols[k], arr[other[k], 2], arr[k, 2]))
+        first = np.sort(first)                           # the same entry again changes nothing
+        rows, cols, arr = rows[first], cols[first], arr[first]
     mask_path = os.path.join(os.path.dirname(os.path.abspath(path)), str(spec["pool_mask"]))
     head, m = read_asc(mask_path)
     if m.shape != (grid.ny, grid.nx):

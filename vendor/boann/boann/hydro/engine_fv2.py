@@ -11,7 +11,9 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, shock-capturing 2nd order (MUSCL + SSP-RK2, on the GPU via Metal)"
-VERSION = "0.12.1"    # 0.12.1 (Boann 16.1.9): the outflow floor at a FREE edge stops at the wave speed, a cell under a water level takes no FREE edge slope, and a water level lets water in no faster than its own waves (results move at those edges).
+VERSION = "0.13.1"    # 0.13.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
+# was: VERSION = "0.13.0"    # 0.13.0 (Boann 17.0.0): FREE is taken per edge cell (a FREE and HFIX side could end in NaN), links that share a cell are held to the water it has, a breach cuts the breaklines on its notch; 0.12.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add_rk), so rain on deep water is all kept; without rain nothing moves.
+# was: VERSION = "0.12.1"    # 0.12.1 (Boann 16.1.9): the outflow floor at a FREE edge stops at the wave speed, a cell under a water level takes no FREE edge slope, and a water level lets water in no faster than its own waves (results move at those edges).
 # was: VERSION = "0.12.0"    # 0.12.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add_rk), so rain on deep water is all kept; without rain nothing moves.
 # was: VERSION = "0.11.1"    # 0.11.1 (Boann 15.0.1): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer makes water in the depth clip.
 # was: VERSION = "0.11.0"    # 0.11.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.

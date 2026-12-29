@@ -25,6 +25,13 @@ lowest point, and a gap in the fill (a bridge opening, a low spot) narrower than
 wider than the point spacing stays open. A face where two lines meet takes the higher crest. A
 face whose crest is not above both its cells' ground changes nothing and is dropped.
 
+An in-terrain breach (`breachfile`) cuts the breaklines too (NotchFaces): a crest face on an edge of
+a breach cell never stands above the notch reached so far at that cell, the lower of the two where
+both its cells are breach cells. Before the breach starts, and where the notch stays above the
+crest, nothing changes. The other faces keep their crest, and so do the faces of a weir, road or
+gate in the structurefile; the run warns when those stand in the notch, or a second line close in
+front of it, or a line just off the breach cells.
+
 Engines: ACC (`a9_face`, the face's flow depth is measured from the crest), FV1, FV2 and
 DG2 (hydrostatic reconstruction on the crest, Audusse et al. 2004) and sub-grid FV (Boann 14.11.0: the
 lines placed on the coarse grid, each sub-edge sill of a crest face raised to the crest). NIT
@@ -121,7 +128,11 @@ breaklinedem's in the median): no unit check reads a grid's values, and this is 
 declared metres can show. And it warns when a line's crest lies more than 15 m below the ground
 under it in the median, whatever the crest's source (its own heights or the breaklinedem) and
 whether or not the line gives faces; the warning names the source, and vertex z that are all 0
-(placeholders, which come before crest_z). Every engine that runs the deck puts the warnings in the
+(placeholders, which come before crest_z). And it warns when a line gives no crest at all, as the
+breaklinedem has no height (NoData, or outside it) anywhere along it on the grid, and when it has none
+along part of it: the crest read before such a gap, in the direction the line is drawn, carries on
+along the line, and the faces before the first crest read are open at ground level; the warning counts
+both. A breaklinedem clipped to a strip that holds the whole line runs quietly. Every engine that runs the deck puts the warnings in the
 run's stats (breaklines.warnings): ACC, FV1, DG2 and sub-grid FV, ACC and FV1 on the quadtree,
 and the quadtree's ACC and FV1. outputs.post_run puts them in
 run.json's warnings, and `boann mesh` prints them.
@@ -194,6 +205,9 @@ VERTEX_RATIO = (2.5, 4.5)  # a vertex's z over its neighbour's that reads as fee
 CLIMB_WALL = 50.0          # m: a crest on the grid this far above the ground, climbing toward a
                            # vertex off it more than FEET_MIN_RISE above its neighbour: that vertex
                            # reads as feet if, in feet, it would bring the crest under this
+PAST = 4                   # cells: a line that leaves the grid, or runs along its border, is followed
+                           # this far past it (_edge_lows), so its crest there stays off the faces
+                           # between two cells
 
 
 class BreaklineError(ValueError):
@@ -213,11 +227,15 @@ class Line:
 
 class CrestFaces(dict):
     """{(axis, f): crest}, with weir_c {(axis, f): C} for the faces whose line (or the deck's
-    breakline_weir_c) sets its own weir coefficient; every other face has WEIR_C."""
+    breakline_weir_c) sets its own weir coefficient; every other face has WEIR_C. unread: the
+    faces of the lines place() read no crest for anywhere (the breaklinedem has no height there).
+    open, carried: of the lines it read in part, the faces left with no crest, and those that took
+    one from more than one face away."""
 
     def __init__(self, other=()):
         dict.__init__(self, other)
         self.weir_c = dict(getattr(other, "weir_c", {}))
+        self.unread, self.open, self.carried = [], [], []
 
     def put(self, key, zc, c=None):
         """The higher crest wins the face, with its coefficient; of two equal crests the one that
@@ -361,11 +379,12 @@ def densify(xy, spacing):
     return np.column_stack([np.interp(ss, s, xy[:, 0]), np.interp(ss, s, xy[:, 1])]), ss, s
 
 
-def snap(xy, nx, ny, dx, xll, ytop):
+def snap(xy, nx, ny, dx, xll, ytop, past=0):
     """The polyline snapped to cell edges: a staircase of unit edges from corner to corner.
     Returns [(axis, r, c, x_mid, y_mid)]: axis 0 = the x face west of cell (r, c) (a vertical
     edge), axis 1 = the y face north of cell (r, c) (a horizontal edge); edges on the grid's
-    border are left out (they are domain edges, not faces between cells)."""
+    border are left out (they are domain edges, not faces between cells). With past > 0 the edges
+    on the border and up to `past` cells off the grid are kept too (_edge_lows)."""
     corners = []
     for x, y in xy:
         corners.append((int(round((x - xll) / dx)), int(round((ytop - y) / dx))))
@@ -401,11 +420,11 @@ def snap(xy, nx, ny, dx, xll, ytop):
     for (i0, j0), (i1, j1) in zip(path[:-1], path[1:]):
         if i0 == i1:                                      # vertical edge: x face on column line i0
             r, c = min(j0, j1), i0
-            if 0 <= r < ny and 0 < c < nx:
+            if -past <= r < ny + past and -past < c < nx + past:
                 edges.append((0, r, c, xll + c * dx, ytop - (r + 0.5) * dx))
         else:                                             # horizontal edge: y face on row line j0
             r, c = j0, min(i0, i1)
-            if 0 < r < ny and 0 <= c < nx:
+            if -past < r < ny + past and -past <= c < nx + past:
                 edges.append((1, r, c, xll + (c + 0.5) * dx, ytop - r * dx))
     return edges
 
@@ -456,52 +475,139 @@ def _crest_points(line, spacing, fine, width):
     return pts, zz
 
 
-def place(lines, grid, z, fine=None, width=WIDTH_DEFAULT, weir_c=None):
+def _on_grid(edge, nx, ny):
+    """True for an edge of snap() that is a face between two cells of the grid."""
+    ax, r, c = edge[:3]
+    return (0 <= r < ny and 0 < c < nx) if ax == 0 else (0 < r < ny and 0 <= c < nx)
+
+
+def _edge_lows(line, grid, spacing, fine, width, ext=None):
+    """(edges, lo): the line's snapped edges in order along it (snap) and the lowest crest of the
+    points nearest to each, inf where none is and NaN where none of them has a height (NoData in the
+    crest's DEM, or outside it). ([], None) when no edge is a face of the grid.
+
+    A line keeps its edges on the grid's border and for PAST cells beyond it (_on_grid tells them
+    apart), so each point out there goes to the edge it lies on. Left to the faces of the grid,
+    all of them went to the nearest one, which took the lowest crest of everything beyond: where
+    the levee falls away past the grid, or along its border, that face sank to the ground and left
+    a gap one cell wide. The crest on the grid is now the one a larger grid gives there. A line that
+    stays off the border has no such points.
+
+    ext: the extent of the deck's own DEM, for a coarser grid padded past its south and east sides
+    to whole cells (NIT, sub-grid FV). The padding is no ground: a crest point on it stays off a
+    face that has points on the DEM, or has them on a face next to it along the line."""
+    nx, ny, dx = grid.nx, grid.ny, grid.dx
+    x0, y0, x1, y1 = _extent(grid)
+    edges = snap(line.xy, nx, ny, dx, grid.xll, grid.ytop, PAST)
+    if not any(_on_grid(e, nx, ny) for e in edges):
+        return [], None
+    pts, zc = _crest_points(line, spacing, fine, width)
+    far = (PAST - 2) * dx                # farther points have no edge of their own here
+    near = ((pts[:, 0] >= x0 - far) & (pts[:, 0] <= x1 + far) &
+            (pts[:, 1] >= y0 - far) & (pts[:, 1] <= y1 + far))
+    pts, zc = pts[near], zc[near]
+    lo, hit = _lows(pts, zc, edges)
+    if ext is None:
+        return edges, _retraced(edges, lo, hit, pts, zc, nx, ny)
+    eps = 1e-6 * dx
+    pad = np.zeros(len(pts), bool)
+    if ext[2] < x1 - eps:
+        pad |= pts[:, 0] > ext[2] + eps
+    if ext[1] > y0 + eps:
+        pad |= pts[:, 1] < ext[1] - eps
+    if pad.any():
+        dem, _hit = _lows(pts[~pad], zc[~pad], edges)
+        for k in np.flatnonzero(_lows(pts[pad], zc[pad], edges)[1]):
+            v = dem[k]
+            if not np.isfinite(v):
+                v = min((dem[m] for m in (k - 1, k + 1) if 0 <= m < len(edges)), default=np.inf)
+            if np.isfinite(v):
+                lo[k] = v
+        if not pad.all():
+            pts, zc = pts[~pad], zc[~pad]
+    return edges, _retraced(edges, lo, hit, pts, zc, nx, ny)
+
+
+def _retraced(edges, lo, hit, pts, zc, nx, ny):
+    """lo where the line runs back along or beside itself (out along a stem, round a ring and back; a
+    ring whose end laps its start). _lows gives each point to one edge, the first of equal ones, so the
+    edges of the other pass have none, and they would take a crest from elsewhere along the line, as
+    across a gap in the heights. Every copy of an edge has the first one's crest, and an edge with no
+    point on it or on the edges next to it has that of the point nearest to it."""
+    first = {}
+    for k, e in enumerate(edges):
+        j = first.setdefault(e[:3], k)
+        lo[k], hit[k] = lo[j], hit[j]
+    for k, e in enumerate(edges):
+        if not hit[max(k - 1, 0):k + 2].any() and _on_grid(e, nx, ny):
+            lo[k] = zc[np.argmin((pts[:, 0] - e[3]) ** 2 + (pts[:, 1] - e[4]) ** 2)]
+    return np.where(hit & ~np.isfinite(lo), np.nan, lo)
+
+
+def _lows(pts, zc, edges):
+    """(lo, hit) per edge of snap(): the lowest crest of the points nearest to it (inf where none
+    is), and whether any point is."""
+    em = np.asarray([(e[3], e[4]) for e in edges])
+    # each point goes to its nearest snapped edge (edges are few; chunk the points)
+    lo, hit = np.full(len(edges), np.inf), np.zeros(len(edges), bool)
+    for a in range(0, len(pts), 4096):
+        p = pts[a:a + 4096]
+        d2 = (p[:, None, 0] - em[None, :, 0]) ** 2 + (p[:, None, 1] - em[None, :, 1]) ** 2
+        near = np.argmin(d2, axis=1)
+        hit[near] = True
+        v = zc[a:a + 4096]
+        okv = np.isfinite(v)
+        np.minimum.at(lo, near[okv], v[okv])
+    return lo, hit
+
+
+def place(lines, grid, z, fine=None, width=WIDTH_DEFAULT, weir_c=None, ext=None):
     """{(axis, f): crest} for every face the lines run along whose crest stands above both of its
     cells' ground (z: the model DEM, row 0 north). f is the face index the kernels use: x face
     r (nx + 1) + c, y face r nx + c. grid: bc9.Grid. weir_c: the coefficient of the lines that give
-    none (None: WEIR_C). Returns a CrestFaces."""
+    none (None: WEIR_C). ext: the deck's own DEM's extent when grid is a coarser one (_edge_lows).
+    Returns a CrestFaces."""
     nx, ny, dx = grid.nx, grid.ny, grid.dx
-    ytop = grid.ytop
     valid = grid.valid
     spacing = min(dx, fine.dx if fine is not None else dx) / 4.0
     crest = CrestFaces()
     for ln in lines:
         if len(ln.xy) < 2:
             continue
-        edges = snap(ln.xy, nx, ny, dx, grid.xll, ytop)
-        if not edges:
-            continue
-        pts, zc = _crest_points(ln, spacing, fine, width)
-        em = np.asarray([(e[3], e[4]) for e in edges])
-        # each point goes to its nearest snapped edge (edges are few; chunk the points)
-        lo = np.full(len(edges), np.inf)
-        for a in range(0, len(pts), 4096):
-            p = pts[a:a + 4096]
-            d2 = (p[:, None, 0] - em[None, :, 0]) ** 2 + (p[:, None, 1] - em[None, :, 1]) ** 2
-            near = np.argmin(d2, axis=1)
-            v = zc[a:a + 4096]
-            okv = np.isfinite(v)
-            np.minimum.at(lo, near[okv], v[okv])
+        edges, lo = _edge_lows(ln, grid, spacing, fine, width, ext)
+        had = np.isfinite(lo) if len(edges) else np.zeros(0, bool)
+        own, gone, carried = set(), [], []       # faces with a crest; without; from farther off
         for k, (ax, r, c, _x, _y) in enumerate(edges):
             if not np.isfinite(lo[k]):
                 # no crest point fell on this edge: take the lower of its neighbours' along the line
                 nb = [lo[m] for m in (k - 1, k + 1) if 0 <= m < len(edges) and np.isfinite(lo[m])]
-                if not nb:
-                    continue
-                lo[k] = min(nb)
+                lo[k] = min(nb) if nb else np.inf
+            if not _on_grid(edges[k], nx, ny):
+                continue
             if ax == 0:
                 L, R = r * nx + c - 1, r * nx + c
                 f = r * (nx + 1) + c
             else:
                 L, R = (r - 1) * nx + c, r * nx + c
                 f = r * nx + c
-            if not (valid.flat[L] and valid.flat[R]):
+            if not (valid.flat[L] and valid.flat[R]) or (ax, f) in own:
+                continue                 # own: another copy of this edge has given the face its crest
+            if not np.isfinite(lo[k]):
+                gone.append((ax, f))
                 continue
+            own.add((ax, f))
+            if not had[max(k - 1, 0):k + 2].any():
+                carried.append((ax, f))
             if lo[k] <= max(z.flat[L], z.flat[R]):
                 continue
             key = (ax, f)
             crest.put(key, float(lo[k]), weir_c if ln.weir_c is None else ln.weir_c)
+        gone = list(dict.fromkeys(gone))
+        if own:
+            crest.open += [k for k in gone if k not in own]
+            crest.carried += carried
+        else:
+            crest.unread += gone
     return crest
 
 
@@ -1075,7 +1181,7 @@ def load(path, grid, z, par, wd, notes=None):
             raise BreaklineError("breakline_width ({!r}) is not a number".format(w))
     wc = weir_number(par.get("breakline_weir_c"), "breakline_weir_c")
     ext = _extent(grid)
-    crest, low, zero, fromdem, high = CrestFaces(), [], False, False, []
+    crest, low, zero, fromdem, high, unread, part = CrestFaces(), [], False, False, [], [], []
     for ln in lines:
         if len(ln.xy) < 2 or not _touches(ln.xy, ext):
             continue                     # no face; check_on_grid has spoken for it
@@ -1098,8 +1204,31 @@ def load(path, grid, z, par, wd, notes=None):
             low.append("{} ({:.1f} m below; crest from {}{}; {} crest faces)".format(
                 ln.name, -dz, src or "the breaklinedem",
                 ", every vertex z 0" if nil else "", len(one)))
+        if src is None and one.unread:
+            unread.append("{} ({} faces, the first at x {:.0f}, y {:.0f})".format(
+                ln.name, len(one.unread), *_face_xy(one.unread[0], grid)))
+        if src is None and (one.open or one.carried):
+            part.append("{} ({})".format(ln.name, "; ".join(
+                "{} faces {}, the first at x {:.0f}, y {:.0f}".format(
+                    len(keys), what, *_face_xy(keys[0], grid))
+                for keys, what in ((one.open, "open at ground level"),
+                                   (one.carried, "on the crest read before them")) if keys)))
         for key, v in one.items():
             crest.put(key, v, one.weir_c.get(key))
+    if unread:
+        said.append(
+            "{} breakline(s) give no crest, as the breaklinedem {} has no height along them on the "
+            "grid (NoData, or outside it): {}{}. They hold no water back. Give z on their vertices "
+            "or a crest_z property, or a breaklinedem that covers them.".format(
+                len(unread), dem, ", ".join(unread[:5]), ", ..." if len(unread) > 5 else ""))
+    if part:
+        said.append(
+            "the breaklinedem {} has no height (NoData, or outside it) along part of {} breakline(s): "
+            "{}{}. In the direction a line is drawn, the crest read before such a gap carries on "
+            "along the line, and the faces before the first crest read are open, so water crosses "
+            "them at ground level. Give z on the line's vertices or a crest_z property, or a "
+            "breaklinedem that covers the line.".format(
+                dem, len(part), ", ".join(part[:5]), ", ..." if len(part) > 5 else ""))
     if low:
         said.append(
             "{} breakline(s) lie more than {:.0f} m below the model ground under them in the "
@@ -1143,6 +1272,215 @@ def kernel_pack(crest, nx, zshift=0.0):
         bits.append((L, OK_CX if ax == 0 else OK_CY))
     rows.sort(key=lambda r: r[0] * KEY_BASE + r[1])
     return np.asarray(rows, float).ravel(), bits
+
+
+NEAR_NOTCH = 3          # cells: a crest this near a breach, and not cut by it, is named in a warning
+
+
+class NotchFaces:
+    """The breakline faces an in-terrain breach cuts: those on an edge of a breach cell, whichever
+    way the face runs. key: 2 f + axis, ascending; z: the crest each stands at now (m)."""
+
+    def __init__(self, crest, rows, cols, nx, skip=()):
+        at = {int(r) * nx + int(c): k for k, (r, c) in enumerate(zip(rows, cols))}
+        found = []
+        for key, zc in crest.items():
+            ks = [at[c] for c in face_cells(key, nx) if c in at]
+            if ks and key not in skip:
+                found.append((2 * int(key[1]) + int(key[0]), ks[0], ks[-1], float(zc)))
+        found.sort()
+        self.key = np.asarray([f[0] for f in found], np.int64)
+        self._a = np.asarray([f[1] for f in found], np.int64)
+        self._b = np.asarray([f[2] for f in found], np.int64)
+        self.z = np.asarray([f[3] for f in found], np.float64)
+        self.z0 = self.z.copy()
+
+    def __len__(self):
+        return self.key.size
+
+    def lower(self, notch):
+        """Bring the crests down to the notch (m per breach cell, in the breach's order; NaN or
+        inf where it does not reach). Returns the indices of the faces that moved."""
+        v = np.fmin(notch[self._a], notch[self._b])
+        low = np.flatnonzero(v < self.z)
+        self.z[low] = v[low]
+        return low
+
+    def stats(self):
+        cut = self.z < self.z0
+        return {"faces": int(cut.sum()),
+                "lowest_crest_m": round(float(self.z[cut].min()), 3) if cut.any() else None}
+
+    def line(self):
+        """stats() for the run's log."""
+        s = self.stats()
+        return "Breach: {} breakline face(s) cut{}.".format(
+            s["faces"], ", the lowest to {} m".format(s["lowest_crest_m"]) if s["faces"] else "")
+
+
+def notch_faces(crest, breach, nx, placed=None, notes=None):
+    """The NotchFaces of a deck's breaklines and breach (bc9.Breach or fvdeck.TerrainBreach), None
+    when they share none. placed: the deck's structures (structure.Placed), whose faces keep their
+    own crest. notes takes the warnings for what still stands in the notch once it is full."""
+    if breach is None:
+        return None
+    notes = [] if notes is None else notes
+    end = breach.final_notch()
+    taken = placed.faces if placed is not None else {}
+    at = {int(r) * nx + int(c): float(v) for r, c, v in zip(breach.rows, breach.cols, end)
+          if np.isfinite(v)}
+    held, on = {}, {}                    # on: the open faces on the notch's cells, with its level
+    for key in list(taken) + [k for k in crest if k not in taken]:
+        low = min((at[c] for c in face_cells(key, nx) if c in at), default=np.inf)
+        if low == np.inf:
+            continue
+        zs, row = taken.get(key, (-np.inf, None))
+        if row is not None and (placed.rows[row].kind == "gate" or zs > low):
+            held[row] = held.get(row, 0) + 1
+        else:
+            on[key] = low
+    for row, n in sorted(held.items()):
+        s = placed.rows[row]
+        notes.append("the breach reaches {} face(s) of the {} {} (structurefile), which keep their "
+                     "own crest and law: the notch is not cut through them. To let the breach open "
+                     "there, end the structure's line outside the breach cells.".format(
+                         n, s.kind, s.name))
+    out = NotchFaces(crest, breach.rows, breach.cols, nx, taken)
+    if on:
+        shut = _second_line(crest, taken, at, on, nx, breach.valid)
+        if shut:
+            (L, R), n = face_cells(min(shut, key=lambda k: (k[1], k[0])), nx), len(shut)
+            notes.append("{} breakline face(s) within {} cells of the breach, in front of the faces "
+                         "it opens (the first between cells [{}, {}] and [{}, {}]), stand above the "
+                         "finished notch and may hold the water back: a second line, such as the "
+                         "other shoulder of a road. If the breach goes through it too, list the "
+                         "cells beside it in the breach file.".format(
+                             n, NEAR_NOTCH, *(divmod(L, nx) + divmod(R, nx))))
+    elif crest and at and not held and not len(out):
+        near = {}
+        for cell, v in at.items():
+            r, c = divmod(cell, nx)
+            for j in range(r - NEAR_NOTCH, r + NEAR_NOTCH + 1):
+                for i in range(max(c - NEAR_NOTCH, 0), min(c + NEAR_NOTCH + 1, nx)):
+                    k = j * nx + i
+                    near[k] = min(v, near.get(k, np.inf))
+        n = sum(zc > min(near.get(c, np.inf) for c in face_cells(key, nx))
+                for key, zc in crest.items() if key not in taken)
+        if n:
+            notes.append("no breakline runs along an edge of a breach cell, so the breach cuts none, "
+                         "but {} breakline face(s) within {} cells of it stand above the finished "
+                         "notch and may hold the water back. If that line is the crest being "
+                         "breached, list the cells beside it in the breach file.".format(
+                             n, NEAR_NOTCH))
+    return out if len(out) else None
+
+
+def _second_line(crest, taken, at, on, nx, valid):
+    """The breakline faces that stand across the way out of a notch: from each face it opens (on:
+    {face: the notch's level there}), straight on to either side, the first uncut crest above that
+    level up to NEAR_NOTCH cells past the breach cells (at). The cut line itself, carrying on past the
+    ends of the notch, lies beside that way; where it bends back across it, or closes a ring, the
+    ground behind it is joined to where the way began, and it is left out. So are the faces beside the
+    opening of a second line that the breach cuts too (lines drawn at an angle to the grid step past each
+    other there): the notch then leads to the ground behind them by more than half as many separate ways
+    as it opens faces where the way began."""
+    ny = len(valid)
+
+    def step(cell, ax, side):
+        """(face, cell) next to a cell along axis ax, side 1 east / south or -1; None off the grid."""
+        r, c = divmod(cell, nx)
+        if ax == 0:
+            to, key = (r, c + side), (0, r * (nx + 1) + max(c, c + side))
+        else:
+            to, key = (r + side, c), (1, max(r, r + side) * nx + c)
+        if not (0 <= to[0] < ny and 0 <= to[1] < nx and valid[to]):
+            return None
+        return key, to[0] * nx + to[1]
+
+    hits = []                            # (the cell the way began from, the face, the cell behind)
+    for (ax, f), level in on.items():
+        ends = face_cells((ax, f), nx)
+        for a, b, side in ((ends[0], ends[1], 1), (ends[1], ends[0], -1)):
+            cell, n = b, 0
+            while True:
+                n = 0 if cell in at else n + 1
+                if n > NEAR_NOTCH:
+                    break
+                go = step(cell, ax, side)
+                if go is None:
+                    break
+                key, cell = go
+                if key not in on and key not in taken and crest.get(key, -np.inf) > level:
+                    hits.append((a, key, cell))
+                    break
+    if not hits:
+        return set()
+    # which cells join round the lines, near the notch: every crest above it shut, cut or not
+    floor, pad = min(on.values()), 2 * NEAR_NOTCH
+    cells = [divmod(c, nx) for a, _k, b in hits for c in (a, b)]
+    r0, r1 = min(r for r, _c in cells) - pad, max(r for r, _c in cells) + pad
+    c0, c1 = min(c for _r, c in cells) - pad, max(c for _r, c in cells) + pad
+    part = {}
+
+    def label(start):
+        if start not in part:
+            part[start], todo = start, [start]
+            while todo:
+                cell = todo.pop()
+                for ax, side in ((0, 1), (0, -1), (1, 1), (1, -1)):
+                    go = step(cell, ax, side)
+                    if go is None or go[1] in part:
+                        continue
+                    r, c = divmod(go[1], nx)
+                    top = taken[go[0]][0] if go[0] in taken else crest.get(go[0], -np.inf)
+                    if r0 <= r <= r1 and c0 <= c <= c1 and not top > floor:
+                        part[go[1]] = start
+                        todo.append(go[1])
+        return part[start]
+
+    shut = [(label(a), key, label(b)) for a, key, b in hits if label(a) != label(b)]
+    # the faces the notch opens, as links between those parts of the ground: those it brings at least
+    # half-way down to its floor (from a wall of 9999, half-way up its own sides)
+    high = min(crest[key] for _a, key, _b in hits)
+    half = 0.5 * (floor + (high if high < WALL[0] else max(on.values())))
+    links = [tuple(label(c) for c in face_cells(key, nx)) for key, low in on.items()
+             if min(low, taken[key][0] if key in taken else crest[key]) <= half and
+             all(r0 <= c // nx <= r1 and c0 <= c % nx <= c1 for c in face_cells(key, nx))]
+    links = [q for q in links if q[0] != q[1]]
+    clear = {(a, b): 2 * _ways(links, a, b) > sum(a in q for q in links)
+             for a, _key, b in shut}
+    return {key for a, key, b in shut if not clear[a, b]}
+
+
+def _ways(links, a, b):
+    """How many ways lead from a to b over links (pairs) with no link in two of them."""
+    used, n = {}, 0                      # link: the end its way leaves it from
+    while True:
+        came, todo = {a: None}, [a]
+        for p in todo:
+            for k, q in enumerate(links):
+                if p in q and used.get(k) != p:
+                    to = q[1] if q[0] == p else q[0]
+                    if to not in came:
+                        came[to] = k, p
+                        todo.append(to)
+        if b not in came:
+            return n
+        n, p = n + 1, b
+        while came[p]:
+            k, frm = came[p]
+            if used.get(k) == p:
+                del used[k]              # the two ways swap ends there
+            else:
+                used[k] = frm
+            p = frm
+
+
+def crest_words(block, faces, nz):
+    """Where the crest of each of faces (NotchFaces) is in a kernel_pack or structure.crest_pack
+    block of nz crest entries."""
+    rows = np.asarray(block[:nz * BLOCK], np.float64).reshape(-1, BLOCK)
+    return np.searchsorted(rows[:, 0] * KEY_BASE + rows[:, 1], faces.key) * BLOCK + 2
 
 
 def summary(crest, z, nx, dx):
