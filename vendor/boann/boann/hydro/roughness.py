@@ -219,7 +219,7 @@ def refuse(deck, solver):
     if getattr(deck, "depth_n", None) is not None:
         raise dio.EngineError(
             "{} does not vary Manning n with depth (ndepth / nclassfile): its n lives on sub-grid "
-            "faces or leaf cells. Use ACC, FV1, FV2 or DG2, or take the words out.".format(solver))
+            "faces or leaf cells. Use ACC, FV1 or DG2, or take the words out.".format(solver))
 
 
 def note_lines(deck):

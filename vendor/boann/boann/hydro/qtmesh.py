@@ -308,11 +308,7 @@ class Mesh:
                 raise MeshError("a breakline has its own weir coefficient (weir_c, or the deck's "
                                 "breakline_weir_c), which the quadtree does not carry yet: take it "
                                 "out, or use the ACC, FV1, FV2, DG2 or sub-grid FV engine")
-            fine = np.flatnonzero((self.kind == K_IN) & (self.flen == 1))
-            fk = np.where(self.axis[fine] == 0, self.fr[fine] * (self.nx + 1) + self.fc[fine],
-                          self.fr[fine] * self.nx + self.fc[fine]) * 2 + self.axis[fine]
-            order = np.argsort(fk)
-            fk, fine = fk[order], fine[order]
+            fk, fine = self._fine_keys()
             for kk, zc in crest.items():
                 want = int(kk[1]) * 2 + int(kk[0])
                 j = int(np.searchsorted(fk, want))
@@ -321,6 +317,20 @@ class Mesh:
                                     "quadtree (its tiles must be level 0)".format(kk))
                 cr[fine[j]] = float(zc)
         self.crest = cr
+
+    def _fine_keys(self):
+        """(keys, faces): 2 f + axis of every fine interior face on the uniform grid, ascending,
+        and its number here."""
+        fine = np.flatnonzero((self.kind == K_IN) & (self.flen == 1))
+        fk = np.where(self.axis[fine] == 0, self.fr[fine] * (self.nx + 1) + self.fc[fine],
+                      self.fr[fine] * self.nx + self.fc[fine]) * 2 + self.axis[fine]
+        order = np.argsort(fk)
+        return fk[order], fine[order]
+
+    def fine_faces(self, keys):
+        """The faces of keys (2 f + axis), each a crest face, so a fine interior one."""
+        fk, fine = self._fine_keys()
+        return fine[np.searchsorted(fk, keys)]
 
     def _sides(self):
         """CSR lists of each cell's faces by side (E, W, S, N)."""

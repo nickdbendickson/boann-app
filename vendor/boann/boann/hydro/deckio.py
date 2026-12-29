@@ -1,5 +1,7 @@
 """Readers and writers of the .par deck (with its .dem.asc / .bci / .bdy / .n / .start / .gauge
 files) and of the ESRI ASCII result grids, for every Boann solver."""
+import contextlib
+import locale
 import os
 import warnings
 
@@ -42,7 +44,36 @@ def _load(what, reader, path, *args):
                           "again".format(what, os.path.basename(path), detail[:200])) from None
 
 
+_KEPT = None                        # the grids read so far, inside grids_kept
+KEPT_BYTES = 1 << 30
+
+
+@contextlib.contextmanager
+def grids_kept():
+    """Inside it _read_asc reads an unchanged file once: `boann ensemble` judges every member's deck
+    before the first run, and most of them name the same grids. At most KEPT_BYTES are held, the
+    grids used last."""
+    global _KEPT
+    was, _KEPT = _KEPT, {}
+    try:
+        yield
+    finally:
+        _KEPT = was
+
+
 def _read_asc(path, shape=None):
+    if _KEPT is None or not os.path.isfile(path):
+        return _parse_asc(path, shape)
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns, shape and tuple(shape))
+    got = _KEPT.pop(key, None) or _parse_asc(path, shape)
+    _KEPT[key] = got                                        # the newest last
+    while sum(g[0].nbytes for g in _KEPT.values()) > KEPT_BYTES:
+        del _KEPT[next(iter(_KEPT))]
+    return (got[0].copy(),) + got[1:]
+
+
+def _parse_asc(path, shape):
     hdr = {}
     with open(path) as f:
         for _ in range(6):
@@ -299,20 +330,44 @@ def word_off(v):
         return False
 
 
+def word_on(par, key):
+    """True when a deck word that is on by standing in the deck is there and is not given a value
+    that turns it off (`nolimitslopes 0`; 16.2.1: the 0 was not read and the word was on)."""
+    return key in par and not word_off(par[key])
+
+
+def deck_text(path):
+    """The text of a .par, without its byte-order mark: UTF-8, as Boann writes its own decks, or the
+    computer's own code page where it is not UTF-8, or else Windows-1252 (a deck from a Windows
+    editor on Linux or macOS, whose own encoding is UTF-8 too). On Windows the code page is asked
+    for by name, "mbcs": the default encoding is UTF-8 there as well when Python runs in UTF-8 mode
+    (PYTHONUTF8, and Python 3.15 on). A byte that is no letter in any of them reads as U+FFFD, so
+    the name it stands in is reported as not found."""
+    with open(path, "rb") as f:
+        data = f.read()
+    own = "mbcs" if os.name == "nt" else locale.getpreferredencoding(False)
+    for enc in ("utf-8-sig", own):
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return data.decode("cp1252", "replace")
+
+
 def read_par(path):
     """{keyword: value or True} from a .par deck file. Every word is kept as written; deckwords.py
     says what becomes of one Boann does not read. A byte-order mark (as Notepad writes) is dropped:
-    it used to hide the deck's first word."""
+    it used to hide the deck's first word. The text is UTF-8, as Boann writes its own decks (a
+    TOML case's, an ensemble member's), and the computer's own code page where it is not UTF-8
+    (deck_text; before 16.2.1 the code page alone, so on Windows a deck Boann wrote for a case in a
+    folder like 'Jos\u00e9' named files that were not there)."""
     par = {}
-    with open(path, "rb") as f:
-        marked = f.read(3) == b"\xef\xbb\xbf"
-    with open(path, encoding="utf-8-sig" if marked else None) as f:
-        for line in f:
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            p = line.split(None, 1)
-            par[p[0].lower()] = p[1].strip() if len(p) > 1 else True
+    for line in deck_text(path).splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        p = line.split(None, 1)
+        par[p[0].lower()] = p[1].strip() if len(p) > 1 else True
     return par
 
 
@@ -415,45 +470,47 @@ def read_rain(path):
     return ts, rate
 
 
+def bci_lines(path):
+    """[(line number, words)] of a .bci file's lines, blank ones left out. A byte-order mark is
+    dropped, as read_par does: it hid the first boundary line."""
+    with open(path, "rb") as f:
+        marked = f.read(3) == b"\xef\xbb\xbf"
+    with open(path, encoding="utf-8-sig" if marked else None) as f:
+        return [(n, line.split()) for n, line in enumerate(f, 1) if line.strip()]
+
+
 def read_bci(path):
-    """(point sources [(x, y, name)], free edges {'N','S','E','W'})."""
+    """(point sources [(x, y, name)], free edges {'N','S','E','W'}). A line it does not know is
+    left out: NIT refuses those first (engine_nit.check_bci)."""
     pts, free = [], set()
-    with open(path) as f:
-        for line in f:
-            p = line.split()
-            if not p:
-                continue
-            k = p[0].upper()
-            if k == "P" and len(p) >= 5 and p[3].upper() == "QVAR":
-                pts.append((float(p[1]), float(p[2]), p[4]))
-            elif k in ("N", "S", "E", "W") and len(p) >= 4 and p[3].upper() == "FREE":
-                free.add(k)
+    for _n, p in bci_lines(path):
+        k = p[0].upper()
+        if k == "P" and len(p) >= 5 and p[3].upper() == "QVAR":
+            pts.append((float(p[1]), float(p[2]), p[4]))
+        elif k in ("N", "S", "E", "W") and len(p) >= 4 and p[3].upper() == "FREE":
+            free.add(k)
     return pts, free
 
 
 def read_bci_levels(path):
     """The water-level (stage) lines of a .bci file, which read_bci leaves out (Boann 6.8.0):
     [(side, a, b, kind, payload)] in file order, side in N/S/E/W, (a, b) the coordinate range the
-    line covers (x for N/S, y for E/W, as the .bci format defines it), kind FREE / HFIX /
+    line covers (x for N/S, y for E/W, as the .bci format defines it), kind FREE / CLOSED / HFIX /
     HVAR, and payload the level (HFIX, m in the DEM's datum), the series name (HVAR) or None
-    (FREE). FREE lines are listed too, so a later FREE line can take a cell back from an earlier
+    (FREE, CLOSED). These two are listed too, so a later one can take a cell back from an earlier
     stage line (the last line that covers a cell wins). A point line
     ("P x y HFIX" / "P x y HVAR") is returned as side "P" with (x, y) in (a, b)."""
     out = []
-    with open(path) as f:
-        for line in f:
-            p = line.split()
-            if not p:
-                continue
-            k = p[0].upper()
-            if k in ("N", "S", "E", "W", "P") and len(p) >= 4:
-                kind = p[3].upper()
-                if kind == "FREE":
-                    out.append((k, float(p[1]), float(p[2]), kind, None))
-                elif kind == "HFIX" and len(p) >= 5:
-                    out.append((k, float(p[1]), float(p[2]), kind, float(p[4])))
-                elif kind == "HVAR" and len(p) >= 5:
-                    out.append((k, float(p[1]), float(p[2]), kind, p[4]))
+    for _n, p in bci_lines(path):
+        k = p[0].upper()
+        if k in ("N", "S", "E", "W", "P") and len(p) >= 4:
+            kind = p[3].upper()
+            if kind in ("FREE", "CLOSED"):
+                out.append((k, float(p[1]), float(p[2]), kind, None))
+            elif kind == "HFIX" and len(p) >= 5:
+                out.append((k, float(p[1]), float(p[2]), kind, float(p[4])))
+            elif kind == "HVAR" and len(p) >= 5:
+                out.append((k, float(p[1]), float(p[2]), kind, p[4]))
     return out
 
 

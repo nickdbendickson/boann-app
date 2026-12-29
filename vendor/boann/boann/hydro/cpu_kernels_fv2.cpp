@@ -41,6 +41,7 @@ int mf_params_size(void) { return (int)sizeof(Params); }
 // the inline eta-slopes, never the h it is overwriting, so its answer does not depend on cell order.
 int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     for (int s = 0; s < nsteps; ++s) {
         mf_dispatch<k_stage_p_fv2>(b, p, 1, 1);
         mf_dispatch<k_begin_fv2>(b, p, 1, 1);
@@ -50,11 +51,20 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         }
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_fv2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_fv2>(b, p, 1, 1);
+        }
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_stage_c_fv2>(b, p, 1, 1);
         mf_dispatch<k_begin_fv2>(b, p, 1, 1);
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_fv2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_fv2>(b, p, 1, 1);
+            mf_dispatch<k_culv_book_fv2>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_fv2>(b, p, 1, 1);
     }
@@ -64,6 +74,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
 // The GPU's dry-tile skip (kernels_fv2.metal MF_TILE). ton is buffer 29. The host sets st[S_TILES].
 long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) {
     const Params& p = *pp;
+    const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
     const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
     const uint* ton = (const uint*)b[29];
     long long run = 0;
@@ -93,11 +104,20 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
         }
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_fv2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_fv2>(b, p, 1, 1);
+        }
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_stage_c_fv2>(b, p, 1, 1);
         mf_dispatch<k_begin_fv2>(b, p, 1, 1);
         mf_dispatch<k_save_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_faces_fv2>(b, p, p.wc + 1, p.wr + 1);
+        if (nsh != 0u) {                       // links that share cells
+            mf_dispatch<k_culv_room_fv2>(b, p, nsh, 1);
+            mf_dispatch<k_culv_draw_fv2>(b, p, 1, 1);
+            mf_dispatch<k_culv_book_fv2>(b, p, p.n_culv, 1);
+        }
         mf_dispatch<k_cont_fv2>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_fv2>(b, p, 1, 1);
         run += (long long)cells;

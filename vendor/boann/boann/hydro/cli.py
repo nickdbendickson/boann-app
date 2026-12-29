@@ -294,7 +294,7 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     if not os.path.isfile(par_path):
         raise CliError("no such .par file: {}".format(par_path))
     kw = {"backend": backend, "log": None if quiet else out}
-    if progress:
+    if progress and not quiet:              # --quiet prints errors only (16.2.1)
         kw["progress"] = lambda t, s: out("t = {:.2f} h of {:.2f} h".format(t / 3600.0,
                                                                          s / 3600.0))
     if key == "dg2" and limiter is not None:

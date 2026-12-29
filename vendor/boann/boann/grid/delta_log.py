@@ -346,12 +346,14 @@ def log_census(log, items, algo_ref="LEVELSET_CENSUS_V1+PD2002_FILL"):
     return flagged
 
 
-def log_reconnect(log, records, cell_m=1.0, algo_ref="CROSSING_RECONNECT_V1+PD2002_FILL"):
+def log_reconnect(log, records, cell_m=1.0, algo_ref="CROSSING_RECONNECT_V1+PD2002_FILL", note=None):
     """Record `burn.reconnect_crossings` records in the ledger: each carved crossing as an AUTO
     CROSSING_STITCH edit, and each freeze-refusal (burn.freeze_refusals) as a FLAGGED CROSSING_STITCH
     with action REFUSE_FREEZE and a reason naming the frozen cells, so it reaches summary()'s Bottom
-    line. Returns the number of freeze-refusals (the aggregate count the caller must not drop)."""
+    line. `note` goes into every edit's params. Returns the number of freeze-refusals (the aggregate
+    count the caller must not drop)."""
     refused = 0
+    more = {"note": note} if note else {}
     for r in records:
         ev = "crossing #{} pour {} -> exit {}".format(r["id"], r["pour"], r["exit"])
         if r.get("refused") == "freeze":
@@ -359,8 +361,8 @@ def log_reconnect(log, records, cell_m=1.0, algo_ref="CROSSING_RECONNECT_V1+PD20
             e = Edit(EditClass.CROSSING_STITCH, REFUSE_FREEZE_ACTION, evidence="FREEZE_MASK",
                      n_cells=int(r.get("barrier_cells", 0)), spill_before=r.get("spill_before_m"),
                      algo_ref=algo_ref, evidence_ref=ev,
-                     params={"frozen_cells": [list(c) for c in cells],
-                             "accum_cells": r.get("accum_cells")})
+                     params=dict({"frozen_cells": [list(c) for c in cells],
+                                  "accum_cells": r.get("accum_cells")}, **more))
             log.flag(e, reason="carve path crosses {} frozen (embankment / dam-crest) cell(s); "
                                "refused by the dam-safety invariant - resolve before use "
                                "(real culvert? mask wrong?)".format(len(cells)))
@@ -373,14 +375,14 @@ def log_reconnect(log, records, cell_m=1.0, algo_ref="CROSSING_RECONNECT_V1+PD20
             e = Edit(EditClass.CROSSING_STITCH, REFUSE_LIMIT_ACTION, evidence="GEOMORPHIC_SIGNAL",
                      n_cells=int(r.get("barrier_cells", 0)), spill_before=r.get("spill_before_m"),
                      dz_max=r.get("max_cut_m"), algo_ref=algo_ref, evidence_ref=ev,
-                     params={"refused": r["refused"], "accum_cells": r.get("accum_cells"),
-                             "klass": r.get("klass")})
+                     params=dict({"refused": r["refused"], "accum_cells": r.get("accum_cells"),
+                                  "klass": r.get("klass")}, **more))
             log.flag(e, reason=why + "; NOT carved - a real culvert here needs a surveyed invert")
         else:
             e = Edit(EditClass.CROSSING_STITCH, "STITCH", evidence="GEOMORPHIC_SIGNAL",
                      n_cells=int(r.get("barrier_cells", 0)), spill_before=r.get("spill_before_m"),
                      spill_after=r.get("floor_elev_m"), algo_ref=algo_ref, evidence_ref=ev,
-                     params={"accum_cells": r.get("accum_cells")})
+                     params=dict({"accum_cells": r.get("accum_cells")}, **more))
             log.add(e)
     return refused
 

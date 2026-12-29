@@ -1207,8 +1207,11 @@ def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
     bl = stats.get("breaklines")
     if isinstance(bl, dict):                  # breakline.load's unit warnings (Boann 14.1.0)
         w.extend(str(m) for m in bl.get("warnings") or ())
-    # 16.1.6: a breach that reaches below the reservoir's storage table (reservoir.py)
-    w.extend(str(m) for m in stats.get("reservoir_warnings") or ())
+    # structure.load's; the breaklinedem's datum warning is the breaklines' too: said once
+    w.extend(m for m in stats.get("structure_warnings") or () if m not in w)
+    # culvert.py: links whose cells had too little water
+    w.extend(stats.get("culvert_warnings") or ())
+    w.extend(stats.get("reservoir_warnings") or ())  # reservoir.py: a pool its storage table does not cover
     # Boann 14.13.1: the external-solver trust warnings cli.run records when a plugin's result
     # cannot be vouched for (no stats, no mass balance, or a non-finite/negative peak-depth grid).
     ext = stats.get("external_unverified")
@@ -1449,7 +1452,8 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
         "settings": {k: (v if v is not True else True) for k, v in sorted(par.items())},
         "inputs": inputs,
         "mass_balance": {
-            "initial_volume_m3": stats.get("initial_volume_m3"),
+            # (NIT calls it start_volume_m3: null here up to 16.2.0)
+            "initial_volume_m3": stats.get("initial_volume_m3", stats.get("start_volume_m3")),
             "final_volume_m3": stats.get("final_volume_m3"),
             "inflow_m3": stats.get("injected_m3"), "outflow_m3": stats.get("outflow_m3"),
             "rain_m3": stats.get("rain_m3"), "clipped_m3": stats.get("clipped_m3"),
@@ -1500,6 +1504,9 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
     run["outputs"] = [dict(_file_entry(p), **({"begins_s": begins[p]} if p in begins else {}))
                       for p in engine_files + written]
     out = root + "_run.json"
+    # an external solver that wrote nothing may not have made the folder: run.json and its
+    # warnings are then all there is of the run (16.2.1: "No such file or directory")
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(run, f, indent=1, default=str)
     for wmsg in run["warnings"]:

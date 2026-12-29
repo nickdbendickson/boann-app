@@ -48,7 +48,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
     const uint gw = p.gw > 0u ? p.gw : 1u;
     const uint hf = (p.nf + gw - 1u) / gw, hc = (p.nc + gw - 1u) / gw;
-    if (p.mode == 1u) {
+    if (p.mode == 1u || p.mode == 3u) {      // 3: the level edges' wave speed before a batch
         aq_dispatch<k_obs>(b, p, gw, hc);
         aq_dispatch<k_head>(b, p, 1, 1);
         return 0;
@@ -62,6 +62,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         aq_dispatch<k_faces>(b, p, gw, hf);
         aq_dispatch<k_scale>(b, p, gw, hc);
         aq_dispatch<k_fscale>(b, p, gw, hf);
+        if (p.n_culv != 0u) aq_dispatch<k_draw>(b, p, 1, 1);
         aq_dispatch<k_cont>(b, p, gw, hc);
         aq_dispatch<k_obs>(b, p, gw, hc);
     }

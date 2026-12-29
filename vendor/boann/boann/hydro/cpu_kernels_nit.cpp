@@ -50,6 +50,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         nit_dispatch<k_faces_nit>(b, p, fw, fh);
         nit_dispatch<k_limit_nit>(b, p, p.nx, p.ny);
         nit_dispatch<k_scale_nit>(b, p, fw, fh);
+        if (p.n_culv != 0u) nit_dispatch<k_draw_nit>(b, p, 1, 1);
         nit_dispatch<k_cont_nit>(b, p, p.nx, p.ny);
         nit_dispatch<k_point_nit>(b, p, 1, 1);
         nit_dispatch<k_eta_nit>(b, p, p.nx, p.ny);

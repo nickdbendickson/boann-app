@@ -350,6 +350,11 @@ def unread(par, solver=None):
     note = restart_note(par, solver)
     if note:
         out.append(note)
+    limit = {w: str(v).strip().lower() for w, v in par.items() if w == "limitslopes"}
+    if solver == "dg2" and "nolimitslopes" not in par and set(limit.values()) & {
+            "0", "0.0", "off", "no", "false"}:          # a word of QUIET, whose value no one reads
+        out.append("the deck's 'limitslopes {}' does not turn DG2's slope limiter off: the word that does is "
+                   "nolimitslopes".format(par["limitslopes"]))
     if out_of_use:
         out.append("the deck has {} that look{} commented out and {} left out: {} (Boann's comment "
                    "mark is #)".format("a line" if len(out_of_use) == 1 else "lines",

@@ -25,7 +25,7 @@ KERNEL_SOURCE = os.path.join(HERE, "kernels_acc9.metal")
 CPU_SOURCE = os.path.join(HERE, "cpu_kernels_acc9.cpp")
 CPU32_SOURCE = os.path.join(HERE, "cpu_kernels_acc9_f32.cpp")
 
-KERNELS = ("k_head", "k_tiles", "k_ndep", "k_faces", "k_scale", "k_update", "k_obs")
+KERNELS = ("k_head", "k_tiles", "k_ndep", "k_faces", "k_scale", "k_draw", "k_update", "k_obs")
 
 # words of st (kernels_acc9.metal S_*)
 S_T, S_DT, S_TMID, S_SMAX, S_DONE, S_LAST, S_RDEPTH = 0, 1, 2, 3, 4, 5, 6
@@ -62,13 +62,14 @@ Params64 = _params_cls(ctypes.c_double)
 Params32 = _params_cls(ctypes.c_float)
 
 
-def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False, ndep=False):
+def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False, ndep=False, n_share=0):
     """[(name, dtype, count)] in the order of kernels_acc9.metal's buffer indices 0..26.
     n_cblock: reals of the culvert block that follows the series in ser_ab. loss: nm carries a
     second grid, each cell's rainfall factor (losses.py; Params.loss). ndep (Boann 14.6.0): five
     more grids after those, the depth-varying n curves (roughness.kernel_grids; Params.ndep).
     In float32 inq holds after the cells' inflow what rounding left over of each depth, and sdh
-    after the point sources the level each point level's cell takes this step (15.0.0)."""
+    after the point sources the level each point level's cell takes this step (15.0.0). n_share: the
+    words after those for links that share cells (culvert.share_words)."""
     cells = ny * nx
     xf, yf = ny * (nx + 1), (ny + 1) * nx
     f, u = real, np.uint32
@@ -80,7 +81,7 @@ def layout(ny, nx, n_src, n_series, real, n_cblock=0, loss=False, ndep=False):
             ("ser_ab", f, 2 * n_series + n_cblock), ("ekind", u, 2 * (nx + ny)),
             ("eser", u, 2 * (nx + ny)), ("st", f, S_WORDS), ("ust", u, U_WORDS),
             ("rows", f, (ny + 1) * RW), ("tile", u, 2 * n_tiles(ny, nx)),
-            ("sdh", f, 2 * n_src)]
+            ("sdh", f, 2 * n_src + n_share)]
 
 
 def _carry(real):
@@ -94,18 +95,20 @@ def n_tiles(ny, nx):
 
 
 def _plan(p):
-    """One step's dispatches (mode 0), the t = 0 sample (mode 1) or a batch's end (mode 2)."""
+    """One step's dispatches (mode 0), the t = 0 sample (mode 1), a batch's end (mode 2) or
+    the level edges' wave speed before a batch (mode 3)."""
     one = (1, 1, 1)
     faces = (p.wc + 1, p.wr + 1, 1)
     cells = (p.wc, p.wr, 1)
-    if p.mode == 1:
+    if p.mode in (1, 3):
         return [("k_obs", cells), ("k_head", one)]
     if p.mode == 2:
         return [("k_head", one)]
     tiles = (((p.c0 + p.wc) >> TSH) - (p.c0 >> TSH) + 1,
              ((p.r0 + p.wr) >> TSH) - (p.r0 >> TSH) + 1, 1)
     return [("k_head", one), ("k_tiles", tiles)] + ([("k_ndep", cells)] if p.ndep else []) + [
-        ("k_faces", faces), ("k_scale", cells), ("k_update", cells), ("k_obs", cells)]
+        ("k_faces", faces), ("k_scale", cells)] + be.draw_plan(p, "k_draw") + [
+        ("k_update", cells), ("k_obs", cells)]
 
 
 ACC9_SPEC = be.Spec("acc9", KERNEL_SOURCE, be.SHIM, CPU_SOURCE, KERNELS, Params64, _plan,
@@ -116,7 +119,7 @@ ACC9_GPU_SPEC = be.Spec("acc9g", KERNEL_SOURCE, be.SHIM, CPU32_SOURCE, KERNELS, 
 ACCQ_KERNEL_SOURCE = os.path.join(HERE, "kernels_accq.metal")
 ACCQ_CPU_SOURCE = os.path.join(HERE, "cpu_kernels_accq.cpp")
 ACCQ_CPU32_SOURCE = os.path.join(HERE, "cpu_kernels_accq_f32.cpp")
-ACCQ_KERNELS = ("k_head", "k_faces", "k_scale", "k_fscale", "k_cont", "k_obs")
+ACCQ_KERNELS = ("k_head", "k_faces", "k_scale", "k_fscale", "k_draw", "k_cont", "k_obs")
 ACCQ_GW = 256                # threads a row of the list dispatches (Params.gw)
 
 
@@ -141,12 +144,13 @@ def accq_rows(nc, nf, gw=ACCQ_GW):
     return max(-(-max(nc, 1) // gw), -(-max(nf, 1) // gw))
 
 
-def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0, nt=1, loss=False):
+def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0, nt=1, loss=False,
+                n_share=0):
     """[(name, dtype, count)] in the order of kernels_accq.metal's buffer indices 0..29 (Params
     at 30, Metal's last buffer slot). n_cblock: reals of the culvert block that follows the
     series in ser_ab; nt: the mesh's tiles (tsk, the dry-tile skip: the tiles' run and
     held-water flags, then each leaf's tile). loss: nm carries a second list, each leaf's
-    rainfall factor (losses.py; Params.loss)."""
+    rainfall factor (losses.py; Params.loss). n_share: as layout's."""
     f, u = real, np.uint32
     return [("z", f, nc), ("nm", f, nc * (2 if loss else 1)), ("ok", np.uint8, nc),
             ("h", f, nc), ("qf", f, nf),
@@ -154,7 +158,8 @@ def accq_layout(nc, nf, nside, n_src, n_series, real, n_cblock=0, nt=1, loss=Fal
             ("arr", f, nc), ("vmax", f, nc), ("dvmax", f, nc), ("emax", f, nc),
             ("s_cell", u, n_src), ("s_kind", u, n_src), ("s_ser", u, n_src),
             ("ser_ab", f, 2 * n_series + n_cblock), ("st", f, S_WORDS), ("ust", u, U_WORDS),
-            ("rows", f, (accq_rows(nc, nf) + 1) * RW), ("sdh", f, 2 * n_src), ("sz", f, nc),
+            ("rows", f, (accq_rows(nc, nf) + 1) * RW),
+            ("sdh", f, 2 * n_src + n_share), ("sz", f, nc),
             ("fcn", u, 4 * nf), ("finfo", u, nf), ("flen", f, nf), ("fzc", f, nf),
             ("coff", u, 4 * nc + 1), ("cface", u, nside),
             ("tsk", u, 2 * max(nt, 1) + nc)]
@@ -164,12 +169,12 @@ def _accq_plan(p):
     one = (1, 1, 1)
     faces = (p.gw, -(-max(p.nf, 1) // p.gw), 1)
     cells = (p.gw, -(-max(p.nc, 1) // p.gw), 1)
-    if p.mode == 1:
+    if p.mode in (1, 3):
         return [("k_obs", cells), ("k_head", one)]
     if p.mode == 2:
         return [("k_head", one)]
-    return [("k_head", one), ("k_faces", faces), ("k_scale", cells), ("k_fscale", faces),
-            ("k_cont", cells), ("k_obs", cells)]
+    return [("k_head", one), ("k_faces", faces), ("k_scale", cells), ("k_fscale", faces)
+            ] + be.draw_plan(p, "k_draw") + [("k_cont", cells), ("k_obs", cells)]
 
 
 ACCQ_SPEC = be.Spec("accq", ACCQ_KERNEL_SOURCE, be.SHIM, ACCQ_CPU_SOURCE, ACCQ_KERNELS,

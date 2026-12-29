@@ -66,6 +66,8 @@ STEP_SEGMENTS = 16            # backwater profile segments along the barrel
 BLOCK = 24                    # reals per culvert in the kernel's culvert block
 N_STATE = 7                   # state words per culvert: Q, eta_in, eta_out, |Q|max, eta_in max,
                               # eta_out max, blocked (0 open, 1 blocked; 10.12.0)
+DRAWCAP = 0.5                 # culvert_drawcap when the deck gives none
+CUT_NAMED = 1e-3              # the share of a link's water, cut, that a run warns of
 PATCH_TRIES = 3               # cells a patch may search outward to find bed below the soffit
 
 
@@ -601,7 +603,7 @@ def crest_above(c, grid, z):
 class Settings:
     """The .par's culvert keys."""
 
-    def __init__(self, coupling="patch", relax=10.0, drawcap=0.5, eqcap=0.0, depth=0.0,
+    def __init__(self, coupling="patch", relax=10.0, drawcap=DRAWCAP, eqcap=0.0, depth=0.0,
                  sense=-1.0, blockage=0.0, trigger=0.0, method="area"):
         if coupling not in ("patch", "cell"):
             raise CulvertError("culvert_coupling must be patch or cell, not {!r}".format(coupling))
@@ -658,7 +660,7 @@ class Settings:
         cp = "patch" if cp is None or cp is True else str(cp).strip().lower()
         bm = par.get("culvert_blockage_method")
         bm = "area" if bm is None or bm is True else str(bm).strip().lower()
-        return cls(cp, num("culvert_relax", 10.0), num("culvert_drawcap", 0.5),
+        return cls(cp, num("culvert_relax", 10.0), num("culvert_drawcap", DRAWCAP),
                    num("culvert_eqcap", 0.0), num("culvert_patch_depth", 0.0),
                    num("culvert_sense", -1.0), num("culvert_blockage", 0.0),
                    num("culvert_blockage_trigger", 0.0), bm)
@@ -797,17 +799,93 @@ def table_lookup(tab, hw, dh, hwmax, dhmax):
     return scale * math.sqrt(max(q2, 0.0))
 
 
-def kernel_pack(links, grid, settings, src0, zshift=0.0):
+def share_table(gives, takes, n_src, src0, points, every):
+    """What the kernels need to hold links to the water of a cell several of them draw from: only
+    the patch entries on those cells, so that a step costs what they are and not all links times
+    all links. gives / takes: per link the {cell: entry} it may draw from and can only deliver to;
+    n_src: the end of the sources; points: the cells of the deck's own point sources, flat indices as
+    gives and takes have them (a cell that matched none would lose its inflow in silence), for the
+    kernels that must look those up; every: list each cell a link draws from, shared or not.
+
+    Returns ([whether each link draws from such a cell], table), the table [] when none does. It
+    holds the number of cells, the shift from a source to its second word (a patch entry's: the
+    draw asked for; a link's state words': the Q asked for, whether it was cut, the volumes asked
+    for and cut so far, the first stage's Q), how many words that makes with the cells' own, the
+    first of the cells' (what each can give, then what each gets from point sources), how many
+    cells have a point source (they come first), where each cell's entries start and end, and the
+    entries: source, link + 1 (0: a point source)."""
+    for c in points or ():
+        if not isinstance(c, (int, np.integer)):
+            raise TypeError("share_table wants each point source's flat cell index, not {!r}".format(c))
+    drawn = {}
+    for k, g in enumerate(gives):
+        for c in g:
+            drawn.setdefault(c, []).append(k)
+    held = {c for c, ks in drawn.items() if every or len(ks) > 1}
+    marked = [any(c in held for c in g) for g in gives]
+    if not held:
+        return marked, []
+    on = {c: [] for c in held}
+    for i, c in enumerate(points or ()):
+        if c in on:
+            on[c].append((i, 0))
+    for k, (g, t) in enumerate(zip(gives, takes)):
+        for d in (g, t):
+            for c, s in d.items():
+                if c in on:
+                    on[c].append((s, k + 1))
+    cells = sorted(held, key=lambda c: min(on[c]))
+    n = n_src - src0
+    head = [len(cells), n, n + 2 * len(cells), n_src + n,
+            sum(1 for c in cells if min(on[c])[1] == 0)]
+    starts, pairs = [], []
+    at = len(head) + len(cells) + 1
+    for c in cells:
+        starts.append(at + len(pairs))
+        for s, k in sorted(on[c]):
+            pairs += [s, k]
+    return marked, head + starts + [at + len(pairs)] + pairs
+
+
+def kernel_pack(links, grid, settings, src0, zshift=0.0, points=None, every=False, twice=False):
     """Sources and the culvert block for the kernels.
 
     Returns (cells, kinds, culvert_index, block): per source its cell (flat index), kind
-    ('in' / 'out' patch cell, 'sense' level cell, 'state' word) and culvert; block = BLOCK reals per culvert followed
-    by every table. src0 = the number of deck point sources before these (their indices in the
-    kernels' source arrays). zshift is taken off both inverts, for kernels that hold the bed
-    relative to a datum (FV: the lowest cell)."""
+    ('in' / 'out' patch cell, 'sense' level cell, 'state' word) and culvert; block = BLOCK reals
+    per culvert, then share_table's table when links share a cell, then every rating table. src0 =
+    the number of deck point sources before these (their indices in the kernels' source arrays).
+    zshift is taken off both inverts, for kernels that hold the bed relative to a datum (FV: the
+    lowest cell). points, every: share_table's. twice: the kernel has two runs of a word per source
+    (ACC's sdh), and the second words come after both."""
     cells, kinds, cidx = [], [], []
     heads, tables = [], []
-    tab_off = BLOCK * len(links)
+    gives, takes = [], []
+    s = src0
+    for lk in links:                     # the entries, as laid out below
+        ends = []
+        for patch in (lk.pin, lk.pout):
+            ends.append({j * grid.nx + i: s + n for n, (j, i) in enumerate(patch)})
+            s += len(patch)
+        if not (lk.sin is lk.pin and lk.sout is lk.pout):
+            s += len(lk.sin) + len(lk.sout)
+        s += N_STATE
+        if getattr(lk, "pump", False):   # a pump only draws at its intake
+            gives.append(ends[0])
+            takes.append(ends[1])
+        else:
+            gives.append({**ends[1], **ends[0]})
+            takes.append({})
+    # the links that share a cell they may draw from carry their draw cap negative: the kernels
+    # then hold their combined draw to what the cell has
+    marked, share = share_table(gives, takes, s, src0, points, every)
+    for c in points or ():               # a cell of another grid (the deck's finer one) may lie past it
+        if not 0 <= c < grid.nx * grid.ny:
+            raise ValueError("point source cell {} is off the links' grid of {} x {} cells".format(
+                c, grid.nx, grid.ny))
+    if share and twice:
+        share[1] += s
+        share[3] += s
+    tab_off = BLOCK * len(links) + len(share)
     for k, lk in enumerate(links):
         s_in0 = src0 + len(cells)
         for j, i in lk.pin:
@@ -819,9 +897,9 @@ def kernel_pack(links, grid, settings, src0, zshift=0.0):
             cells.append(j * grid.nx + i)
             kinds.append("out")
             cidx.append(k)
-        if lk.sin is lk.pin:
+        if lk.sin is lk.pin and lk.sout is lk.pout:
             s_sin0, s_sout0 = s_in0, s_out0
-        else:
+        else:                            # one end alone can fall back to its patch (patches())
             s_sin0 = src0 + len(cells)
             for j, i in lk.sin:
                 cells.append(j * grid.nx + i)
@@ -861,14 +939,42 @@ def kernel_pack(links, grid, settings, src0, zshift=0.0):
             hw, dhf, eqc = lk.hwmax, lk.dhmax_f, settings.eqcap
         heads.append([lk.c.inv_up - zshift, lk.c.inv_dn - zshift, hw, dhf, lk.dhmax_r, nh, nt,
                       off_f, off_r, s_in0, len(lk.pin), s_out0, len(lk.pout), s_state,
-                      settings.relax, settings.drawcap, eqc,
+                      settings.relax,
+                      -settings.drawcap if marked[k] else settings.drawcap, eqc,
                       s_sin0, len(lk.sin), s_sout0, len(lk.sout), off_fb, off_rb, trig])
-    block = np.concatenate([np.asarray(heads, np.float64).ravel()] + tables) if links \
+    block = np.concatenate([np.asarray(heads, np.float64).ravel(),
+                            np.asarray(share, np.float64)] + tables) if links \
         else np.zeros(0)
     if block.size >= 2 ** 24:
         raise CulvertError("the culvert tables need {} values; float32 kernels index exactly only "
                            "below 2^24".format(block.size))
     return cells, kinds, cidx, block
+
+
+def shares(block, n):
+    """Whether any of the n links of kernel_pack's block shares a cell it draws from (or is held to
+    what its cells have for another reason, share_table's every)."""
+    return bool(n) and bool((np.asarray(block[15:n * BLOCK:BLOCK]) < 0.0).any())
+
+
+def shared_cells(block, n):
+    """How many cells the n links of kernel_pack's block share (0: none; see shares)."""
+    return int(round(float(block[n * BLOCK]))) if shares(block, n) else 0
+
+
+def share_words(block, n):
+    """How many second words the kernels want for kernel_pack's block of n links (share_table)."""
+    return int(round(float(block[n * BLOCK + 2]))) if shares(block, n) else 0
+
+
+def cuts(words, first, block, n):
+    """[(m3 asked for, m3 cut)] of each of the n links over the run, from the kernels' words;
+    first: each link's first state word in them. (0, 0) for a link never held to a shared cell."""
+    if not shares(block, n):
+        return [(0.0, 0.0)] * n
+    off = int(round(float(block[n * BLOCK + 1])))
+    return [(float(words[w + off + 2]), float(words[w + off + 3]))
+            if block[k * BLOCK + 15] < 0.0 else (0.0, 0.0) for k, w in enumerate(first)]
 
 
 def load(path, grid, z, par):
@@ -903,16 +1009,39 @@ def write_series(root, links, rows):
             f.write("{:.3f} ".format(r[0]) + " ".join("{:.4f}".format(v) for v in r[1:]) + "\n")
 
 
-def summary(links, states, say=None):
+def cut_warnings(culverts):
+    """{"culvert_warnings": [the warning for run.json]} on the links that got less than they asked
+    for, because the cells they draw from had no more to give; {} without. culverts: summary's."""
+    named = [c for c in culverts
+             if c.get("shared_cut_m3", 0.0) > CUT_NAMED * c.get("shared_asked_m3", 0.0)]
+    if not named:
+        return {}
+    named.sort(key=lambda c: -c["shared_cut_m3"] / c["shared_asked_m3"])
+    more = "" if len(named) <= 6 else " and {} more".format(len(named) - 6)
+    said = ("{} delivered less than asked for: the cells they draw from had no more water to give. "
+            "Not moved, of what each asked for: {}{}. A wider intake (radius on a pump, "
+            "culvert_patch_depth) or fewer links on a cell lets them draw more").format(
+                "1 culvert or pump" if len(named) == 1 else
+                "{} culverts or pumps".format(len(named)),
+                ", ".join("{} {:.2g}% ({:.4g} m3)".format(
+                    c["name"], 100.0 * c["shared_cut_m3"] / c["shared_asked_m3"],
+                    c["shared_cut_m3"]) for c in named[:6]), more)
+    return {"culvert_warnings": [said]}
+
+
+def summary(links, states, say=None, cut=None):
     """The run stats' culverts list, from each culvert's state words (Q, eta_in, eta_out, |Q|
-    max, eta_in max, eta_out max); says one line per culvert."""
+    max, eta_in max, eta_out max); says one line per culvert. cut: cuts' list, for the links the
+    cells they share held to less than they asked for."""
     out = []
-    for lk, stt in zip(links, states):
+    for lk, stt, (asked, less) in zip(links, states, cut or [(0.0, 0.0)] * len(links)):
         out.append({"name": lk.c.name, "peak_q_m3s": stt[3], "peak_eta_in_m": stt[4],
                     "peak_eta_out_m": stt[5], "inlet_cells": len(lk.pin),
                     "outlet_cells": len(lk.pout)})
         if getattr(lk, "pump", False):
             out[-1]["pump"] = True
+        if less > 0.0:
+            out[-1].update({"shared_asked_m3": asked, "shared_cut_m3": less})
         if getattr(lk, "br", 0.0) > 0.0:
             out[-1].update({"blockage_ratio": lk.br, "blockage_trigger_hw_m": lk.trig,
                             "blockage_method": lk.bmethod,

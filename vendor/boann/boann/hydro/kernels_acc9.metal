@@ -142,7 +142,7 @@ struct Params {
     uint n_series;
     uint fric2d;          // 1: 2-D friction magnitude; 0: |q| (spec: ACC face update)
     uint rain;            // series index + 1 of the rainfall rate (m/s); 0: no rain
-    uint mode;            // 0: steps; 1: observe only (the t = 0 sample); 2: end the last step
+    uint mode;            // 0: steps; 1: observe only (the t = 0 sample); 2: end the last step; 3: the level edges' wave speed
     uint n_culv;          // culverts (their block follows the series in ser_ab); 0: none
     uint n_bface;         // bridge faces; 0: none
     uint bbase;           // where the bridge block starts in ser_ab
@@ -656,6 +656,21 @@ inline real a9_level(device const real* ser_ab, uint s, device const real* st, c
     return st[S_PART] > RL(0.0) ? a9_hat(ser_ab, s, st[S_T] + RL(0.5) * w, w, now, p) : now;
 }
 
+// The wave speed of the water outside a level edge, for a cell (bed zc, depth hc) it is about to fill; else 0
+// (Boann 17.0.2). The step knew only the water in the grid: against a dry cell it was initial_tstep long,
+// the edge's discharge grows with the step, and the cell took in g H dt^2 / dx^2 times the outside depth
+// H (325 m of water from a 2 m level, 2 m cells and 10 s). It counts only where H is over A9_FILL times
+// the cell's depth, which no slow rise or tide on standing water comes to: the steps there stay as they
+// were. The level is the higher of now's and the one a longest step on, no later than the batch's end.
+#define A9_FILL RL(1.25)
+inline real a9_outside(device const real* ser_ab, uint s, real zc, real hc, device const real* st,
+                       constant Params& p) {
+    const real t = st[S_T] + st[S_DT];
+    const real H = a9_max(a9_series(ser_ab, s, t),
+                          a9_series(ser_ab, s, a9_min(t + p.dt_max, p.t_end))) - zc;
+    return H > p.h_dry && H > A9_FILL * hc ? sqrt(p.g * H) : RL(0.0);
+}
+
 // the longest step the wave limit allows in a state whose largest wave speed is smax
 inline real a9_limit(real smax, constant Params& p) {
     return smax > RL(0.0) ? a9_min(p.dt_max, a9_min(p.alpha / A9_SLACK, A9_CFLMAX) * p.dx / smax)
@@ -813,8 +828,8 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
     ust[U_CLIP] = 0u;
     ust[U_SMAX] = 0u;
 #endif
-    if (p.mode == 1u) {
-        st[S_SMAX] = smax;               // the t = 0 sample
+    if (p.mode == 1u || p.mode == 3u) {  // the t = 0 sample; mode 3: the level edges' share alone
+        st[S_SMAX] = p.mode == 3u ? a9_max(st[S_SMAX], smax) : smax;
         return;
     }
     real dt = st[S_DT];
@@ -887,7 +902,10 @@ inline void a9_end(device real* st, device uint* ust, device real* rows, device 
 //   - relaxation: Q moves toward the table value over tau seconds (0: at once), the water in
 //     the barrel slowing down or turning round no faster than that even when a passing wave
 //     flips the head for a moment (a hard stop there sets the pools ringing);
-//   - draw: Q dt at most kcap times the water the giving patch holds.
+//   - draw: Q dt at most kcap times the water the giving patch holds, and the draws of all the
+//     links on one cell together at most the water it has (a9_share; kcap < 0 marks such links):
+//     what it holds and what other links bring it here, which is all the limiter may count on, and
+//     once the faces are settled what they bring it too (k_draw).
 // The giving patch's cells give in proportion to their water, the other patch's cells get equal
 // shares. Block of BLK reals per culvert at ser_ab[2 n_series]: inv_up, inv_dn, hwmax, dhmax
 // forward, dhmax reverse, nh, nt, forward table offset, reverse table offset, first inlet
@@ -948,6 +966,11 @@ inline real a9_patch_water(device const real* h, device const uint* s_cell, uint
     return w;
 }
 
+// where a link that shares a cell keeps what it asks for (culvert.share_table; a9_share)
+inline uint a9_share_off(device const real* blk, constant Params& p) {
+    return (uint)(blk[p.n_culv * A9_CBLK + 1u] + RL(0.5));
+}
+
 // a pump on the culvert link (Boann 13.4.0; structure.py): eqcap < 0 marks it, hd[2] / hd[3] are
 // its on / off intake levels, its table (nt lifts, then nt flows) the pump curve. It starts when
 // the intake level reaches on and stops when it falls to off (state word 6); Q from the curve at
@@ -978,6 +1001,186 @@ inline real a9_pump(device const real* tb, uint nt, real e_in, real e_out, real 
     return tb[2u * nt - 1u];
 }
 
+// Links that share a cell they may draw from (culvert.kernel_pack marks them: hd[15], the draw
+// cap, is negative). Each is capped on its own, so together they can ask a cell for more than it
+// has: water would be delivered that nothing gave. Only where they do, the draws on that cell are
+// all scaled by the one factor that takes just what it has, and a link so cut gives, and reports,
+// what it draws. Who shares what is worked out once (culvert.share_table): its table follows the
+// links' heads and lists the entries on each shared cell, so a step costs one look at each of
+// them. A source has a second word off words on: a patch entry's holds the draw asked for; a
+// link's state words' hold the Q asked for, whether it was cut, the volumes asked for and cut so
+// far, and room for one more. The cells have a word each after those, what they can give without
+// the links (m3 this step), which the kernels write before they call a9_share, and one more to
+// keep a value in.
+#define A9_CPASS 8u       // the most passes of a9_share
+
+inline bool a9_shared(device const real* blk, constant Params& p) {
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        if (blk[k * A9_CBLK + 15u] < RL(0.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// a marked link's plan, kept as what it asks for
+inline void a9_share_ask(device real* cw, device const real* blk, uint k, constant Params& p) {
+    device const real* hd = blk + k * A9_CBLK;
+    const uint off = (uint)(blk[p.n_culv * A9_CBLK + 1u] + RL(0.5)),
+               s_st = (uint)(hd[13] + RL(0.5));
+    for (uint w = 9u; w < 12u; w += 2u) {
+        const uint s0 = (uint)(hd[w] + RL(0.5)), n = (uint)(hd[w + 1u] + RL(0.5));
+        for (uint s = s0; s < s0 + n; ++s) {
+            cw[s + off] = cw[s];
+        }
+    }
+    cw[s_st + off] = cw[s_st];
+    cw[s_st + off + 1u] = RL(0.0);
+}
+
+// whether the last a9_share cut a link
+inline bool a9_share_was_cut(device const real* cw, device const real* blk, constant Params& p) {
+    const uint off = (uint)(blk[p.n_culv * A9_CBLK + 1u] + RL(0.5));
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        device const real* hd = blk + k * A9_CBLK;
+        if (hd[15] < RL(0.0) && cw[(uint)(hd[13] + RL(0.5)) + off + 1u] != RL(0.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// whether the plans in cw ask shared cell i for more than it has
+inline bool a9_share_lacks(device const real* cw, device const real* sh, uint i) {
+    const uint e1 = (uint)(sh[6u + i] + RL(0.5));
+    real ask = RL(0.0), got = RL(0.0);
+    for (uint e = (uint)(sh[5u + i] + RL(0.5)); e < e1; e += 2u) {
+        if (sh[e + 1u] > RL(0.5)) {                       // not a point source
+            const real v = cw[(uint)(sh[e] + RL(0.5))];
+            ask -= v < RL(0.0) ? v : RL(0.0);
+            got += v > RL(0.0) ? v : RL(0.0);
+        }
+    }
+    return ask > a9_max(cw[(uint)(sh[3] + RL(0.5)) + i] + got, RL(0.0));
+}
+
+inline bool a9_share_short(device const real* cw, device const real* sh) {
+    const uint nc = (uint)(sh[0] + RL(0.5));
+    for (uint i = 0u; i < nc; ++i) {
+        if (a9_share_lacks(cw, sh, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Holds the marked links' draws to what the shared cells have. unit: the step, a link's volume
+// over its Q. What a cell gets from other links counts as its own once they are sure to deliver
+// it: the draws are built up from none, each pass counting what the pass before it moved, so no
+// cell gives water it has not, whichever pass is the last.
+inline void a9_share(device real* cw, device const real* blk, real unit, constant Params& p) {
+    device const real* sh = blk + p.n_culv * A9_CBLK;
+    const uint nc = (uint)(sh[0] + RL(0.5)), off = (uint)(sh[1] + RL(0.5)),
+               room = (uint)(sh[3] + RL(0.5));
+    for (uint k = 0u; k < p.n_culv; ++k) {       // the plans as asked for, if they were cut
+        device const real* hd = blk + k * A9_CBLK;
+        const uint s_st = (uint)(hd[13] + RL(0.5));
+        if (hd[15] >= RL(0.0) || cw[s_st + off + 1u] == RL(0.0)) {
+            continue;
+        }
+        for (uint w = 9u; w < 12u; w += 2u) {
+            const uint s0 = (uint)(hd[w] + RL(0.5)), n = (uint)(hd[w + 1u] + RL(0.5));
+            for (uint s = s0; s < s0 + n; ++s) {
+                cw[s] = cw[s + off];
+            }
+        }
+        cw[s_st] = cw[s_st + off];
+        cw[s_st + off + 1u] = RL(0.0);
+    }
+    if (!a9_share_short(cw, sh)) {
+        return;
+    }
+    bool more = true;
+    for (uint pass = 0u; pass <= A9_CPASS && more; ++pass) {
+        for (uint k = 0u; k < p.n_culv && pass != 0u; ++k) {
+            if (blk[k * A9_CBLK + 15u] < RL(0.0)) {
+                cw[(uint)(blk[k * A9_CBLK + 13u] + RL(0.5)) + off + 1u] = RL(0.0);
+            }
+        }
+        // the cells: pass 0 leaves them out, so that nothing is delivered yet
+        for (uint i = 0u; i < nc && pass != 0u; ++i) {
+            const uint e0 = (uint)(sh[5u + i] + RL(0.5)), e1 = (uint)(sh[6u + i] + RL(0.5));
+            real ask = RL(0.0), got = RL(0.0), f = RL(1.0);
+            for (uint turn = 0u; turn < 2u; ++turn) {      // adds up, then sets
+                for (uint e = e0; e < e1; e += 2u) {
+                    const uint s = (uint)(sh[e] + RL(0.5)), l = (uint)(sh[e + 1u] + RL(0.5));
+                    if (l == 0u) {
+                        continue;                          // a point source
+                    }
+                    device const real* hd = blk + (l - 1u) * A9_CBLK;
+                    const uint s_st = (uint)(hd[13] + RL(0.5));
+                    const real q = hd[15] < RL(0.0) ? cw[s_st + off] : RL(0.0);
+                    if (q == RL(0.0) || (s < (uint)(hd[11] + RL(0.5))) != (q > RL(0.0))) {
+                        got += turn == 0u ? cw[s] : RL(0.0);
+                    } else if (turn == 0u) {
+                        ask -= cw[s + off];
+                    } else if (f < RL(1.0)) {
+                        cw[s] = cw[s + off] * f;
+                        cw[s_st + off + 1u] = RL(1.0);
+                    } else {
+                        cw[s] = cw[s + off];
+                    }
+                }
+                if (turn == 0u) {
+                    const real has = a9_max(cw[room + i] + got, RL(0.0));
+                    f = ask > has ? has / ask : RL(1.0);
+                }
+            }
+        }
+        // the links: what each one draws in all is what it delivers
+        more = pass == 0u;
+        for (uint k = 0u; k < p.n_culv; ++k) {
+            device const real* hd = blk + k * A9_CBLK;
+            const uint s_st = (uint)(hd[13] + RL(0.5));
+            if (hd[15] >= RL(0.0) || cw[s_st + off] == RL(0.0)) {
+                continue;
+            }
+            const bool fw = cw[s_st + off] > RL(0.0);
+            const uint g0 = (uint)(hd[fw ? 9 : 11] + RL(0.5)),
+                       gn = (uint)(hd[fw ? 10 : 12] + RL(0.5));
+            const uint r0 = (uint)(hd[fw ? 11 : 9] + RL(0.5)),
+                       rn = (uint)(hd[fw ? 12 : 10] + RL(0.5));
+            real give = pass == 0u ? RL(0.0) : cw[r0 + off];
+            cw[s_st] = cw[s_st + off];
+            if (cw[s_st + off + 1u] != RL(0.0)) {
+                real v = RL(0.0);
+                for (uint s = g0; s < g0 + gn; ++s) {
+                    v -= cw[s];
+                }
+                cw[s_st] = (fw ? v : RL(0.0) - v) / unit;
+                give = v / (real)rn;
+            }
+            more = more || give > cw[r0];
+            for (uint s = r0; s < r0 + rn; ++s) {
+                cw[s] = give;
+            }
+        }
+    }
+}
+
+// what marked link k moved this step of dt, and what it asked for, once it is settled
+inline void a9_share_book(device real* cw, device const real* blk, uint k, real dt,
+                          constant Params& p) {
+    const uint off = (uint)(blk[p.n_culv * A9_CBLK + 1u] + RL(0.5));
+    const uint s_st = (uint)(blk[k * A9_CBLK + 13u] + RL(0.5));
+    const real q = fabs(cw[s_st]), ask = fabs(cw[s_st + off]);
+    cw[s_st + 3u] = a9_max(cw[s_st + 3u], q);
+    if (ask > RL(0.0)) {
+        cw[s_st + off + 2u] += ask * dt;
+        cw[s_st + off + 3u] += (ask - q) * dt;
+    }
+}
+
 inline void a9_culverts(device const real* z, device const real* h, device real* inq,
                         device const uint* s_cell, device const real* ser_ab, device real* sdh,
                         device real* st, constant Params& p) {
@@ -987,8 +1190,10 @@ inline void a9_culverts(device const real* z, device const real* h, device real*
     }
     const real a = p.dx * p.dx;
     device const real* blk = ser_ab + 2u * p.n_series;
+    const bool shared = a9_shared(blk, p);     // links that share a cell: plan all, then book
     for (uint k = 0u; k < p.n_culv; ++k) {
         device const real* hd = blk + k * A9_CBLK;
+        const real kcap = fabs(hd[15]);
         const uint nh = (uint)(hd[5] + RL(0.5)), nt = (uint)(hd[6] + RL(0.5));
         const uint s_in = (uint)(hd[9] + RL(0.5)), n_in = (uint)(hd[10] + RL(0.5));
         const uint s_out = (uint)(hd[11] + RL(0.5)), n_out = (uint)(hd[12] + RL(0.5));
@@ -1024,20 +1229,22 @@ inline void a9_culverts(device const real* z, device const real* h, device real*
         }
         const real tau = hd[14];
         if (tau > RL(0.0)) {
-            const real qp = sdh[s_st];
+            const real qp = hd[15] < RL(0.0) ? sdh[s_st + a9_share_off(blk, p)] : sdh[s_st];
             q = qp + (q - qp) * a9_min(RL(1.0), dt / tau);
             if (fabs(q) > qeq) {
                 q = q > RL(0.0) ? qeq : -qeq;
             }
         }
         const real wsrc = q > RL(0.0) ? w_in : w_out;
-        if (fabs(q) * dt > hd[15] * wsrc) {
-            q = (q > RL(0.0) ? RL(1.0) : RL(-1.0)) * hd[15] * wsrc / dt;
+        if (fabs(q) * dt > kcap * wsrc) {
+            q = (q > RL(0.0) ? RL(1.0) : RL(-1.0)) * kcap * wsrc / dt;
         }
         sdh[s_st] = q;
         sdh[s_st + 1u] = e_in;
         sdh[s_st + 2u] = e_out;
-        sdh[s_st + 3u] = a9_max(sdh[s_st + 3u], fabs(q));
+        if (hd[15] >= RL(0.0)) {         // else a9_share_book, once the draw is settled
+            sdh[s_st + 3u] = a9_max(sdh[s_st + 3u], fabs(q));
+        }
         sdh[s_st + 4u] = a9_max(sdh[s_st + 4u], e_in);
         sdh[s_st + 5u] = a9_max(sdh[s_st + 5u], e_out);
         const real v = fabs(q) * dt;
@@ -1049,19 +1256,67 @@ inline void a9_culverts(device const real* z, device const real* h, device real*
             const real d = (v > RL(0.0) && hsum > RL(0.0)) ? v * (a9_max(h[C], RL(0.0)) / hsum)
                                                              : RL(0.0);
             sdh[s] = -d;
-            inq[C] -= d;                 // the limiter keeps this water in the cell
+            if (!shared) {
+                inq[C] -= d;             // the limiter keeps this water in the cell
+            }
         }
         const real give = v / (real)rn;
         for (uint s = r0; s < r0 + rn; ++s) {
             sdh[s] = give;
-            inq[s_cell[s]] += give;      // and lets the cell pass on what it gets
+            if (!shared) {
+                inq[s_cell[s]] += give;  // and lets the cell pass on what it gets
+            }
+        }
+        if (hd[15] < RL(0.0)) {
+            a9_share_ask(sdh, blk, k, p);
+        }
+    }
+    if (shared) {
+        device const real* sh = blk + p.n_culv * A9_CBLK;
+        const uint nc = (uint)(sh[0] + RL(0.5)), room = (uint)(sh[3] + RL(0.5));
+        for (uint i = 0u; i < nc; ++i) {         // the water in the cell of the first entry on it
+            const uint C = s_cell[(uint)(sh[(uint)(sh[5u + i] + RL(0.5))] + RL(0.5))];
+            sdh[room + i] = a9_max(h[C], RL(0.0)) * a;
+        }
+        a9_share(sdh, blk, dt, p);
+        for (uint k = 0u; k < p.n_culv; ++k) {           // as above: giving, then receiving
+            device const real* hd = blk + k * A9_CBLK;
+            const bool fw = sdh[(uint)(hd[13] + RL(0.5))] > RL(0.0);
+            for (uint e = 0u; e < 2u; ++e) {
+                const uint w = fw == (e == 0u) ? 9u : 11u;
+                const uint s0 = (uint)(hd[w] + RL(0.5)), n = (uint)(hd[w + 1u] + RL(0.5));
+                for (uint s = s0; s < s0 + n; ++s) {
+                    inq[s_cell[s]] += sdh[s];
+                }
+            }
         }
     }
 }
 
+// The water a shared cell has once the faces are settled (net: what they bring it this step, m3):
+// what it holds, its point sources, taken in deck order as the update takes them, and the rain, rd
+// deep. In float32 less the rounding of the sum. e0, e1: the cell's entries in the table.
+inline real a9_room(device const real* h, device const uint* s_cell, device const uint* s_kind,
+                    device const uint* s_ser, device const real* ser_ab, device const real* sh,
+                    uint e0, uint e1, real net, real rd, real tm, real dt, constant Params& p) {
+    const real a = p.dx * p.dx, held = h[s_cell[(uint)(sh[e0] + RL(0.5))]] * a;
+    real w = held + net;
+    for (uint e = e0; e < e1; e += 2u) {
+        const uint s = (uint)(sh[e] + RL(0.5));
+        if (sh[e + 1u] < RL(0.5) && s_kind[s] == A9_QVAR) {
+            w += a9_max(a9_series(ser_ab, s_ser[s], tm) * p.dx * dt, -a9_max(w, RL(0.0)));
+        }
+    }
+    w += rd * a;
+#if !defined(A9_F64)
+    w -= RL(3.0e-7) * (held + fabs(net));
+#endif
+    return w;
+}
+
 // One thread: the end of the last step (when there was one), then the start of the next.
 // mode 0: a step's first dispatch; mode 1: after the t = 0 sample (the wave speed only);
-// mode 2: after a batch's last step (its end only).
+// mode 2: after a batch's last step (its end only); mode 3: the level edges' wave speed before a batch.
 kernel void k_head(A9_ARGS) {
     if (gid.x != 0u || gid.y != 0u) {
         return;
@@ -1287,11 +1542,52 @@ kernel void k_scale(A9_ARGS) {
         } else {
             avail = h[C] * p.dx * p.dx + inq[C] + st[S_RDEPTH] * p.dx * p.dx;
         }
-        if (vout > avail) {
+        if (vout > avail && vout > RL(0.0)) {    // 0 / 0 where nothing flows out
             f = a9_max(avail, RL(0.0)) / vout;   // avail < 0 only where a culvert draws
         }
     }
     fac[C] = f;
+}
+
+// One thread, on a deck whose links share cells only: the draws on them again (a9_share), now that
+// the faces have their limiter factors and what they bring each cell is known. k_head could count
+// on the water in the cell alone, and the limiter kept that much; what more the links asked for and
+// the cell has after all is moved too. The cells that get it hold it: the limiter did not count it.
+kernel void k_draw(A9_ARGS) {
+    if (gid.x != 0u || gid.y != 0u || !a9_stepping(st, p) || p.n_culv == 0u) {
+        return;
+    }
+    device const real* blk = ser_ab + 2u * p.n_series;
+    if (!a9_shared(blk, p)) {
+        return;
+    }
+    const real dt = st[S_DT];
+    if (a9_share_was_cut(sdh, blk, p)) {
+        device const real* sh = blk + p.n_culv * A9_CBLK;
+        const uint nc = (uint)(sh[0] + RL(0.5)), room = (uint)(sh[3] + RL(0.5)), nx = p.nx;
+        for (uint i = 0u; i < nc; ++i) {
+            const uint e0 = (uint)(sh[5u + i] + RL(0.5)), e1 = (uint)(sh[6u + i] + RL(0.5));
+            const uint C = s_cell[(uint)(sh[e0] + RL(0.5))], r = C / nx, c = C % nx;
+            const uint xw = r * (nx + 1u) + c;
+            // the faces as k_update moves them: scaled by the cell the water leaves
+            real qw = qxn[xw], qe = qxn[xw + 1u], qn = qyn[C], qs = qyn[C + nx];
+            qw *= qw < RL(0.0) ? fac[C] : (c > 0u ? fac[C - 1u] : RL(1.0));
+            qe *= qe > RL(0.0) ? fac[C] : (c + 1u < nx ? fac[C + 1u] : RL(1.0));
+            qn *= qn < RL(0.0) ? fac[C] : (r > 0u ? fac[C - nx] : RL(1.0));
+            qs *= qs > RL(0.0) ? fac[C] : (r + 1u < p.ny ? fac[C + nx] : RL(1.0));
+            const bool on = a9_run(tile, r, c, p);       // else dry, its faces not computed
+            const real net = on ? -(dt * p.dx) * (((qe - qw) + qs) - qn) : RL(0.0);
+            const real rd = p.loss != 0u ? st[S_RDEPTH] * nm[nx * p.ny + C] : st[S_RDEPTH];
+            sdh[room + i] = a9_room(h, s_cell, s_kind, s_ser, ser_ab, sh, e0, e1, net, rd,
+                                    st[S_TMID], dt, p);
+        }
+        a9_share(sdh, blk, dt, p);
+    }
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        if (blk[k * A9_CBLK + 15u] < RL(0.0)) {
+            a9_share_book(sdh, blk, k, dt, p);
+        }
+    }
 }
 
 // Everything a cell does after the limiter, one thread per cell (spec: One step, items 6-9):
@@ -1391,6 +1687,17 @@ kernel void k_update(A9_ARGS) {
                     continue;
                 }
                 real held = a9_max(hc, RL(0.0));
+                if (s_kind[s] == A9_CULV && dh < -held) {
+                    // the limiter let this cell pass on what links later in the list bring it, and
+                    // the rain
+                    real more = p.loss != 0u ? st[S_RDEPTH] * nm[p.nx * p.ny + C] : st[S_RDEPTH];
+                    for (uint t = s + 1u; t < p.n_src; ++t) {
+                        if (s_cell[t] == C && s_kind[t] == A9_CULV && sdh[t] > RL(0.0)) {
+                            more += sdh[t] / a;
+                        }
+                    }
+                    held = a9_max(hc + more, RL(0.0));
+                }
                 if (dh < -held) {
                     dh = -held;              // a negative source cannot take more than the cell holds
                 }
@@ -1495,7 +1802,24 @@ inline real a9_speed(real q, real hf, constant Params& p) {
     return hf > p.h_vel ? fabs(q) / hf : RL(0.0);
 }
 
+// a9_outside over the level edges of cell (r, c)
+inline real a9_edges_outside(device const real* ser_ab, device const uint* ekind,
+                             device const uint* eser, uint r, uint c, real zc, real hc,
+                             device const real* st, constant Params& p) {
+    const uint nx = p.nx, ny = p.ny;
+    const uint pos[4] = {a9_epos_n(c, nx), a9_epos_s(c, nx), a9_epos_w(r, nx), a9_epos_e(r, nx, ny)};
+    const bool on[4] = {r == 0u, r + 1u == ny, c == 0u, c + 1u == nx};
+    real s = RL(0.0);
+    for (uint k = 0u; k < 4u; ++k) {
+        if (on[k] && ekind[pos[k]] == A9_LEVEL) {
+            s = a9_max(s, a9_outside(ser_ab, eser[pos[k]], zc, hc, st, p));
+        }
+    }
+    return s;
+}
+
 // maxima, arrival and the wave speed of the new state (spec: Outputs and maxima, Time step)
+// mode 3 (a batch that starts with a level risen at once): the wave speed at the level edges alone
 kernel void k_obs(A9_ARGS) {
     if (p.mode == 0u && st[S_DT] <= RL(0.0)) {
         return;
@@ -1506,7 +1830,9 @@ kernel void k_obs(A9_ARGS) {
         (p.mode != 0u || a9_run(tile, p.r0 + gid.y, p.c0 + gid.x, p))) {
         const uint r = p.r0 + gid.y, c = p.c0 + gid.x;
         const uint C = r * nx + c;
-        if ((ok[C] & A9_OK_VALID) != 0) {
+        if ((ok[C] & A9_OK_VALID) != 0 && p.mode == 3u) {
+            s = a9_edges_outside(ser_ab, ekind, eser, r, c, z[C], h[C], st, p);
+        } else if ((ok[C] & A9_OK_VALID) != 0) {
             real hc = h[C], zc = z[C], etac = zc + hc;
             uint xw = r * (nx + 1u) + c;
             real hw = hc, he = hc, hn = hc, hs = hc;       // edge faces: the cell's own depth
@@ -1556,6 +1882,9 @@ kernel void k_obs(A9_ARGS) {
                 if (tile[t] < stamp) {
                     tile[t] = stamp;     // every writer of this step writes the same stamp
                 }
+            }
+            if (p.mode == 0u && (r == 0u || c == 0u || r + 1u == ny || c + 1u == nx)) {
+                s = a9_max(s, a9_edges_outside(ser_ab, ekind, eser, r, c, zc, hc, st, p));
             }
         }
     }

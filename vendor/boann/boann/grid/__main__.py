@@ -15,6 +15,10 @@
           --dam-folder DIR    also use the keep-out layers found in a dam folder by name
           --buffer-m M        margin around each keep-out feature (default 25)
           --freeze FILE       raster on the DEM grid, non-zero = frozen embankment / dam crest
+                              (refused when it is offset or in another coordinate system)
+          --z-unit ft|m       the DEM's elevation unit (default: what the DEM says of it, else metres;
+                              in a foot CRS that says nothing of it, a carve must pass the limits
+                              both as feet and as metres, with a warning)
           --min-accum N       drainage cells a crossing must carry (default 20)
           --max-cut M         deepest cut allowed, m (default 6); --no-cap for none
           --all-classes       carve every depression class (the pre-3.57.0 sweep; not advised)
@@ -152,6 +156,7 @@ def condition_cli(argv):
     ap.add_argument("--dam-folder")
     ap.add_argument("--buffer-m", type=float, default=C.DEFAULT_BUFFER_M)
     ap.add_argument("--freeze")
+    ap.add_argument("--z-unit", choices=("ft", "m"))
     ap.add_argument("--min-accum", type=int, default=20)
     ap.add_argument("--max-cut", type=float, default=B.DEFAULT_MAX_CUT_M)
     ap.add_argument("--no-cap", action="store_true")
@@ -166,9 +171,11 @@ def condition_cli(argv):
         freeze_path=a.freeze, min_accum_cells=a.min_accum,
         classes=None if a.all_classes else B.DEFAULT_CLASSES,
         max_cut_m=None if a.no_cap else a.max_cut, backend=a.backend,
-        acknowledge=a.acknowledge, log=print, method=a.fill_method)
+        acknowledge=a.acknowledge, log=print, method=a.fill_method, z_unit=a.z_unit)
     print("done in {:.1f} s: {carved:,} carved, {cells_lowered:,} cells lowered, deepest cut "
-          "{max_cut_m:.2f} m, {flow_dead_ends:,} flow dead ends".format(time.time() - t0, **info))
+          "{max_cut_m:.2f} {unit}, {flow_dead_ends:,} flow dead ends".format(
+              time.time() - t0, unit="m" if info.get("dem_z_unit_stated", True) else
+              "(m or ft: the DEM does not say, see the warning)", **info))
     return 0
 
 

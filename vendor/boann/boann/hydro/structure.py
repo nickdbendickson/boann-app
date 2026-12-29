@@ -63,9 +63,19 @@ wins there). The share of each face that is structure is w = (structure length) 
 staircase length): a weir drawn at 45 degrees runs along sqrt(2) times its length of cell edges,
 and its law is scaled back to its own length; a 3 m gate on a 10 m cell face passes 3 m of flow.
 
-Engines: ACC, FV1, NIT and sub-grid FV (NIT and sub-grid FV on their coarse faces, the law summed
-over each face's sub-edges, crest = the higher of the structure's and the sub-edge's sill). FV2,
-DG2 and the quadtree solvers stop with a message on a deck with a structure file.
+The crest of a weir or road face comes from the line's z, its crest_z, or the deck's breaklinedem, as
+for a breakline; with none of them it is the model DEM's own ground. Where the breaklinedem has no
+height between two places where it has, the crest runs straight from the one to the other, but stands no
+higher above the model ground along the line than it does there: a road that comes down from a levee to
+the plain stays at grade, if the breaklinedem reaches the levee's foot, and a level levee stays level,
+if the model DEM shows it as well in the gap as beside it. A gap of one or two faces, or a line
+that ends one face past the last crest read, has the crest next to it. Where the line runs on further it is
+at the model ground. Both warn when a face is more than one face from a crest read (structure_warnings in the
+run's stats); with none read at all the run stops.
+
+Engines: ACC, FV1, FV2, DG2, NIT and sub-grid FV (NIT and sub-grid FV on their coarse faces, the law
+summed over each face's sub-edges, crest = the higher of the structure's and the sub-edge's sill).
+Only the quadtree solvers stop with a message on a deck with a structure file.
 
 Written from the textbook weir and sluice-gate equations (Henderson 1966, Open Channel Flow, ch. 6;
 Chow 1959), Villemonte (1947, Engineering News-Record 139) and FHWA HDS-5 (roadway overtopping);
@@ -175,6 +185,19 @@ class Structure:
         self.crest = num("crest_z")
         if kind == "gate":
             self.crest = num("sill", self.crest)
+        if self.crest is not None and not math.isfinite(self.crest) and (
+                kind == "pump" or (kind != "gate" and self.z is not None)
+                or (kind == "gate" and p.get("sill") is None and math.isnan(self.crest))):
+            # not used (a pump's, or one beside the line's own z), or a blank in a gate's attribute
+            # table, whose sill is then the face bed: as if it were not given
+            self.crest = None
+        if self.crest is not None and not math.isfinite(self.crest):
+            # NaN or Infinity: no face could take it, and the line was an opening at ground level
+            raise StructureError("{} {}: its {} ({}) is not a finite number; a wall meant never to "
+                                 "overtop can take 9999".format(
+                                     kind, name, "sill" if p.get("sill") is not None else "crest_z",
+                                     self.crest))
+        if kind == "gate":
             self.cc = num("cc", CC_GATE, 0.0)
             self.cs = num("cs", CS_GATE, 0.0)
             self.width = num("width", self.length, 0.0)
@@ -274,6 +297,31 @@ class _GridDEM:
     at = bl.FineDEM.at
 
 
+class _Under(_GridDEM):
+    """The model ground along the line, read at the points the crest's DEM src is read at; with `read`
+    only at those where src has a height, so that a crest and the ground under it come from the same
+    points. Linear between the cell centres: at the
+    ground of the nearest one, a road down the side of a levee stood up to half a cell of that slope
+    above or below grade."""
+
+    def __init__(self, grid, z, src, read=False):
+        _GridDEM.__init__(self, grid, z)
+        self.cell, self.src, self.dx = grid.dx, src, src.dx      # dx: across the line as src
+        self.read = read
+
+    def at(self, x, y):
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        i = np.clip((x - self.xll) / self.cell - 0.5, 0.0, self.nx - 1.0)
+        j = np.clip((self.ytop - y) / self.cell - 0.5, 0.0, self.ny - 1.0)
+        i0, j0 = np.floor(i).astype(np.int64), np.floor(j).astype(np.int64)
+        i1, j1 = np.minimum(i0 + 1, self.nx - 1), np.minimum(j0 + 1, self.ny - 1)
+        a, b, z = i - i0, j - j0, self.z
+        v = ((1.0 - b) * ((1.0 - a) * z[j0, i0] + a * z[j0, i1]) +
+             b * ((1.0 - a) * z[j1, i0] + a * z[j1, i1]))
+        v = np.where(np.isfinite(v), v, z[np.rint(j).astype(np.int64), np.rint(i).astype(np.int64)])
+        return np.where(np.isfinite(self.src.at(x, y)), v, np.nan) if self.read else v
+
+
 class Placed:
     """Face structures on a grid: faces {(axis, f): (crest or NO_SILL, row)} and the rows."""
 
@@ -283,55 +331,186 @@ class Placed:
         self.share = []           # w per row
         self.nfaces = []
         self.pumps = []           # Structure (pumps go on the culvert link)
+        self.warnings = []        # for the run's stats (structure_warnings) and run.json
 
 
-def place(structs, grid, z, fine=None, width=bl.WIDTH_DEFAULT, faces_of=None):
+def _face(edge, grid):
+    """(axis, f) of a snapped edge between two valid cells of the grid, else None."""
+    nx = grid.nx
+    if not bl._on_grid(edge, nx, grid.ny):
+        return None
+    ax, r, c = edge[:3]
+    if ax == 0:
+        L, R, f = r * nx + c - 1, r * nx + c, r * (nx + 1) + c
+    else:
+        L, R, f = (r - 1) * nx + c, r * nx + c, r * nx + c
+    return (ax, f) if grid.valid.flat[L] and grid.valid.flat[R] else None
+
+
+def _sills(edges, dx, grid, z):
+    """The lowest sill of the model ground along each edge of bl.snap on cells dx wide, a sill being the
+    higher of the two cells either side of it: what the water meets there with no crest. grid, z: the
+    deck's own DEM, its cells dx wide or a whole part of it (the coarse grid of NIT and sub-grid FV). An
+    edge with no two valid cells there (past the border, on NoData) has the ground of those before and
+    after it along the line; with no such edge at all nothing is known of the ground: -inf."""
+    n = max(int(round(dx / grid.dx)), 1)
+    g = np.where(grid.valid, np.asarray(z, float), np.nan)
+    out = np.full(len(edges), np.nan)
+    for k, (ax, r, c) in enumerate(e[:3] for e in edges):
+        a, i, j = (g, r * n, c * n) if ax == 0 else (g.T, c * n, r * n)      # j: across the edge
+        if 0 < j < a.shape[1] and i >= 0:
+            sill = np.maximum(a[i:i + n, j - 1], a[i:i + n, j])
+            if np.isfinite(sill).any():
+                out[k] = np.nanmin(sill)
+    has = np.flatnonzero(np.isfinite(out))
+    return np.interp(np.arange(len(edges)), has, out[has]) if len(has) else np.full(len(edges), -np.inf)
+
+
+# a gap of a face or two has the crest beside it, and a warning where that is this much above the one a
+# longer gap would have (m)
+NEAR_OVER = 0.3
+
+
+def _carry(lo, miss, s, edges, ground, line, under, out, dem_name):
+    """{face: crest} for the faces `miss` [(index along the line, face, whether the face before or after
+    it has a crest read)] with no crest of their own.
+
+    Between two crests read along the line it is linear along the line from one to the other, but no higher
+    above the model ground along the line (line: per edge, read as the crest is) than the crest is at the
+    two, that height linear along the line too (under: that ground at the points the crest was read at),
+    and never below the ground the water meets (ground: _sills). Left out, the gap would be an opening at ground level; the crest's elevation alone would make
+    a wall of a road that comes down from a levee to the plain and climbs the next one; and its height
+    alone, which is known only as well as the model DEM shows the levee, would put a level crest up to a
+    metre too high or too low. The ground is that along the line and not the highest on a coarse face, which
+    is the bank of a ditch the road goes down into. A gap whose faces are all next to a crest read has
+    theirs, the lower of two: the DEM of a levee on coarse cells is too rough a guide for so short a way.
+    Past the last crest read at either end nothing
+    says how the line goes on (a road leaving the levee the breaklinedem was clipped to comes down to
+    grade; that levee's height carried along it would be a wall), so it is NO_SILL, the model ground,
+    but for the face next to that read, which stands as high above its ground as the read does. Both
+    warn, and so does a short gap whose crest is over NEAR_OVER above what the ground there gives; with no
+    crest at all the run stops. A line with its own
+    heights has no such faces."""
+    x, y = edges[miss[0][0]][3:5]
+    fix = ("give z on the line's vertices or a crest_z property, or a breaklinedem that covers the "
+           "line")
+    read = np.flatnonzero(np.isfinite(lo))
+    if not len(read):
+        raise StructureError(
+            "{} {}: no crest can be read for it: the breaklinedem {} has no height within reach of "
+            "the line on the model grid (NoData, or outside it; the first face at x {:.0f}, "
+            "y {:.0f}), so water would cross it at ground level: {}".format(
+                s.kind, s.name, dem_name, x, y, fix))
+    # a crest below the ground is no lower than the ground to the water
+    high = np.maximum(lo[read] - np.where(np.isfinite(under), under, ground)[read], 0.0)
+    line = np.where(np.isfinite(line), np.maximum(line, ground), ground)
+    gaps = np.searchsorted(read, [m for m, _k, _near in miss])
+    long = {g for g, (_m, _k, near) in zip(gaps, miss) if not near}
+    got, over = {}, {}                   # face: (crest, index, near); of two copies the higher
+    for g, (m, k, near) in zip(gaps, miss):
+        v = NO_SILL
+        if near or read[0] < m < read[-1]:
+            v = float(np.interp(m, read, lo[read]))
+            if np.isfinite(line[m]):
+                v = max(float(ground[m]), min(v, float(line[m]) + float(np.interp(m, read, high))))
+        if g not in long:
+            by = min(float(lo[j]) for j in (m - 1, m + 1) if 0 <= j < len(lo) and np.isfinite(lo[j]))
+            if by > v + NEAR_OVER:
+                over[k] = (by - v, m)
+            v = by
+        if k not in got or v > got[k][0]:
+            got[k] = (v, m, near)
+    crest = {k: v[0] for k, v in got.items()}
+    if over:
+        out.warnings.append(
+            "{} {}: the breaklinedem {} has no height at {} of its faces (the first at x {:.0f}, y {:.0f}), "
+            "next to a crest read, and they have that crest, up to {:.2f} m higher than the model ground "
+            "there suggests: right for a levee or a bridge deck, a dam where a road goes down through a "
+            "stream. Check it, or {}".format(
+                s.kind, s.name, dem_name, len(over), *edges[min(m for _d, m in over.values())][3:5],
+                max(d for d, _m in over.values()), fix))
+    far = [v for v in got.values() if not v[2]]
+    if not far:
+        return crest
+    gap = [v for v in far if v[0] > NO_SILL]
+    past = [v for v in far if v[0] == NO_SILL]
+    said = []
+    if gap:
+        said.append("{} in a gap between crests read along the line (the first at x {:.0f}, y {:.0f}) "
+                    "have the crest straight from one to the other, but no higher above the model ground "
+                    "than it is there: {:.2f} to {:.2f} m, which is up to {:.2f} m above the ground along "
+                    "the line. That is right for a road at grade whose breaklinedem reaches the foot of "
+                    "the levees it leaves, or a level levee that the model DEM shows, not for a level crest "
+                    "over a low spot".format(
+                        len(gap), *edges[gap[0][1]][3:5], min(v[0] for v in gap),
+                        max(v[0] for v in gap),
+                        max([v[0] - line[v[1]] for v in gap if np.isfinite(line[v[1]])] + [0.0])))
+    if past:
+        said.append("{} past the last crest read (the first at x {:.0f}, y {:.0f}) are at the model "
+                    "ground, so water crosses them at ground level".format(
+                        len(past), *edges[past[0][1]][3:5]))
+    out.warnings.append(
+        "{} {}: the breaklinedem {} has no height at {} of its faces (NoData, or outside it): {}. "
+        "Check it, or {}".format(s.kind, s.name, dem_name, len(far), "; ".join(said), fix))
+    return crest
+
+
+def place(structs, grid, z, fine=None, width=bl.WIDTH_DEFAULT, faces_of=None, dem_name="",
+          own=None):
     """Snap weir / road / gate lines to the grid's faces. z: the model DEM (row 0 north); fine:
-    a breakline.FineDEM for crests (the model DEM when None). faces_of(axis, f) -> (L, R) cells."""
+    a breakline.FineDEM for crests (the model DEM when None), dem_name its name for the messages.
+    faces_of(axis, f) -> (L, R) cells. own: (grid, z) of the deck's own DEM when grid is a coarser one
+    (breakline._edge_lows, _sills)."""
     out = Placed()
     nx, ny, dx = grid.nx, grid.ny, grid.dx
     src = fine if fine is not None else _GridDEM(grid, z)
+    ext = bl._extent(own[0]) if own is not None else None
     for s in structs:
         if s.kind == "pump":
             out.pumps.append(s)
             continue
         edges = bl.snap(s.xy, nx, ny, dx, grid.xll, grid.ytop)
         keys = []
-        for ax, r, c, _x, _y in edges:
-            if ax == 0:
-                L, R, f = r * nx + c - 1, r * nx + c, r * (nx + 1) + c
-            else:
-                L, R, f = (r - 1) * nx + c, r * nx + c, r * nx + c
-            if grid.valid.flat[L] and grid.valid.flat[R]:
-                keys.append(((ax, f), (ax, r, c, _x, _y)))
+        for e in edges:
+            k = _face(e, grid)
+            if k is not None:
+                keys.append(k)
         if not keys:
             raise StructureError("{} {}: the line crosses no face between two valid cells".format(
                 s.kind, s.name))
         # crest per face: the gate's sill, or z / crest_z / the crest DEM as breaklines do
         crest = {}
         if s.kind == "gate":
-            for k, _e in keys:
+            for k in keys:
                 crest[k] = NO_SILL if s.crest is None else s.crest
         else:
             line = bl.Line(s.name, s.xy, s.z, s.crest)
             spacing = min(dx, src.dx) / 4.0
-            pts, zc = bl._crest_points(line, spacing, src, width)
-            em = np.asarray([(e[3], e[4]) for _k, e in keys])
-            lo = np.full(len(keys), np.inf)
-            for a in range(0, len(pts), 4096):
-                p = pts[a:a + 4096]
-                d2 = (p[:, None, 0] - em[None, :, 0]) ** 2 + (p[:, None, 1] - em[None, :, 1]) ** 2
-                near = np.argmin(d2, axis=1)
-                v = zc[a:a + 4096]
-                ok = np.isfinite(v)
-                np.minimum.at(lo, near[ok], v[ok])
-            for m, (k, _e) in enumerate(keys):
+            # every edge of the line takes its own points, off the grid and on NoData too, so the
+            # crest there stays off the last face between two valid cells
+            edges, lo = bl._edge_lows(line, grid, spacing, src, width, ext)
+            miss = []
+            for m, e in enumerate(edges):
+                k = _face(e, grid)
+                if k is None:
+                    continue
                 v = lo[m]
                 if not np.isfinite(v):
-                    nb = [lo[j] for j in (m - 1, m + 1) if 0 <= j < len(keys) and
+                    nb = [lo[j] for j in (m - 1, m + 1) if 0 <= j < len(edges) and
                           np.isfinite(lo[j])]
-                    v = min(nb) if nb else NO_SILL
+                    if not nb or np.isnan(v) and not isinstance(src, _GridDEM):
+                        miss.append((m, k, bool(nb)))
+                        continue
+                    v = min(nb)
                 crest[k] = float(v)
+            miss = [q for q in miss if q[1] not in crest]
+            if isinstance(src, _GridDEM):
+                crest.update((k, NO_SILL) for _m, k, _near in miss)      # the model's own ground
+            elif miss:
+                dem = own or (grid, z)
+                along, under = (bl._edge_lows(line, grid, spacing, _Under(*dem, src, read), width, ext)[1]
+                                for read in (False, True))
+                crest.update(_carry(lo, miss, s, edges, _sills(edges, dx, *dem), along, under, out, dem_name))
         row = len(out.rows)
         n = len(crest)
         span = s.width if s.kind == "gate" else _length_inside(s.xy, grid)
@@ -358,13 +537,19 @@ def _length_inside(xy, grid):
 def load(path, grid, z, par, wd, fine_grid=None):
     """Placed structures for the deck's structurefile (crest source: z on the vertices, a
     crest_z / sill property, the deck's breaklinedem, else the model DEM itself, or fine_grid =
-    (grid, z), the deck's own DEM, for an engine on a coarser grid)."""
+    (grid, z), the deck's own DEM, for an engine on a coarser grid). A breaklinedem a weir or road
+    takes its crest from is checked as for a breakline (breakline.check_fine_dem: one that misses
+    the grid, or reads as feet, stops). Its warnings are in the result's `warnings`."""
     from . import deckio as dio
     structs = read_structures(path)
     fine = None
+    said = []
     dem = par.get("breaklinedem")
     if dem not in (None, True):
         fine = bl.FineDEM(os.path.join(wd, str(dem)), dio._read_asc)
+        if any(s.kind in ("weir", "road") and s.z is None and s.crest is None for s in structs):
+            g, gz = fine_grid if fine_grid is not None else (grid, z)
+            said = bl.check_fine_dem(fine, g, gz, str(dem), bl.heights_checked(par))
     elif fine_grid is not None:
         fine = _GridDEM(*fine_grid)
     width = bl.WIDTH_DEFAULT
@@ -374,7 +559,9 @@ def load(path, grid, z, par, wd, fine_grid=None):
             width = float(w)
         except ValueError:
             raise StructureError("breakline_width ({!r}) is not a number".format(w))
-    return place(structs, grid, z, fine, width)
+    out = place(structs, grid, z, fine, width, dem_name=str(dem), own=fine_grid)
+    out.warnings = said + out.warnings
+    return out
 
 
 def crest_pack(crest, placed, nx, series_index, zshift=0.0):

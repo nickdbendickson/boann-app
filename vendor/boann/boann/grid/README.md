@@ -69,8 +69,27 @@ burn.py                 breakline enforcement on the conditioned DEM:
                         raise_levee()       high-ground breakline — raise a levee/road crest line to its
                                             crest elevation or a freeboard (only raises; channel_mask guards channels)
                         reconnect_crossings()  auto-sweep: carve culvert notches through road/rail fills
-__main__.py             verify / bench / fill CLI
+__main__.py             verify / bench / fill / condition CLI
 ```
+
+## Units of `condition`
+
+`python -m DamSafety_Core.boann.grid condition in.tif out.tif` applies its limits (the 6 m cut, the 25 m
+margin, the depths of the census) in metres, on a DEM in metres or feet. The DEM's elevation unit is what
+its band or its vertical coordinate system says, or `--z-unit ft|m`; the output's band names it, so
+conditioning an output again applies the same limits. If `--z-unit` contradicts the vertical coordinate
+system, the output is written without that system, with a warning. A band's unit text may hold more than
+the unit (`meters above NAVD88`); one that names another unit, or both, is refused. A vertical system whose
+unit a GeoTIFF does not keep (one in feet with no EPSG codes) is left out too, with a warning.
+
+A freeze raster must lie on the DEM's grid. One whose corners match but whose coordinate system is
+another is accepted, with a warning that gives the offset, when GDAL puts it under 2 m and under a cell
+away (NAD83 against NAD83(HARN), say), and refused otherwise.
+
+Limit: in a coordinate system in feet, elevations whose unit nothing states may be in feet or metres. A
+carve must then pass the limits both ways (a 6 m cap stops cuts over 6 ft if they are feet, and a
+crossing under 0.3 m deep as feet, 0.98 ft, is left), the depths reported are the DEM's own numbers, a
+warning asks for `--z-unit`, and the `.json` has `"dem_z_unit_stated": false`.
 
 ## Check it
 

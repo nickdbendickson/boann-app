@@ -81,6 +81,7 @@ using namespace metal;
 #define MF_S 2u
 #define MF_E 4u
 #define MF_W 8u
+#define MF_PART 16u     // some cells of a FREE side are not FREE (mf_free_x / mf_free_y)
 
 // words of the state buffer (shared with kernels_fv2.metal)
 #define S_T 0
@@ -103,6 +104,7 @@ using namespace metal;
 #define S_RAIND 17     // float: rainfall depth added in this batch (m; x valid cells x dx^2 = m3), as FV1's
 #define S_RAIN 20      // float: rainfall rate this step (m/s); FV1 keeps it in 16, DG2's S_STAGE
 #define S_TILES 18     // uint: 0 = every cell runs; 1 = the host turned the skip on (this batch's first redraw scans every cell); 2 = k_tgrow_dg2 has written ton
+#define S_LACK 23      // uint, atomic: 1: a shared cell lacks water for its links; 2: one did
 #define S_WORDS 32
 #define MF_FIX 1.0e-4f
 #define S_QOUT2 21     // uint, atomic: where it rains, what S_QOUT's coarser unit leaves over (mf_book)
@@ -176,6 +178,16 @@ struct Params {
 // normal-momentum flux folded in. tseed and ton are the dry-tile skip (one uint per tile). 30
 // buffers plus Params fill Metal's 31-slot cap.
 inline uint mf_cells(constant Params& p) { return p.nx * p.ny; }
+
+// The FREE sides as row r's W / E edge cell and column c's N / S edge cell see them. A .bci line may
+// make only part of a side FREE; then free_mask has MF_PART and ok goes on past the cells with one
+// byte per row, then one per column: the bits of the sides not FREE there (fvdeck.shut_bytes).
+inline uint mf_free_x(device const uchar* ok, uint r, constant Params& p) {
+    return (p.free_mask & MF_PART) != 0u ? p.free_mask & ~(uint)ok[mf_cells(p) + r] : p.free_mask;
+}
+inline uint mf_free_y(device const uchar* ok, uint c, constant Params& p) {
+    return (p.free_mask & MF_PART) != 0u ? p.free_mask & ~(uint)ok[mf_cells(p) + p.ny + c] : p.free_mask;
+}
 
 #define MF_ARGS_DG2 \
     device const float* z B(0), \
@@ -545,22 +557,26 @@ inline float mf_free_un(float un, float und, float sgn) {
 // Subcritical flow: the characteristic leaving the domain carries the Riemann invariant
 // u_out + 2 sqrt(g h) to the boundary, so the ghost's outward velocity is
 // u_out + 2 (sqrt(g hi) - sqrt(g hg)) [Toro 2001, boundary conditions]. Supercritical outflow
-// (u_out >= sqrt(g hi)) takes no condition from outside: the ghost copies the cell. A dry ghost,
-// or a ghost next to a dry cell, is at rest (the HLLC dry-bed solution then fills the cell).
+// (u_out >= sqrt(g hi)) takes no condition from outside, and the ghost copies the cell, as long as the
+// level is no deeper than the depth a hydraulic jump would throw that flow up to (its conjugate depth,
+// 2 hi u_out^2 = g hg (hg + hi)). Above it a bore runs in against the flow and the level rules. A dry
+// ghost, or a ghost next to a dry cell, is at rest (the HLLC dry-bed solution then fills the cell).
 // At rest with the level equal to the surface the ghost equals the cell: a lake stays at rest.
 // Boann 16.1.7: water comes in no faster than the ghost's own wave speed, its speed along the edge
 // counted in (FV1's rule, mf_ghost_level in kernels_fv.metal, which tells why and at what price).
+// Boann 17.0.1: a level above the conjugate depth (kernels_fv.metal tells why).
 inline Gh mf_ghost_level(float lev, float zi, float hi, float un, float ut, float sgn, float g) {
     Gh q;
     q.ut = ut;
     float uo = sgn * un;                      // the cell's normal velocity, + out of the domain
     float ci = sqrt(g * hi);
-    if (hi > MF_HVEL && uo >= ci) {
+    q.h = fmax(lev - zi, 0.0f);
+    if (hi > MF_HVEL && uo >= ci
+        && (q.h <= hi || 2.0f * hi * uo * uo >= g * q.h * (q.h + hi))) {
         q.h = hi;
         q.un = un;
         return q;
     }
-    q.h = fmax(lev - zi, 0.0f);
     if (q.h <= 0.0f || hi <= MF_HVEL) {
         q.un = 0.0f;
         return q;
@@ -871,6 +887,11 @@ inline void mf_culvert_clear(device float* src, device const uint* s_cell,
     }
 }
 
+// where a link that shares a cell keeps what it asks for (culvert.share_table; mf_culvert_share)
+inline uint mf_share_off(device const float* blk, constant Params& p) {
+    return (uint)(blk[p.n_culv * MF_CBLK + 1u] + 0.5f);
+}
+
 // a pump on the culvert link (Boann 13.4.0; structure.py; kernels_acc9.metal's a9_pump): eqcap < 0
 // marks it, hd[2] / hd[3] its on / off intake levels, its table (nt lifts, then nt flows) the
 // curve; state word 6 says whether it runs
@@ -899,7 +920,226 @@ inline float mf_pump(device const float* tb, uint nt, float e_in, float e_out, f
     return tb[2u * nt - 1u];
 }
 
-// the culverts' planned rates for this step (k_begin_dg2 at the predictor, after the point
+// Links that share a cell they may draw from (culvert.kernel_pack marks them: hd[15], the draw
+// cap, is negative). Each is capped on its own, so together they can ask a cell for more than it
+// has: water would be delivered that nothing gave. Only where they do, the draws on that cell are
+// all scaled by the one factor that takes just what it has, and a link so cut gives, and reports,
+// what it draws. Who shares what is worked out once (culvert.share_table): its table follows the
+// links' heads and lists the entries on each shared cell, so a step costs one look at each of
+// them. A source has a second word off words on: a patch entry's holds the draw asked for; a
+// link's state words' hold the Q asked for, whether it was cut, the volumes asked for and cut so
+// far, and room for one more. The cells have a word each after those, what they can give without
+// the links (m3/s), which the kernels write before they call mf_culvert_share, and one more to
+// keep a value in.
+#define MF_CPASS 8u       // the most passes of mf_culvert_share
+
+inline bool mf_culvert_shared(device const float* blk, constant Params& p) {
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        if (blk[k * MF_CBLK + 15u] < 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// whether the last mf_culvert_share cut a link
+inline bool mf_culvert_share_was_cut(device const float* cw, device const float* blk,
+                                     constant Params& p) {
+    const uint off = (uint)(blk[p.n_culv * MF_CBLK + 1u] + 0.5f);
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        device const float* hd = blk + k * MF_CBLK;
+        if (hd[15] < 0.0f && cw[(uint)(hd[13] + 0.5f) + off + 1u] != 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// whether the plans in cw ask shared cell i for more than it has (but for the rounding)
+inline bool mf_culvert_share_lacks(device const float* cw, device const float* sh, uint i) {
+    const uint e1 = (uint)(sh[6u + i] + 0.5f);
+    float ask = 0.0f, got = 0.0f;
+    for (uint e = (uint)(sh[5u + i] + 0.5f); e < e1; e += 2u) {
+        if (sh[e + 1u] > 0.5f) {                       // not a point source
+            const float v = cw[(uint)(sh[e] + 0.5f)];
+            ask -= v < 0.0f ? v : 0.0f;
+            got += v > 0.0f ? v : 0.0f;
+        }
+    }
+    return ask * 0.999999f > fmax(cw[(uint)(sh[3] + 0.5f) + i] + got, 0.0f);
+}
+
+inline bool mf_culvert_share_short(device const float* cw, device const float* sh) {
+    const uint nc = (uint)(sh[0] + 0.5f);
+    for (uint i = 0u; i < nc; ++i) {
+        if (mf_culvert_share_lacks(cw, sh, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Holds the marked links' draws to what the shared cells have. unit: 1, a link's draw over its Q.
+// What a cell gets from other links counts as its own once they are sure to deliver it: the draws
+// are built up from none, each pass counting what the pass before it moved, so no cell gives
+// water it has not, whichever pass is the last.
+inline void mf_culvert_share(device float* cw, device const float* blk, float unit,
+                             constant Params& p) {
+    device const float* sh = blk + p.n_culv * MF_CBLK;
+    const uint nc = (uint)(sh[0] + 0.5f), off = (uint)(sh[1] + 0.5f), room = (uint)(sh[3] + 0.5f);
+    for (uint k = 0u; k < p.n_culv; ++k) {       // the plans as asked for, if they were cut
+        device const float* hd = blk + k * MF_CBLK;
+        const uint s_st = (uint)(hd[13] + 0.5f);
+        if (hd[15] >= 0.0f || cw[s_st + off + 1u] == 0.0f) {
+            continue;
+        }
+        for (uint w = 9u; w < 12u; w += 2u) {
+            const uint s0 = (uint)(hd[w] + 0.5f), n = (uint)(hd[w + 1u] + 0.5f);
+            for (uint s = s0; s < s0 + n; ++s) {
+                cw[s] = cw[s + off];
+            }
+        }
+        cw[s_st] = cw[s_st + off];
+        cw[s_st + off + 1u] = 0.0f;
+    }
+    if (!mf_culvert_share_short(cw, sh)) {
+        return;
+    }
+    bool more = true;
+    for (uint pass = 0u; pass <= MF_CPASS && more; ++pass) {
+        for (uint k = 0u; k < p.n_culv && pass != 0u; ++k) {
+            if (blk[k * MF_CBLK + 15u] < 0.0f) {
+                cw[(uint)(blk[k * MF_CBLK + 13u] + 0.5f) + off + 1u] = 0.0f;
+            }
+        }
+        // the cells: pass 0 leaves them out, so that nothing is delivered yet
+        for (uint i = 0u; i < nc && pass != 0u; ++i) {
+            const uint e0 = (uint)(sh[5u + i] + 0.5f), e1 = (uint)(sh[6u + i] + 0.5f);
+            float ask = 0.0f, got = 0.0f, f = 1.0f;
+            for (uint turn = 0u; turn < 2u; ++turn) {      // adds up, then sets
+                for (uint e = e0; e < e1; e += 2u) {
+                    const uint s = (uint)(sh[e] + 0.5f), l = (uint)(sh[e + 1u] + 0.5f);
+                    if (l == 0u) {
+                        continue;                          // a point source
+                    }
+                    device const float* hd = blk + (l - 1u) * MF_CBLK;
+                    const uint s_st = (uint)(hd[13] + 0.5f);
+                    const float q = hd[15] < 0.0f ? cw[s_st + off] : 0.0f;
+                    if (q == 0.0f || (s < (uint)(hd[11] + 0.5f)) != (q > 0.0f)) {
+                        got += turn == 0u ? cw[s] : 0.0f;
+                    } else if (turn == 0u) {
+                        ask -= cw[s + off];
+                    } else if (f < 1.0f) {
+                        cw[s] = cw[s + off] * f;
+                        cw[s_st + off + 1u] = 1.0f;
+                    } else {
+                        cw[s] = cw[s + off];
+                    }
+                }
+                if (turn == 0u) {
+                    const float has = fmax(cw[room + i] + got, 0.0f);
+                    f = ask > has ? has / ask : 1.0f;
+                }
+            }
+        }
+        // the links: what each one draws in all is what it delivers
+        more = pass == 0u;
+        for (uint k = 0u; k < p.n_culv; ++k) {
+            device const float* hd = blk + k * MF_CBLK;
+            const uint s_st = (uint)(hd[13] + 0.5f);
+            if (hd[15] >= 0.0f || cw[s_st + off] == 0.0f) {
+                continue;
+            }
+            const bool fw = cw[s_st + off] > 0.0f;
+            const uint g0 = (uint)(hd[fw ? 9 : 11] + 0.5f), gn = (uint)(hd[fw ? 10 : 12] + 0.5f);
+            const uint r0 = (uint)(hd[fw ? 11 : 9] + 0.5f), rn = (uint)(hd[fw ? 12 : 10] + 0.5f);
+            float give = pass == 0u ? 0.0f : cw[r0 + off];
+            cw[s_st] = cw[s_st + off];
+            if (cw[s_st + off + 1u] != 0.0f) {
+                float v = 0.0f;
+                for (uint s = g0; s < g0 + gn; ++s) {
+                    v -= cw[s];
+                }
+                cw[s_st] = (fw ? v : 0.0f - v) / unit;
+                give = v / (float)rn;
+            }
+            more = more || give > cw[r0];
+            for (uint s = r0; s < r0 + rn; ++s) {
+                cw[s] = give;
+            }
+        }
+    }
+}
+
+// what marked link k moved this step of dt, and what it asked for, once it is settled
+inline void mf_culvert_share_book(device float* cw, device const float* blk, uint k, float dt,
+                                  constant Params& p) {
+    const uint off = (uint)(blk[p.n_culv * MF_CBLK + 1u] + 0.5f);
+    const uint s_st = (uint)(blk[k * MF_CBLK + 13u] + 0.5f);
+    const float q = fabs(cw[s_st]), ask = fabs(cw[s_st + off]);
+    cw[s_st + 3u] = fmax(cw[s_st + 3u], q);
+    if (ask > 0.0f) {
+        cw[s_st + off + 2u] += ask * dt;
+        cw[s_st + off + 3u] += (ask - q) * dt;
+    }
+}
+
+// how many cells links share (0: none do), for the CPU drivers
+inline uint mf_share_cells(device const uint* s_cell, device const float* ser_q,
+                           constant Params& p) {
+    if (p.n_culv == 0u) {
+        return 0u;
+    }
+    device const float* blk = ser_q + s_cell[mf_cbase(p) - 1u];
+    return mf_culvert_shared(blk, p) ? (uint)(blk[p.n_culv * MF_CBLK] + 0.5f) : 0u;
+}
+
+// for a kernel that books its links before the faces are known: what a shared cell gets from its
+// point sources is kept, before the links' plans are added to it (cells that have any come first)
+inline void mf_culvert_share_keep(device const float* src, device float* cw,
+                                  device const uint* s_cell, device const float* blk,
+                                  constant Params& p) {
+    device const float* sh = blk + p.n_culv * MF_CBLK;
+    const uint np = (uint)(sh[4] + 0.5f), kept = (uint)(sh[3] + 0.5f) + (uint)(sh[0] + 0.5f);
+    for (uint i = 0u; i < np; ++i) {
+        cw[kept + i] = src[s_cell[(uint)(sh[(uint)(sh[5u + i] + 0.5f)] + 0.5f)]];
+    }
+}
+
+// settles the draws (mf_culvert_share) that src already holds, and puts src right
+inline void mf_culvert_settle(device float* src, device float* cw, device const uint* s_cell,
+                              device const float* blk, constant Params& p) {
+    device const float* sh = blk + p.n_culv * MF_CBLK;
+    const uint nc = (uint)(sh[0] + 0.5f), off = (uint)(sh[1] + 0.5f), room = (uint)(sh[3] + 0.5f);
+    for (uint turn = 0u; turn < 2u; ++turn) {              // what the links deliver: out, then in
+        for (uint k = 0u; k < p.n_culv; ++k) {
+            device const float* hd = blk + k * MF_CBLK;
+            if (hd[15] >= 0.0f) {
+                continue;
+            }
+            const uint w = cw[(uint)(hd[13] + 0.5f) + off] > 0.0f ? 11u : 9u;
+            const uint r0 = (uint)(hd[w] + 0.5f), rn = (uint)(hd[w + 1u] + 0.5f);
+            for (uint s = r0; s < r0 + rn; ++s) {
+                src[s_cell[s]] += turn == 0u ? -cw[s] : cw[s];
+            }
+        }
+        if (turn == 0u) {
+            mf_culvert_share(cw, blk, 1.0f, p);
+        }
+    }
+    for (uint i = 0u; i < nc; ++i) {                       // the shared cells: summed again
+        const uint e0 = (uint)(sh[5u + i] + 0.5f), e1 = (uint)(sh[6u + i] + 0.5f);
+        float r = cw[room + nc + i];
+        for (uint e = e0; e < e1; e += 2u) {
+            if (sh[e + 1u] > 0.5f) {                       // the point sources are in r already
+                r += cw[(uint)(sh[e] + 0.5f)];
+            }
+        }
+        src[s_cell[(uint)(sh[e0] + 0.5f)]] = r;
+    }
+}
+
+// the culverts' planned rates for this step (k_culv_plan_dg2 at the predictor, after the point
 // sources), FV1's rules on the element averages: HDS-5 table, equalisation cap m, relaxation over
 // tau, at most kcap of the giving patch's water, blockage (10.12.0), pumps (Boann 14.9.0: FV1's
 // mf_pump, byte for byte, on the patches' element-average levels; planned and held like a
@@ -913,6 +1153,11 @@ inline float mf_culverts_dg2(device const float* z, device const float* Uh, devi
     device float* cw = src + ct - cb;          // cw[s]: the float of culvert entry s
     float a = p.dx * p.dx;
     float net = 0.0f;
+    uint off = 0u;                     // where what the links ask for is kept, if any share a cell
+    if (mf_culvert_shared(blk, p)) {   // booked as asked for; mf_culvert_settle holds them
+        mf_culvert_share_keep(src, cw, s_cell, blk, p);
+        off = mf_share_off(blk, p);
+    }
     for (uint k = 0u; k < p.n_culv; ++k) {
         device const float* hd = blk + k * MF_CBLK;
         uint nh = (uint)(hd[5] + 0.5f), nt = (uint)(hd[6] + 0.5f);
@@ -949,20 +1194,22 @@ inline float mf_culverts_dg2(device const float* z, device const float* Uh, devi
         }
         float tau = hd[14];
         if (tau > 0.0f) {
-            float qp = cw[s_st];
+            float qp = hd[15] < 0.0f ? cw[s_st + mf_share_off(blk, p)] : cw[s_st];
             q = qp + (q - qp) * fmin(1.0f, dt / tau);
             if (fabs(q) > qeq) {
                 q = q > 0.0f ? qeq : -qeq;
             }
         }
         float dsrc = q > 0.0f ? d_in : d_out;
-        if (fabs(q) * dt > hd[15] * dsrc * a) {
-            q = (q > 0.0f ? 1.0f : -1.0f) * hd[15] * dsrc * a / dt;
+        if (fabs(q) * dt > fabs(hd[15]) * dsrc * a) {
+            q = (q > 0.0f ? 1.0f : -1.0f) * fabs(hd[15]) * dsrc * a / dt;
         }
         cw[s_st] = q;
         cw[s_st + 1u] = e_in;
         cw[s_st + 2u] = e_out;
-        cw[s_st + 3u] = fmax(cw[s_st + 3u], fabs(q));
+        if (hd[15] >= 0.0f) {
+            cw[s_st + 3u] = fmax(cw[s_st + 3u], fabs(q));
+        }
         cw[s_st + 4u] = fmax(cw[s_st + 4u], e_in);
         cw[s_st + 5u] = fmax(cw[s_st + 5u], e_out);
         float aq = fabs(q);
@@ -972,14 +1219,20 @@ inline float mf_culverts_dg2(device const float* z, device const float* Uh, devi
             uint c = s_cell[s];
             float r = (aq > 0.0f && dsrc > 0.0f) ? aq * (fmax(Uh[3u * c], 0.0f) / dsrc) : 0.0f;
             cw[s] = -r;
+            cw[s + off] = -r;
             src[c] -= r;
             net -= r;
         }
         float give = aq / (float)rn;
         for (uint s = r0; s < r0 + rn; ++s) {
             cw[s] = give;
+            cw[s + off] = give;
             src[s_cell[s]] += give;
             net += give;
+        }
+        if (off != 0u) {
+            cw[s_st + off] = q;
+            cw[s_st + off + 1u] = 0.0f;
         }
     }
     return net;
@@ -1394,10 +1647,6 @@ kernel void k_begin_dg2(MF_ARGS_DG2) {
         sf[S_DT] = dt;
         sf[S_QIN] = qin;
         sf[S_VIN] += qin * dt;
-        if (p.n_culv != 0u) {
-            // planned once, from U^n, and held through both stages (see mf_culverts_dg2)
-            sf[S_VIN] += mf_culverts_dg2(z, Uh, src, s_cell, ser_q, dt, p) * dt;
-        }
         // rainfall (Boann 14.8.0, FV1's rule): one rate (m/s) over the whole grid, sampled at the
         // step start and held through both stages, like the point sources; booked once a step
         if (p.rain != 0u) {
@@ -1416,6 +1665,19 @@ kernel void k_begin_dg2(MF_ARGS_DG2) {
         st[S_QBIN] = 0u;
         st[S_QBIN2] = 0u;
     }
+}
+
+// One thread, once a step after the predictor's k_begin_dg2: the culverts and pumps are planned from
+// U^n and held through both stages (see mf_culverts_dg2). In a kernel of its own, as FV1's and FV2's
+// are: with this in k_begin_dg2 an OpenCL driver (PoCL 7.2) ran that kernel's sums twice, on decks
+// with no culvert too, and rain and inflows were booked double.
+kernel void k_culv_plan_dg2(MF_ARGS_DG2) {
+    device float* sf = (device float*)st;
+    float dt = sf[S_DT];
+    if (gid.x != 0u || gid.y != 0u || p.n_culv == 0u || dt <= 0.0f) {
+        return;
+    }
+    sf[S_VIN] += mf_culverts_dg2(z, Uh, src, s_cell, ser_q, dt, p) * dt;
 }
 
 // every cell of the window: at the predictor (stage 0) save U^n (all three modal coefficients of
@@ -1648,6 +1910,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
 
     if (xon) {                        // x-face at (row r, face column c), 0..nx
         uint f = r * (nx + 1u) + c;
+        uint fm = mf_free_x(ok, r, p);       // this row's FREE sides
         uint xfn = mf_fs_x(p);
         mf_fs_zero(fs, 0u, xfn, f);
         F3 fl;
@@ -1701,7 +1964,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                     fs[2u * xfn + f] = sc.bL; fs[3u * xfn + f] = sc.bR;
                 } else {
                     // face depths from the surface reconstruction of the two modal edge depths
-                    DS q = mf_dg2_srm_x(z, Uh, Uhu, Uhv, ok, l, c - 1u, nx, p.free_mask, g);
+                    DS q = mf_dg2_srm_x(z, Uh, Uhu, Uhv, ok, l, c - 1u, nx, fm, g);
                     mf_fs(fs, 0u, xfn, f, q, g);
                     hLs = q.s.sL;
                     hRs = q.s.sR;
@@ -1743,7 +2006,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                 float lev = p.n_wl != 0u ? src[mf_cells(p) + (west ? r : ny + r)] : MF_WL_NONE;
                 float hi = Uh[3u * ii];
                 uint jn = nx > 1u ? (west ? ii + 1u : ii - 1u) : ii;   // one step inward
-                bool fr = (p.free_mask & (west ? MF_W : MF_E)) != 0u;
+                bool fr = (fm & (west ? MF_W : MF_E)) != 0u;
                 if (fr && !(lev > MF_WL_CUT) && hi > MF_HVEL) {
                     float fac = west ? -MF_SQ3 : MF_SQ3;
                     float se = mf_sx(Uh, ii, hi);
@@ -1774,6 +2037,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
 
     if (yon) {                        // y-face at (face row r, col c), 0..ny. Normal = y (south +).
         uint f = r * nx + c;
+        uint fm = mf_free_y(ok, c, p);       // this column's FREE sides
         uint yb = 4u * mf_fs_x(p), yfn = mf_fs_y(p);
         mf_fs_zero(fs, yb, yfn, f);
         F3 fl;
@@ -1823,7 +2087,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                     fs[yb + f] = sc.bL;          fs[yb + yfn + f] = sc.bR;
                     fs[yb + 2u * yfn + f] = sc.bL; fs[yb + 3u * yfn + f] = sc.bR;
                 } else {
-                    DS q = mf_dg2_srm_y(z, Uh, Uhu, Uhv, ok, u, r - 1u, nx, ny, p.free_mask, g);
+                    DS q = mf_dg2_srm_y(z, Uh, Uhu, Uhv, ok, u, r - 1u, nx, ny, fm, g);
                     mf_fs(fs, yb, yfn, f, q, g);
                     hUs = q.s.sL;
                     hDs = q.s.sR;
@@ -1863,7 +2127,7 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
                 float lev = p.n_wl != 0u ? src[mf_cells(p) + 2u * ny + (north ? c : nx + c)] : MF_WL_NONE;
                 float hi = Uh[3u * ii];
                 uint jn = ny > 1u ? (north ? ii + nx : ii - nx) : ii;   // one step inward
-                bool fr = (p.free_mask & (north ? MF_N : MF_S)) != 0u;
+                bool fr = (fm & (north ? MF_N : MF_S)) != 0u;
                 if (fr && !(lev > MF_WL_CUT) && hi > MF_HVEL) {
                     float fac = north ? -MF_SQ3 : MF_SQ3;
                     float se = mf_sy(Uh, ii, hi);
@@ -1899,6 +2163,90 @@ kernel void k_faces_dg2(MF_ARGS_DG2) {
         if (simd_is_first() && tin != 0.0f) {
             mf_book(st, S_QBIN, S_QBIN2, tin * p.dx, p.rain != 0u);
         }
+    }
+}
+
+// One thread per shared cell (of links, or of one that may take more than half of it), after the
+// faces: what the cell has for its links once its faces have taken and brought theirs (its second
+// words, as m3/s). At the predictor that is what leaves none below empty, which the depth clip
+// would fill with water, and at the corrector what leaves the whole step none below empty. Marks
+// in S_LACK that they ask for more.
+kernel void k_culv_room_dg2(MF_ARGS_DG2) {
+    if (p.n_culv == 0u || gid.y != 0u) {
+        return;
+    }
+    device float* sf = (device float*)st;
+    const float dt = sf[S_DT];
+    device const float* blk = ser_q + s_cell[mf_cbase(p) - 1u];
+    if (dt <= 0.0f || !mf_culvert_shared(blk, p)) {
+        return;
+    }
+    device float* cw = src + mf_ctail(p) - mf_cbase(p);
+    device const float* sh = blk + p.n_culv * MF_CBLK;
+    const uint i = gid.x, nc = (uint)(sh[0] + 0.5f), room = (uint)(sh[3] + 0.5f);
+    if (i >= nc) {
+        return;
+    }
+    const uint C = s_cell[(uint)(sh[(uint)(sh[5u + i] + 0.5f)] + 0.5f)];
+    const uint r = C / p.nx, c = C % p.nx, fx = r * (p.nx + 1u) + c;
+    const bool on = r >= p.r0 && r < p.r0 + p.wr && c >= p.c0 && c < p.c0 + p.wc &&
+                    mf_on(st, ton, c - p.c0, r - p.r0, p);
+    float w = st[S_STAGE] == 0u ? fmax(Uh[3u * C], 0.0f) : Uh0[3u * C] + Uh[3u * C];
+    float net = 0.0f, by = w;
+    if (on) {                              // else dry, and its faces were not computed
+        net = -(dt / p.dx) * ((fxh[fx + 1u] - fxh[fx]) + (fyh[C + p.nx] - fyh[C]));
+        by += dt / p.dx * (fabs(fxh[fx + 1u]) + fabs(fxh[fx]) +
+                          fabs(fyh[C + p.nx]) + fabs(fyh[C]));
+    }
+    if (p.rain != 0u) {
+        net += p.rain == 2u ? sf[S_RAIN] * dt * n2[mf_cells(p) + C] : sf[S_RAIN] * dt;
+    }
+    // less the rounding of the sum
+    cw[room + i] = ((w + net) - 3.0e-7f * by) * (p.dx * p.dx) / dt + cw[room + nc + i];
+    if (mf_culvert_share_lacks(cw, sh, i)) {
+        atomic_fetch_max_explicit((device atomic_uint*)(st + S_LACK), 1u, memory_order_relaxed);
+    }
+}
+
+// One thread, after those: where a cell lacks water for what is asked of it, settles the draws.
+kernel void k_culv_draw_dg2(MF_ARGS_DG2) {
+    if (gid.x != 0u || gid.y != 0u || st[S_LACK] == 0u) {
+        return;
+    }
+    device const float* blk = ser_q + s_cell[mf_cbase(p) - 1u];
+    device float* cw = src + mf_ctail(p) - mf_cbase(p);
+    mf_culvert_settle(src, cw, s_cell, blk, p);
+    // the step moves half of what each stage does: that is the link's flow. S_LACK 2: the
+    // predictor's was cut, so what it moved is kept, and the corrector starts from what was asked
+    const uint off = mf_share_off(blk, p);
+    for (uint k = 0u; k < p.n_culv; ++k) {
+        if (blk[k * MF_CBLK + 15u] < 0.0f) {
+            const uint s_st = (uint)(blk[k * MF_CBLK + 13u] + 0.5f);
+            if (st[S_STAGE] == 0u) {
+                cw[s_st + off + 4u] = cw[s_st];
+            } else {
+                const float q0 = cw[s_st + off + (st[S_LACK] == 2u ? 4u : 0u)];
+                cw[s_st] = 0.5f * (q0 + cw[s_st]);
+            }
+        }
+    }
+    st[S_LACK] = st[S_STAGE] == 0u ? 2u : 0u;
+}
+
+// One thread per link, once its draw is settled: its peak, what it asked for and what it was cut.
+kernel void k_culv_book_dg2(MF_ARGS_DG2) {
+    if (gid.x >= p.n_culv || gid.y != 0u) {
+        return;
+    }
+    device float* sf = (device float*)st;
+    const float dt = sf[S_DT];
+    device const float* blk = ser_q + s_cell[mf_cbase(p) - 1u];
+    if (dt <= 0.0f || !mf_culvert_shared(blk, p)) {
+        return;
+    }
+    device float* cw = src + mf_ctail(p) - mf_cbase(p);
+    if (blk[gid.x * MF_CBLK + 15u] < 0.0f) {
+        mf_culvert_share_book(cw, blk, gid.x, dt, p);
     }
 }
 
@@ -2175,7 +2523,10 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
 // left out). Boann runs it on DG2 only, after each SSP-RK2 step, on the element averages (the
 // mixing between elements; the modal slopes are left to the Galerkin update): a second-order
 // central viscous flux at each face between two wet cells, h nu_t taken as the two cells' mean.
-// A face next to a dry cell, NoData or the domain edge passes no viscous flux (free slip). The
+// A face next to a dry cell, NoData or the domain edge passes no viscous flux (free slip). One that
+// a crest or a gate closes in part passes the share of it that is open (mf_visc_open), and none when
+// it stands between two waters (a crest above both levels, a closed gate): the gradients and lm then
+// go from the open face's to the ones beside a dry cell as the share goes from 1 to 0. The
 // face's h nu_t is held at or below dx^2 / (8 dt) times the shallower side's depth, so the
 // explicit update of each cell's velocity is a convex blend of its neighbours' (no new extremes,
 // stable at the DG2 step). Momentum is conserved (each face's flux leaves one cell and enters the
@@ -2188,6 +2539,40 @@ kernel void k_cont_dg2(MF_ARGS_DG2) {
 
 inline bool mf_visc_wet(device const float* Uh, device const uchar* ok, uint i) {
     return ok[i] != 0 && Uh[3u * i] > MF_VISC_H;
+}
+
+// The share of the depth at face (f, axis) that is open between its two wet cells, a west / north and
+// b east / south: 1 where nothing stands above the beds; over a breakline, weir, road or sill crest
+// the higher level's depth on it, through a gate no more than its opening at tm, over the shallower
+// cell's depth. 0 under a crest at or above both levels and at a shut gate (a wall, whatever the
+// levels; mf_structure).
+inline float mf_visc_open(device const float* z, device const float* Uh, device const uchar* ok,
+                          device const float* ser_q, device const uint* ser_off,
+                          device const float* ser_t, uint a, uint b, uint f, uint axis, float tm,
+                          constant Params& p) {
+    uint zo = mf_zfind(ser_q, ok[a], f, axis, p);
+    if (zo == 0xFFFFFFFFu) {
+        return 1.0f;
+    }
+    float ha = Uh[3u * a], hb = Uh[3u * b];
+    float eta = fmax(z[a] + ha, z[b] + hb), bed = fmax(z[a], z[b]), zc = ser_q[zo + 2u];
+    if (eta <= zc) {
+        return 0.0f;
+    }
+    float hs = fmin(ha, hb);
+    float open = zc > bed ? eta - zc : hs;
+    if (ser_q[zo + 3u] > 0.5f) {
+        device const float* w = ser_q + (p.zbase + p.n_zface * MF_ZBLK
+                                         + ((uint)(ser_q[zo + 3u] + 0.5f) - 1u) * MF_SBLK);
+        if (w[0] > 1.5f) {
+            float ga = mf_series_ro((uint)(w[5] + 0.5f), tm, ser_off, ser_t, ser_q);
+            if (!(ga > 0.0f)) {
+                return 0.0f;
+            }
+            open = fmin(open, ga);
+        }
+    }
+    return open < hs ? open / hs : 1.0f;
 }
 
 kernel void k_viscn_dg2(MF_ARGS_DG2) {
@@ -2210,16 +2595,31 @@ kernel void k_viscn_dg2(MF_ARGS_DG2) {
         bool we = he && mf_visc_wet(Uh, ok, i + 1u);
         bool wn = hn && mf_visc_wet(Uh, ok, i - nx);
         bool ws = hs && mf_visc_wet(Uh, ok, i + nx);
+        // how much of a neighbour each side has: 1 wet, 0 dry or NoData
+        float aw = ww ? 1.0f : 0.0f, ae = we ? 1.0f : 0.0f;
+        float an = wn ? 1.0f : 0.0f, as = ws ? 1.0f : 0.0f;
+        if (p.n_zface != 0u) {
+            // less over a crest or through a gate, none behind a shut one
+            float tm = p.t0 + sf[S_T];
+            uint fw = r * (nx + 1u) + c;
+            if (ww) { aw = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, i - 1u, i, fw, 0u, tm, p); }
+            if (we) { ae = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, i, i + 1u, fw + 1u, 0u, tm, p); }
+            if (wn) { an = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, i - nx, i, i, 1u, tm, p); }
+            if (ws) { as = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, i, i + nx, i + nx, 1u, tm, p); }
+        }
         float lm = h;
-        if ((hw && !ww) || (he && !we) || (hn && !wn) || (hs && !ws)) {
-            lm = fmin(lm, 0.5f * p.dx);          // a dry or NoData cell next door
+        float sm = fmin(fmin(hw ? aw : 1.0f, he ? ae : 1.0f), fmin(hn ? an : 1.0f, hs ? as : 1.0f));
+        if (sm < 1.0f) {
+            float lw = fmin(h, 0.5f * p.dx);     // a dry or NoData cell, or a shut face, next door
+            lm = lw + sm * (h - lw);
         }
         float ustar = sqrt(p.g * n2[i] * (u * u + v * v)) / pow(h, 1.0f / 6.0f);
         float nu3 = p.visc3d * lm * ustar;
         float nu2 = 0.0f;
         if (p.visc2d > 0.0f) {
             // velocity gradients from the neighbours' element averages: central where both are
-            // wet, one-sided where one is, 0 where neither is
+            // wet, one-sided where one is, 0 where neither is, and between those by the open
+            // shares of the two faces
             float uW = ww ? Uhu[3u * (i - 1u)] / Uh[3u * (i - 1u)] : u;
             float vW = ww ? Uhv[3u * (i - 1u)] / Uh[3u * (i - 1u)] : v;
             float uE = we ? Uhu[3u * (i + 1u)] / Uh[3u * (i + 1u)] : u;
@@ -2228,12 +2628,16 @@ kernel void k_viscn_dg2(MF_ARGS_DG2) {
             float vN = wn ? Uhv[3u * (i - nx)] / Uh[3u * (i - nx)] : v;
             float uS = ws ? Uhu[3u * (i + nx)] / Uh[3u * (i + nx)] : u;
             float vS = ws ? Uhv[3u * (i + nx)] / Uh[3u * (i + nx)] : v;
-            float sx = float((ww ? 1 : 0) + (we ? 1 : 0)) * p.dx;
-            float sy = float((wn ? 1 : 0) + (ws ? 1 : 0)) * p.dx;
-            float dudx = sx > 0.0f ? (uE - uW) / sx : 0.0f;
-            float dvdx = sx > 0.0f ? (vE - vW) / sx : 0.0f;
-            float dudy = sy > 0.0f ? (uS - uN) / sy : 0.0f;  // rows run south; a sign common to
-            float dvdy = sy > 0.0f ? (vS - vN) / sy : 0.0f;  // y and v leaves |S| unchanged
+            if (aw < 1.0f) { uW = u + aw * (uW - u); vW = v + aw * (vW - v); }
+            if (ae < 1.0f) { uE = u + ae * (uE - u); vE = v + ae * (vE - v); }
+            if (an < 1.0f) { uN = u + an * (uN - u); vN = v + an * (vN - v); }
+            if (as < 1.0f) { uS = u + as * (uS - u); vS = v + as * (vS - v); }
+            float sx = (aw + ae) * p.dx, sy = (an + as) * p.dx;
+            float mx = fmax(aw, ae), my = fmax(an, as);
+            float dudx = sx > 0.0f ? mx * ((uE - uW) / sx) : 0.0f;
+            float dvdx = sx > 0.0f ? mx * ((vE - vW) / sx) : 0.0f;
+            float dudy = sy > 0.0f ? my * ((uS - uN) / sy) : 0.0f;  // rows run south; a sign common to
+            float dvdy = sy > 0.0f ? my * ((vS - vN) / sy) : 0.0f;  // y and v leaves |S| unchanged
             float sh = dudy + dvdx;
             float smag = sqrt(dudx * dudx + dvdy * dvdy + 0.5f * sh * sh);
             nu2 = p.visc2d * lm * lm * smag;
@@ -2269,8 +2673,13 @@ kernel void k_viscf_dg2(MF_ARGS_DG2) {
             && mf_on(st, ton, gid.x, gid.y, p)) {
             uint l = r * nx + c - 1u;
             uint rr = l + 1u;
-            if (mf_visc_wet(Uh, ok, l) && mf_visc_wet(Uh, ok, rr)) {
-                float k = mf_visc_face(Uh, fs, l, rr, dt, dx) / dx;
+            bool wet = mf_visc_wet(Uh, ok, l) && mf_visc_wet(Uh, ok, rr);
+            float open = wet ? 1.0f : 0.0f;
+            if (wet && p.n_zface != 0u) {
+                open = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, l, rr, f, 0u, p.t0 + sf[S_T], p);
+            }
+            if (open > 0.0f) {
+                float k = open * (mf_visc_face(Uh, fs, l, rr, dt, dx) / dx);
                 fu = -k * (Uhu[3u * rr] / Uh[3u * rr] - Uhu[3u * l] / Uh[3u * l]);
                 fv = -k * (Uhv[3u * rr] / Uh[3u * rr] - Uhv[3u * l] / Uh[3u * l]);
             }
@@ -2285,8 +2694,13 @@ kernel void k_viscf_dg2(MF_ARGS_DG2) {
             && mf_on(st, ton, gid.x, gid.y, p)) {
             uint u = (r - 1u) * nx + c;
             uint d = u + nx;
-            if (mf_visc_wet(Uh, ok, u) && mf_visc_wet(Uh, ok, d)) {
-                float k = mf_visc_face(Uh, fs, u, d, dt, dx) / dx;
+            bool wet = mf_visc_wet(Uh, ok, u) && mf_visc_wet(Uh, ok, d);
+            float open = wet ? 1.0f : 0.0f;
+            if (wet && p.n_zface != 0u) {
+                open = mf_visc_open(z, Uh, ok, ser_q, ser_off, ser_t, u, d, f, 1u, p.t0 + sf[S_T], p);
+            }
+            if (open > 0.0f) {
+                float k = open * (mf_visc_face(Uh, fs, u, d, dt, dx) / dx);
                 fu = -k * (Uhu[3u * d] / Uh[3u * d] - Uhu[3u * u] / Uh[3u * u]);
                 fv = -k * (Uhv[3u * d] / Uh[3u * d] - Uhv[3u * u] / Uh[3u * u]);
             }

@@ -5,8 +5,9 @@ their .bdy series) come from bc9, the boundary loader written from the Boann 9 s
 the deck (DEM, Manning n, start depth, rain, gauges) comes from deckio. TerrainBreach lowers the
 Runner's breach notch into the bed between batches.
 
-Edge cells: a .bci edge line covers the valid edge cells whose centre lies in its range (bc9). A
-side with any FREE cell is a FREE side for these solvers, whose kernels take FREE per side.
+Edge cells: a .bci edge line covers the valid edge cells whose centre lies in its range (bc9). The
+kernels take FREE per side (Params.free_mask); a side that is FREE on only some of its cells names
+the others, walls and cells at a level, in shut_cells.
 Water-level (HFIX / HVAR) edge faces go to the kernels as edge positions (W: row, E: ny + row,
 N: 2 ny + column, S: 2 ny + nx + column) with one level series each, relative to the bed
 reference; every other position holds WL_NONE."""
@@ -38,6 +39,7 @@ UNRUN = 2.0e-3             # s: time this short before a batch's end is taken as
 EVENT_MIN = 0.003          # s: the shortest interval between events (Deck._event_interval)
 WL_NONE = -1.0e30          # kernels' MF_WL_NONE: an edge position with no water level
 _FREE_BITS = {"N": 1, "S": 2, "E": 4, "W": 8}
+FREE_PART = 16             # kernels' MF_PART: some cells of a FREE side are not (shut_bytes)
 MF_FIX, MF_FIXR, MF_FIXN = 1.0e-4, 1.0e-3, 16384.0      # the kernels' units of edge flow (mf_book), m3/s
 S_QOUT, S_QOUT2 = 14, 21
 S_WORDS = 32                # 32-bit state words (backends.S_WORDS)
@@ -168,8 +170,8 @@ class Deck:
         if not (0.0 < self.cfl <= 1.0 and 0.0 < self.theta <= 1.0):
             raise EngineError("cfl and theta must be in (0, 1] (cfl {}, theta {})".format(
                 self.cfl, self.theta))
-        self.fric2d = "1dfriction" not in par
-        self.dg2_limiter = "nolimitslopes" not in par
+        self.fric2d = not bl.word_on(par, "1dfriction")
+        self.dg2_limiter = not bl.word_on(par, "nolimitslopes")
         # DG2 p-adaptivity (off by default): the bare word 'padaptive' runs full DG2 (p1) only at
         # wave fronts and active inflows / structures and first order (p0) on the calm interior,
         # riding on the dry-tile skip. 'padapt_deta' (m) and 'padapt_fr' are the front thresholds:
@@ -178,8 +180,8 @@ class Deck:
         # 'padaptive_all' forces every wet cell p1 (uniform DG2 under the p-adaptive machinery):
         # a reference that must match ordinary DG2 bit for bit, and a way to keep the dry-tile skip
         # semantics while running full order everywhere.
-        self.dg2_padapt_all = "padaptive_all" in par
-        self.dg2_padapt = self.dg2_padapt_all or "padaptive" in par
+        self.dg2_padapt_all = bl.word_on(par, "padaptive_all")
+        self.dg2_padapt = self.dg2_padapt_all or bl.word_on(par, "padaptive")
         self.padapt_deta = num("padapt_deta", 0.005)
         self.padapt_fr = num("padapt_fr", 0.25)
         if self.padapt_deta <= 0.0 or self.padapt_fr <= 0.0:
@@ -424,6 +426,36 @@ def wl_pos(side, r, c, ny, nx):
     return {"W": r, "E": ny + r, "N": 2 * ny + c, "S": 2 * ny + nx + c}[side]
 
 
+def shut_cells(d):
+    """{side: bool per edge position} of the sides that are FREE on some cells only: True on a valid
+    edge cell that is not FREE, a wall or at a level (HFIX / HVAR; mf_edge_face takes its level from
+    src, and with the FREE bit too FV2 blew up on a side of both). A side FREE all along is not in
+    it."""
+    b = getattr(d, "bounds", None)
+    out = {}
+    if b is not None:
+        for s in sorted(d.free):
+            shut = b.grid.edge_valid(s) & (b.edge_kind[s] != bc9.FREE)
+            if shut.any():
+                out[s] = shut
+    return out
+
+
+def shut_bytes(d):
+    """shut_cells for the uniform kernels (mf_free_x / mf_free_y): one byte per row, the W / E bits
+    of free_mask that do not hold there, then one per column, the N / S bits."""
+    out = np.zeros(d.ny + d.nx, np.uint8)
+    for s, shut in shut_cells(d).items():
+        (out[:d.ny] if s in ("W", "E") else out[d.ny:])[shut] |= np.uint8(_FREE_BITS[s])
+    return out
+
+
+def free_mask(d):
+    """Params.free_mask of the uniform kernels: the FREE sides' bits, and FREE_PART where some of
+    their cells are not FREE."""
+    return sum(_FREE_BITS[s] for s in d.free) + (FREE_PART if shut_cells(d) else 0)
+
+
 def _wl_keys(d):
     """One kernel series per HFIX level value and per HVAR series, in face order."""
     keys = []
@@ -493,7 +525,8 @@ def outflow_rounding(deck, t, real=np.float32):
         return 0.0
     v = deck.valid
     sides = {"N": v[0], "S": v[-1], "W": v[:, 0], "E": v[:, -1]}
-    return 0.5 * MF_FIX * t * (sum(int(sides[e].sum()) for e in deck.free) + len(wl_faces(deck)))
+    shut = sum(int(m.sum()) for m in shut_cells(deck).values())
+    return 0.5 * MF_FIX * t * (sum(int(sides[e].sum()) for e in deck.free) - shut + len(wl_faces(deck)))
 
 
 def refuse_rain(deck, engine):
@@ -560,7 +593,7 @@ def _asks_padaptive(deck):
         return True
     par = deck if isinstance(deck, dict) else getattr(deck, "par", None)
     if isinstance(par, dict):
-        return ("padaptive" in par) or ("padaptive_all" in par)
+        return bl.word_on(par, "padaptive") or bl.word_on(par, "padaptive_all")
     return False
 
 
@@ -627,13 +660,14 @@ class TerrainBreach:
             raise EngineError("the breach file's formation_s is negative")
         if self.update_s <= 0:
             raise EngineError("the breach file's update_s must be positive")
-        if self.invert_final > self.invert_start:
+        # an instant breach (formation_s 0) goes straight to invert_final_m, as in bc9.load_breach
+        if self.formation_s > 0 and self.invert_final > self.invert_start:
             raise EngineError("the breach file's invert_final_m is above invert_start_m")
         if self.bottom_w < 0:
             raise EngineError("the breach file's bottom_width_final_m is negative")
         ny, nx = deck.ny, deck.nx
         rows, cols, along = [], [], []
-        seen = set()
+        seen = {}
         for i, item in enumerate(cells):
             if not isinstance(item, (list, tuple)) or len(item) != 3:
                 raise EngineError("breach cell {} is not [row, col, along_m]".format(i))
@@ -647,8 +681,11 @@ class TerrainBreach:
                 raise EngineError("breach cell {} ({}, {}) is outside the grid or NoData".format(
                     i, r, c))
             if (r, c) in seen:
-                raise EngineError("breach cell ({}, {}) is listed twice".format(r, c))
-            seen.add((r, c))
+                if seen[(r, c)] == a:                    # the same entry again changes nothing
+                    continue
+                raise EngineError("breach cell ({}, {}) is listed twice, with along_m {:g} and {:g}: "
+                                  "keep the entry with its right one".format(r, c, seen[(r, c)], a))
+            seen[(r, c)] = a
             rows.append(r)
             cols.append(c)
             along.append(abs(a))
@@ -661,6 +698,7 @@ class TerrainBreach:
         self.z0 = np.asarray(deck.z, np.float64).ravel()[self.idx].copy()
         self.zcur = self.z0.copy()
         self.grid_z = np.asarray(deck.z, np.float64)
+        self.valid = np.asarray(deck.valid, bool)
         self.dx = float(deck.dx)
         self.pool_idx = pool
         self.times = self._times()
@@ -760,18 +798,24 @@ class TerrainBreach:
             zt = invert + np.maximum(0.0, self.along - half) / self.slope
         return np.maximum(self.invert_final, zt)
 
+    def final_notch(self):
+        """candidate() at the end of the formation."""
+        return self.candidate(self.start_s + max(self.formation_s, 0.0))
+
     def lowest_final(self):
         """Lowest bed on the footprint at the end of formation, for the reference level."""
-        end = self.start_s + max(self.formation_s, 0.0)
-        return float(np.minimum(self.z0, self.candidate(end)).min())
+        return float(np.minimum(self.z0, self.final_notch()).min())
 
     def apply(self, eng):
         """Lower the bed to the notch at next_u. Depth is left alone, so volume is unchanged."""
         # close the period on the current bed: its peak water level is hmax-so-far + its bed
         h = np.asarray(eng.a["hmax"][self.idx], dtype=np.float64)
         self.wse_peak = np.where(h > 0, np.maximum(self.wse_peak, h + self.zcur), self.wse_peak)
-        self.zcur = np.minimum(self.zcur, self.candidate(self.next_u))
+        notch = self.candidate(self.next_u)
+        self.zcur = np.minimum(self.zcur, notch)
         eng.a["z"][self.idx] = self.zcur - eng.zref
+        if getattr(eng, "notch_faces", None) is not None:
+            eng.cut_crests(notch)       # the breaklines on the notch's edges fall with it
         self.updates += 1
         self.last_t = self.next_u
         self._k += 1
@@ -856,6 +900,7 @@ class TerrainBreach:
             self._pool_f = None
 
     def final_bed(self):
+        """The bed with the notch as cut so far (m, datum): the last one once the run is over."""
         bed = self.grid_z.copy()
         flat = bed.ravel()
         flat[self.idx] = self.zcur

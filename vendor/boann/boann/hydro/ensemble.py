@@ -32,20 +32,28 @@ Boann 13.4.0, breach ensembles (a case with a reservoirfile, reservoir.py):
 * every ensemble also writes ensemble_hazard_ge_H<k>.tif (k = 3..6): the share of members whose
   ARR 2019 hazard class (hazard.py, from each member's peak depth, speed and depth x speed)
   reaches Hk, and ensemble_hazard_max.tif, the highest class of any member.
+
+No member runs until every member can (check_members): a drawn value outside the range Boann takes,
+a curve number of 103 from cn=lognormal:90,0.06 say, stops the ensemble at once, naming the members,
+the key, the value and the range. Nothing is clipped to its range. The members run in order, so a later
+one may start from an earlier one's result: that file is read when its turn comes.
 """
 import csv
+import importlib
 import itertools
 import json
 import math
 import os
 import re
+import tempfile
+import time
+import warnings
 
 import numpy as np
 
-from . import deckwords, outputs, roughness
-from . import precision as pr
+from . import deckio, deckwords, outputs, precision as pr, restart, roughness
 from .hazard import arr_classes
-from .deckio import read_par, read_bdy, _read_asc, _write_asc
+from .deckio import NODATA, deck_text, read_par, read_bdy, _read_asc, _write_asc
 
 RES_KEYS = {"res_width": ("breach", "width"), "res_hours": ("breach", "hours"),
             "res_bottom": ("breach", "bottom"), "res_side_slope": ("breach", "side_slope"),
@@ -288,6 +296,225 @@ def check_keys(asked, members, say=lambda m: None):
     return bad
 
 
+# keys whose sign or finiteness no solver looks at: 0 or more
+NOT_NEGATIVE = ("nscale", "qscale", "fpfric", "inittm_depth", "sim_time")
+# values a solver runs as another, and which solvers do: a cfl above 0.7, a part of a whole number
+HELD = {"cfl": ("acc", "accq", "nit"), "subgrid": ("nit",), "nitconvtable": ("nit",),
+        "qt_tile": ("accq", "fvq"), "qt_maxlevel": ("accq", "fvq")}
+
+
+def _outside(member, leave=()):
+    """[(key, why)] of the member's values that no solver refuses though none can mean them."""
+    out = []
+    for k, v in member.items():
+        if k == "name" or k in leave or k in FILE_KEYS:
+            continue
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            if k in NOT_NEGATIVE:
+                out.append((k, "{} {!r} is not a number".format(k, v)))
+            continue
+        if math.isnan(x):
+            out.append((k, "{} {} is not a number".format(k, v)))
+        elif k in NOT_NEGATIVE and not 0.0 <= x < math.inf:
+            out.append((k, "{} {} is outside the valid range, 0 or more".format(k, v)))
+    return out
+
+
+def _held(members, solver, leave=()):
+    """What to say of values a solver does not run as they stand."""
+    out = []
+    for k in (k for k, by in HELD.items() if solver in by):
+        got = []
+        for m in members:
+            try:
+                x = float(m[k]) if k in m and k not in leave else 0.0
+            except ValueError:                  # check_members stops on it
+                continue
+            if x > 0.7 if k == "cfl" else x % 1.0 > 0.0:
+                got.append("{} {}".format(m["name"], m[k]))
+        if got:
+            out.append("solver {} runs {}: {}{}".format(
+                solver, "a cfl above 0.7 as 0.7" if k == "cfl" else
+                "{} as the whole number below it".format(k), ", ".join(got[:8]),
+                " and {} more".format(len(got) - 8) if len(got) > 8 else ""))
+    return out
+
+
+def _would_run(path, member, solver, precision=None):
+    """Read a member's deck and its files as its run will, up to the first step, and raise what the
+    run would stop with. The solver's own reader judges, so a value it has no use for stops nothing
+    and one it lays on a grid (the ga_ks of a ga_ksfile's no-data cells) is judged where it counts."""
+    from . import cli, fvdeck, reservoir
+    par, wd = read_par(path), os.path.dirname(path)
+    why = deckwords.refusal(par)
+    if why:
+        raise EnsembleError(why)
+    pr.wanted(precision, par)
+    deckio.enforce_si({k: v for k, v in par.items() if k != "reservoirfile"}, wd)
+    if par.get("reservoirfile"):
+        res = reservoir.load(_abs(wd, par["reservoirfile"]))
+        low, held = float(res.storage.z[0]), float(res.storage.v[0])
+        if "res_start_level" in member and res.start_level < low and held > 0.0:
+            raise EnsembleError("start_level {:g} is outside the valid range, {:g} or more: the reservoir's "
+                                "storage table starts there, with {:g} m3".format(res.start_level, low, held))
+    rst = par.get("restartfile")
+    if rst not in (None, True, ""):
+        if solver in deckwords.NO_RESTART:
+            raise EnsembleError("restartfile works with acc, fv, fv2, dg2 and nit, not {}".format(solver))
+        if not os.path.isfile(_abs(wd, rst)):
+            raise EnsembleError("restartfile: no restart file {}".format(_abs(wd, rst)))
+    module = cli.solver_module(solver)
+    deck = getattr(module, "Deck", None) or importlib.import_module(
+        ".engine_acc9", __package__).Deck       # accq reads the ACC deck
+    d = deck(path)
+    if solver != "dg2":
+        roughness.refuse_visc(par, solver)
+        fvdeck.refuse_padaptive(d, solver)
+    if solver == "subfv":
+        for refuse in (fvdeck.refuse_rain, fvdeck.refuse_breach, fvdeck.refuse_levels):
+            refuse(d, "sub-grid FV")
+    if solver == "nit" and d.culvert_path:          # its Model reads them, and places them on its own grid
+        from . import culvert
+        culvert.Settings.from_par(par)
+        culvert.read_culverts(d.culvert_path)
+    if solver in ("accq", "fvq"):
+        from . import qtbuild
+        module.refuse(d)
+        qtbuild.options(d)
+
+
+def _plain(text, path):
+    """What a run of the deck at path stops with, less its paths: a file the deck names goes by its deck
+    word, so two members' words for one fault are the same, and a key is not found in a folder's name."""
+    try:
+        par = read_par(path)
+    except ValueError:
+        par = {}
+    text, wd = text.replace("\\\\", "\\"), os.path.dirname(path)     # an OSError doubles them
+    for k in FILE_KEYS:
+        if par.get(k) not in (None, True, ""):
+            p = _abs(wd, par[k])
+            text = re.sub(r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])".format(re.escape(os.path.basename(p))),
+                          lambda _m: "<{}>".format(k), text.replace(p, "<{}>".format(k)))
+    return text.replace(wd, "<folder>")
+
+
+def _case_stop(case, base, solver, precision):
+    """(message, _plain of it) of what stops the case with nothing replaced; None: it runs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = write_member(case, {"name": "case"}, tmp, base=base)
+        try:
+            _would_run(path, {}, solver, precision)
+        except (RuntimeError, ValueError, OSError) as e:
+            return str(e), _plain(str(e), path)
+
+
+def _from_earlier(path, out_dir, earlier):
+    """{deck word: name} of the member's deck at path whose file lies in the results folder of a member
+    that runs before it (names in earlier): there is no such file yet, or it is an older run's."""
+    top, wd, out = os.path.normcase(os.path.realpath(out_dir)), os.path.dirname(path), {}
+    for k, v in read_par(path).items():
+        if k in FILE_KEYS and v is not True:
+            p = os.path.normcase(os.path.realpath(_abs(wd, v)))
+            if p.startswith(top + os.sep):
+                part = p[len(top) + 1:].split(os.sep)
+                if len(part) > 2 and part[0] in earlier and part[1] == "results":
+                    out[k] = part[0]
+    return out
+
+
+def _resumes(path, other, name, solver):
+    """Stop when the member's deck at path cannot go on from the restart file of the member `name`, whose
+    deck is at other: restart.py would refuse it, after that member has run."""
+    if solver in deckwords.NO_RESTART:
+        raise EnsembleError("restartfile works with acc, fv, fv2, dg2 and nit, not {}".format(solver))
+    if restart._case_sha(path, FILE_KEYS) != restart._case_sha(other, FILE_KEYS):
+        raise EnsembleError("restartfile is that of member {}, which is another case, and a restart file only "
+                            "goes on with the case that wrote it: start from that member's result with "
+                            "startfile instead".format(name))
+
+
+def _needs(text, word):
+    """Whether a message speaks of the input of the deck word `word`: bdyfile of "the .bdy file"."""
+    return re.search(r"(?<![a-z_]){}(?:file)?(?![a-z_])".format(re.escape(re.sub("file$", "", word))),
+                     text.lower()) is not None
+
+
+def check_members(members, cases, solver, leave=(), case=None, base=None, precision=None,
+                  say=lambda m: None):
+    """Stop before the first run when a member cannot run (its deck in cases; None before the decks are
+    written, for what no solver would refuse). A solver stops on such a value too, but only when that
+    member's turn comes: a curve number of 103 drawn for the last of 20 members threw 19 runs away.
+    A start or restart file that an earlier member is still to write is left out of the check."""
+    bad, judged, told, earlier, decks = [], 0, time.monotonic(), set(), {}
+    for i, m in enumerate(members):
+        if cases is None:
+            found = _outside(m, leave)
+            if found:
+                bad.append((m, [k for k, _w in found], "; ".join(w for _k, w in found), None))
+            continue
+        if time.monotonic() - told > 30.0:
+            told = time.monotonic()
+            say("  {} of {} members' decks checked".format(i, len(members)))
+        path = cases[i]
+        later = _from_earlier(path, os.path.dirname(os.path.dirname(path)), earlier)
+        earlier.add(os.path.normcase(m["name"]))
+        decks[os.path.normcase(m["name"])] = path
+        if set(later) - {"startfile", "restartfile"}:
+            continue                                        # nothing to judge the rest by
+        judged += 1
+        try:
+            with warnings.catch_warnings(), tempfile.TemporaryDirectory() as tmp:
+                warnings.simplefilter("ignore")             # the run gives them
+                if later:
+                    with open(path, "rb") as f:
+                        keep = [ln for ln in f if ln.split()[0].lower().decode() not in later]
+                    path = os.path.join(tmp, "member.par")
+                    with open(path, "wb") as f:
+                        f.writelines(keep)
+                _would_run(path, m, solver, precision)
+                if "restartfile" in later:
+                    _resumes(cases[i], decks[later["restartfile"]], later["restartfile"], solver)
+        except (RuntimeError, ValueError, OSError) as e:
+            plain = _plain(str(e), cases[i])
+            bad.append((m, [k for k in m if k != "name" and k not in leave and re.search(
+                r"(?<![A-Za-z0-9_]){}(?![A-Za-z0-9_])".format(
+                    re.escape(RES_KEYS[k][1] if k in RES_KEYS else k)), plain)], str(e), plain))
+    if not bad:
+        return
+    if cases is not None and len(bad) == judged:
+        # no member can run: is it what they change, or the case?
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            own = _case_stop(case, base, solver, precision)
+        par = read_par(case)
+
+        def theirs(m, named):
+            """Whether the fault may lie in a file of the member's own: one the message names, or one it
+            speaks of that the case leaves to its members."""
+            return any(k in FILE_KEYS and (k in named or k not in par and _needs(own[1], k)) for k in m)
+        same = [b for b in bad if own and b[3] == own[1] and not theirs(b[0], b[1])]    # the case's fault
+        if same and (len(same) == len(bad) or not all(b[1] for b in same)):
+            raise EnsembleError("the case itself cannot run: {}. No member has been run".format(
+                own[0].rstrip(". ")))
+    bad = [(m, named or [k for k in m if k != "name" and k not in leave], w) for m, named, w, _p in bad]
+
+    def has(m, keys):
+        return "{} ({})".format(m["name"], ", ".join("{} {}".format(k, m[k]) for k in keys[:6])) \
+            if keys else m["name"]
+    m, keys, why = bad[0]
+    raise EnsembleError(
+        "member {} cannot run: {}. {}No member has been run. Give {} only "
+        "values a run takes: a --dist that keeps to the range (tri:min,mode,max or uniform:min,max; "
+        "lognormal has no upper bound), or other --vary or --members values".format(
+            has(m, keys), why.rstrip(". "), "" if len(bad) == 1 else "{} of {} members cannot run: {}{}. ".format(
+                len(bad), len(members), ", ".join(has(b, k) for b, k, _w in bad[:8]),
+                " and {} more".format(len(bad) - 8) if len(bad) > 8 else ""),
+            " and ".join(keys[:6]) if keys else "the case"))
+
+
 def write_member(case, member, folder, leave=(), base=None):
     """The member's case file in folder: the case's lines with keys replaced, input paths made
     absolute, nscale / qscale applied to copies of the inputs. `leave` are the member's columns
@@ -307,20 +534,19 @@ def write_member(case, member, folder, leave=(), base=None):
             return v
         p = _own_file(member, k, v, folder, base) if k in over else _abs(deck, v)
         return v if k == "crs" and not os.path.isfile(p) else p
-    with open(case, encoding="utf-8-sig") as f:
-        for line in f:
-            body = line.split("#", 1)[0].strip()
-            if not body:
-                continue
-            p = body.split(None, 1)
-            k = p[0].lower()
-            v = p[1].strip() if len(p) > 1 else None
-            if k in ("dirroot", "resroot", "restartfile"):
-                continue
-            if k in over:
-                v = over[k]
-                seen.add(k)
-            lines.append([p[0], found(k, v)])
+    for line in deck_text(case).splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        p = body.split(None, 1)
+        k = p[0].lower()
+        v = p[1].strip() if len(p) > 1 else None
+        if k in ("dirroot", "resroot", "restartfile"):
+            continue
+        if k in over:
+            v = over[k]
+            seen.add(k)
+        lines.append([p[0], found(k, v)])
     for k, v in over.items():
         if k not in seen:
             lines.append([k, found(k, v)])
@@ -342,7 +568,10 @@ def write_member(case, member, folder, leave=(), base=None):
             elif ln[0].lower() == "manningfile":
                 g, xll, yll, dx, nd = _read_asc(ln[1])
                 out = os.path.join(folder, "member.n.asc")
-                _write_asc(out, np.where(g == nd, nd, g * ns), xll, yll, dx, fmt="%.6f")
+                # the copy declares NODATA (-9999), so its no-data cells must hold that: the source's
+                # own mark, 0 or 9999 say, would be read as an n
+                hole = ~np.isfinite(g) | np.isclose(g, nd, rtol=1e-5, atol=0.0)
+                _write_asc(out, np.where(hole, NODATA, g * ns), xll, yll, dx, fmt="%.6f")
                 ln[1] = out
             elif ln[0].lower() == "ndepth":
                 ln[1] = "{!r} {!r} {!r} {!r}".format(*scaled(roughness._four(ln[1], "ndepth"), "ndepth"))
@@ -360,12 +589,19 @@ def write_member(case, member, folder, leave=(), base=None):
         bdy = now.get("bdyfile")
         if not bci or not bdy:
             raise EnsembleError("qscale needs a bcifile with QVAR points and a bdyfile")
-        qvar = set()
-        with open(_abs(folder, bci), encoding="utf-8") as f:
+        qvar, first = set(), ""
+        with open(_abs(folder, bci), encoding="utf-8-sig") as f:       # -sig: NIT drops the mark too
             for line in f:
                 p = line.split()
                 if len(p) >= 5 and p[0].upper() == "P" and p[3].upper() == "QVAR":
                     qvar.add(p[4])
+                elif not first and not line.lstrip().startswith("#") and re.search("QVAR|QFIX", line, re.I):
+                    first = ". Its first inflow line reads '{}'".format(line.strip())
+        if not qvar:
+            raise EnsembleError("member {}: qscale {:g} scales nothing: {} has no point inflow "
+                                "('P <x> <y> QVAR <series>'){}. Correct the file's inflow lines, or leave "
+                                "qscale out if it has none".format(
+                                    member.get("name"), qs, _abs(folder, bci), first))
         series = read_bdy(_abs(folder, bdy))
         out = os.path.join(folder, "member.bdy")
         with open(out, "w", encoding="utf-8") as f:
@@ -502,6 +738,11 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
         for w in deckwords.unread(given, cli.solver_key(solver)):  # members run quiet
             warned.append(w)
             say("warning: " + w)
+        for w in _held(members, cli.solver_key(solver), leave):
+            warned.append(w)
+            say("warning: " + w)
+    ours = cli.solver_key(solver) != "external"         # a plugin's words are its own to judge
+    check_members(members, None, None, leave if ours else {k for m in members for k in m if k not in PSEUDO})
     depths = tuple(depths) if depths else (0.001, 0.3, 0.6)
     par = read_par(case)
     crs = outputs.case_crs(par, os.path.dirname(case))
@@ -516,7 +757,12 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
     valid = None
     dropped, said = [], []
     # all before the first run: a value that stops one stops the ensemble now, not hours later
+    if ours:
+        say("checking the decks of {} member(s) before the first run".format(len(members)))
     cases = [write_member(case, m, os.path.join(out_dir, m["name"]), leave, base) for m in members]
+    if ours:
+        with deckio.grids_kept():
+            check_members(members, cases, cli.solver_key(solver), leave, case, base, precision, say)
     for k, m in enumerate(members):
         folder = os.path.join(out_dir, m["name"])
         p = cases[k]
@@ -531,8 +777,11 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
         try:
             mx, xll, yll, dx = outputs.read_grid(os.path.join(folder, "results", "run.max"))
             ar = outputs.read_grid(os.path.join(folder, "results", "run.inittm"))[0]
-        except (OSError, ValueError) as e:
-            reason = "the member wrote no readable peak-depth grid ({})".format(e)
+        except (OSError, ValueError, KeyError) as e:
+            # (KeyError, 16.2.1: an empty grid file, or one with no header, has no nrows to read;
+            # it stopped the whole ensemble with a traceback after every member had run)
+            reason = "the member wrote no readable peak-depth grid ({})".format(
+                "no {} in its header".format(e) if isinstance(e, KeyError) else e)
             ext = st.get("external_unverified")
             if ext:
                 reason += "; " + ("; ".join(str(x) for x in ext)
@@ -550,6 +799,14 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
         elif grid[0] != mx.shape:
             raise EnsembleError("member {} wrote a {} grid, the first a {}".format(
                 m["name"], mx.shape, grid[0]))
+        elif (max(abs(xll - grid[1]), abs(yll - grid[2])) > 1e-6 * grid[3]
+              or abs(dx - grid[3]) > 1e-9 * grid[3]):
+            # 16.2.1: grids of one shape at another place, or of another cell size, were
+            # combined cell by cell as if they lined up
+            raise EnsembleError(
+                "member {} wrote a grid at ({:.10g}, {:.10g}) with {:.10g} m cells, the first at "
+                "({:.10g}, {:.10g}) with {:.10g} m cells: their cells do not line up".format(
+                    m["name"], xll, yll, dx, grid[1], grid[2], grid[3]))
         held_m = outputs.water_budget_m3(st)
         me = st.get("mass_error_m3")
         ext = st.get("external_unverified")
@@ -576,8 +833,12 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
             dropped.append(m["name"])
             say("  member {} dropped from the ensemble: {}".format(m["name"], reason))
             continue
+        # the maps cover the cells every member has data for (16.2.1: the first member's cells,
+        # so with unlike DEMs a later member's no-data counted as dry, or its flood was cut)
         if valid is None:
-            valid = np.isfinite(mx)
+            valid = any_valid = np.isfinite(mx)
+        else:
+            valid, any_valid = valid & np.isfinite(mx), any_valid | np.isfinite(mx)
         peaks.append(pk)
         vp = os.path.join(folder, "results", "run.maxVc")
         if os.path.isfile(vp):
@@ -588,6 +849,11 @@ def run(case, vary=(), members_csv=None, solver=None, backend=None, out_dir=None
     for w in _in_common(said):
         warned.append(w)
         say("warning: " + w)
+    if peaks and int(np.count_nonzero(any_valid & ~valid)):
+        warned.append("the members do not have data on the same cells (their DEMs differ): the "
+                      "maps leave out the {} cells that some member has no data for".format(
+                          int(np.count_nonzero(any_valid & ~valid))))
+        say("warning: " + warned[-1])
     if not peaks:
         raise EnsembleError("every member diverged (non-finite or large mass error); no maps "
                             "written. Narrow the parameter ranges or check the case")

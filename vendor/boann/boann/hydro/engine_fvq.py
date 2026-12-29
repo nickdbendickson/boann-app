@@ -61,7 +61,8 @@ from . import qtmesh
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing on a quadtree (HLLC finite volume, block quadtree)"
-VERSION = "0.9.1"   # 0.9.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
+VERSION = "0.10.1"   # 0.10.1 (Boann 17.0.1): the culverts are planned in a kernel of their own (k_culv_plan_fvq): in k_begin_fvq they made PoCL 7.2 book rain and inflows double on processors with AVX-512; no other result moves.
+# was: VERSION = "0.10.0"   # 0.10.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has, a breach cuts the breaklines on its notch and opens on GPUs with memory of their own; 0.9.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
 # was: VERSION = "0.9.0"    # 0.9.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add), so rain on deep water is all kept; without rain nothing moves.
 # was: VERSION = "0.8.1"     # 0.8.1 (Boann 14.14.1): reports runon_subgrid (see engine_accq 1.4.1) and initial_volume_m3, so post_run never has to infer the starting volume from the first .mass row; no computed result moves. 0.8.0 (Boann 14.14.0): run-on infiltration (ponded water soaks in) per fine cell. 0.7.0 (Boann 14.0.0): the uniform FV1's FREE edge (results move at FREE edges). 0.6.0 (Boann 13.9.0): bridges. 0.5.0 (Boann 13.8.0): rainfall losses. 0.4.0 (Boann 13.7.0): dry-tile skip. 0.3.0 (Boann 13.6.0): in-terrain breach. 0.2.0 (Boann 12.4.0): culvert links. 0.1.0 (Boann 12.1.0): first quadtree FV1 (CPU, Metal, OpenCL)
 G = bl.G
@@ -109,6 +110,31 @@ def breach_cells(d):
     if br is None:
         return []
     return [(int(r), int(c)) for r, c in zip(br.rows, br.cols)]
+
+
+class _Named:
+    """one of the engine's grids, looked up by its name at every read and write. On a GPU with
+    its own memory the lookup is what reads the grid back and marks it to go up before the next
+    batch (opencl_backend.HostArrays); an array kept from before the run would be neither."""
+
+    def __init__(self, arrays, name):
+        self.arrays, self.name = arrays, name
+
+    def __getitem__(self, idx):
+        return self.arrays[self.name][idx]
+
+    def __setitem__(self, idx, v):
+        self.arrays[self.name][idx] = v
+
+
+def shut_change_cells(d):
+    """(row, col) on both sides of every change between open and wall along a side that is FREE in
+    part (fvdeck.shut_cells): kept fine, so each coarse edge face is one or the other"""
+    out = []
+    for side, shut in mfe.shut_cells(d).items():
+        for k in np.flatnonzero(shut[1:] != shut[:-1]):
+            out += [d.grid.edge_cell(side, int(k)), d.grid.edge_cell(side, int(k) + 1)]
+    return out
 
 
 class _FineIndex:
@@ -161,15 +187,18 @@ class _BreachView:
     """what fvdeck.TerrainBreach reads and writes on the uniform FV1 engine (a["z"], a["hmax"],
     zref, h2()), on the quadtree's leaves. The breach cells are fine leaves, so their bed and
     peak depth are the cell's own; the pool's water is that of the leaves mostly under the pool
-    mask (_PoolDepth)."""
+    mask (_PoolDepth). It lives as long as the run, so it holds the grids' names, not the grids
+    (_Named)."""
 
     def __init__(self, eng, breach):
+        self.notch_faces, self.cut_crests = eng.notch_faces, eng.cut_crests
         own = np.where(eng.mesh.own >= 0, eng.mesh.own, 0).ravel()
         self.zref = eng.zref
-        self.a = {"z": _FineIndex(eng.a["z"], own), "hmax": _FineIndex(eng.a["hmax"], own)}
-        self._pool = (_PoolDepth(eng.a["h"], eng.mesh, breach.pool_idx)
+        self.a = {k: _FineIndex(_Named(eng.a, k), own) for k in ("z", "hmax")}
+        h = _Named(eng.a, "h")
+        self._pool = (_PoolDepth(h, eng.mesh, breach.pool_idx)
                       if breach.pool_idx is not None else None)
-        self._h = _FineIndex(eng.a["h"], own)
+        self._h = _FineIndex(h, own)
 
     def breach_depth(self, idx):
         """depth on the breach cells (fine leaves: each its own leaf's), for a level trigger"""
@@ -182,10 +211,35 @@ class _BreachView:
 QT_PAST = 0xFFFFFFFE     # kernels_fvq.metal: fnb past the grid's edge
 
 
-def _fnb_past(m):
+def _shut_leaves(m, shut):
+    """{side: bool per leaf} of the leaves on a side that is FREE in part whose edge is a wall. The
+    leaves on both sides of a change are fine, so a leaf's first edge cell speaks for all of it."""
+    out = {}
+    for side, mask in shut.items():
+        at = {"N": m.r0 == 0, "S": m.r0 + m.size == m.ny,
+              "W": m.c0 == 0, "E": m.c0 + m.size == m.nx}[side]
+        first = m.c0 if side in ("N", "S") else m.r0
+        out[side] = at & mask[np.where(at, first, 0)]
+    return out
+
+
+def _wall_kinds(m, walls):
+    """The mesh's face kinds with the wall cells of a side that is FREE in part (walls:
+    _shut_leaves) as faces against NoData: the same reflective wall."""
+    kind = m.kind.copy()
+    for side, leaf in walls.items():
+        edge, wall, k = ((qtmesh.K_EDGE_L, qtmesh.K_WALL_L, 0) if side in ("E", "S") else
+                         (qtmesh.K_EDGE_R, qtmesh.K_WALL_R, 1))
+        f = np.flatnonzero((m.kind == edge) & (m.axis == (0 if side in ("E", "W") else 1)))
+        kind[f[leaf[m.fcell[f, k]]]] = wall
+    return kind
+
+
+def _fnb_past(m, walls):
     """The mesh's fnb with QT_PAST where an interior face's cell behind L / ahead of R would lie
     past the grid's edge (both sides one size), so the kernel gives the edge cell its inward bed
-    slope next to a FREE edge, as the uniform FV1 does (Boann 14.0.0)."""
+    slope next to a FREE edge, as the uniform FV1 does (Boann 14.0.0). Not past a wall cell of a
+    side that is FREE in part (walls: _shut_leaves)."""
     fnb = m.fnb.copy()
     inn = np.flatnonzero(m.kind == qtmesh.K_IN)
     L, R, ax = m.fcell[inn, 0], m.fcell[inn, 1], m.axis[inn]
@@ -193,6 +247,12 @@ def _fnb_past(m):
     back = one & (fnb[inn, 0] == qtmesh.NONE) & np.where(ax == 0, m.c0[L] == 0, m.r0[L] == 0)
     ahead = one & (fnb[inn, 1] == qtmesh.NONE) & np.where(
         ax == 0, m.c0[R] + m.size[R] == m.nx, m.r0[R] + m.size[R] == m.ny)
+    for side, leaf in walls.items():
+        on = ax == (0 if side in ("E", "W") else 1)
+        if side in ("W", "N"):
+            back &= ~(on & leaf[L])
+        else:
+            ahead &= ~(on & leaf[R])
     fnb[inn[back], 0] = QT_PAST
     fnb[inn[ahead], 1] = QT_PAST
     return fnb
@@ -217,7 +277,8 @@ class Engine:
             tile, levels, self.mesh_notes = qtbuild.levels_for_deck(d)
         else:
             tile = tile or qtmesh.TILE
-        levels = keep_fine(levels, d.valid, tile, culvert_cells(d) + breach_cells(d))
+        levels = keep_fine(levels, d.valid, tile,
+                           culvert_cells(d) + breach_cells(d) + shut_change_cells(d))
         self.levels, self.tile = np.asarray(levels), tile
         self.zref = float(d.z[d.valid].min()) if d.valid.any() else 0.0
         if getattr(d, "breach", None) is not None:
@@ -227,6 +288,12 @@ class Engine:
                                         crest=getattr(d, "crest", None))
         except qtmesh.MeshError as e:
             raise EngineError("quadtree mesh: {}".format(e))
+        # the breaklines the breach cuts, and their faces (fine, as Mesh holds every crest)
+        self.notch_faces = brk.notch_faces(getattr(d, "crest", None) or {},
+                                           getattr(d, "breach", None), d.nx, None,
+                                           getattr(d, "breakline_warnings", None))
+        if self.notch_faces is not None:
+            self.notch_at = m.fine_faces(self.notch_faces.key)
         self.series = list(d.series) + ([("rain",) + tuple(d.rain)] if d.rain is not None else [])
         self.series, self.steps = mfe.step_knots(self.series, gap=d.dt0, real=backend.spec.real)
         n_values = sum(len(s[1]) for s in self.series)
@@ -237,7 +304,9 @@ class Engine:
         if self.culverts:
             # entries after the point sources and one header word, on the zref datum
             cpack = cv.kernel_pack(self.culverts, d.grid, d.culvert_settings,
-                                   len(d.src_cells) + 1, zshift=self.zref)
+                                   len(d.src_cells) + 1, zshift=self.zref,
+                                   points=[r * d.nx + c for r, c, _k in d.src_cells],
+                                   every=d.culvert_settings.drawcap > cv.DRAWCAP)
         # bridges (Boann 13.9.0): the uniform FV1's block, keyed on the quadtree face between
         # each bridge face's two fine cells, after the culverts' in ser_q, on the zref datum
         self.bridges = list(getattr(d, "bridges", None) or [])
@@ -253,7 +322,8 @@ class Engine:
             nc, nf, m.cface.size, len(d.src_cells), len(self.series), n_values,
             n_culv_src=len(cpack[0]) if cpack else 0,
             n_cblock=csize + bblock.size, nt=self.nt, loss=self.loss,
-            rain=mfe.rains(d)))
+            rain=mfe.rains(d),
+            n_share=cv.share_words(cpack[3], len(self.culverts)) if cpack else 0))
         if bblock.size:
             a["ser_q"][n_values + csize:n_values + csize + bblock.size] = bblock
         a["z"][:] = m.z - self.zref
@@ -307,8 +377,9 @@ class Engine:
                 raise EngineError("a breach cell (row {}, col {}) is not a fine quadtree cell "
                                   "(mesh bug)".format(r, c))
         a["fcell"][:] = m.fcell.ravel()
-        a["fnb"][:] = _fnb_past(m).ravel()
-        a["finfo"][:] = (m.axis | (m.kind << 1)).astype(np.uint32)
+        walls = _shut_leaves(m, mfe.shut_cells(d))
+        a["fnb"][:] = _fnb_past(m, walls).ravel()
+        a["finfo"][:] = (m.axis | (_wall_kinds(m, walls) << 1)).astype(np.uint32)
         a["flen"][:] = m.flen.astype(a["cs"].dtype) * a["cs"].dtype.type(d.dx)
         a["fzc"][:] = np.where(m.crest > m.NOCREST, m.crest - self.zref, m.NOCREST)
         a["coff"][:] = m.coff
@@ -326,6 +397,8 @@ class Engine:
         p.dry, p.arr_depth = DRY_M, d.arr_depth
         p.rain = int(mfe.rains(d))
         p.n_culv = len(self.culverts)
+        self.c_block = cpack[3] if cpack is not None else np.zeros(0)
+        p.shared_cells = cv.shared_cells(self.c_block, p.n_culv)      # backends.draw_plan
         if bblock.size:
             p.n_bface, p.bbase = bblock.size // brg.BLOCK, n_values + csize
         self._skip_setup(d, m, tile, nty, ntx)
@@ -335,6 +408,13 @@ class Engine:
         if self.loss and p.rain:
             p.rain = 2                    # rain x each leaf's share (kernels_fvq.metal)
         self.scheme = "fvq"
+
+    def cut_crests(self, notch):
+        """Lower the breaklines on the edges of the breach cells to the notch (m, per breach
+        cell)."""
+        low = self.notch_faces.lower(notch)
+        if low.size:
+            self.a["fzc"][self.notch_at[low]] = self.notch_faces.z[low] - self.zref
 
     # -- dry-tile skip (Boann 13.7.0) -------------------------------------------------------------
     # A step wets at most one more cell across a face, so in k steps water moves at most k cells
@@ -469,6 +549,10 @@ class Engine:
             out.append(tuple(v))
         return out
 
+    def culvert_cuts(self):
+        """culvert.cuts: [(m3 asked for, m3 cut)] per culvert, on cells links share"""
+        return cv.cuts(self.a["src"], self.c_state, self.c_block, len(self.culverts))
+
     def batch(self, t, t_event, nsteps, clip, land=False):
         st = self.a["st"]
         p = self.p
@@ -530,7 +614,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
     root = d.root
     sim, massint, saveint = d.sim, d.massint, d.saveint
     gauges = qtmesh.gauge_faces(m, d.gauges, xll, yll)
-    blocks = qtbuild.write_block_map(qtbuild.blockmap_stem(d), eng.levels, d, eng.tile,
+    blocks = qtbuild.write_block_map(qtbuild.blockmap_stem(d, say), eng.levels, d, eng.tile,
                                      qtbuild.case_crs(d))
     say("Quadtree: {leaf_cells:,} cells for {fine_cells:,} fine cells ({reduction}x fewer), "
         "{faces:,} faces; cells by side (fine cells): {cells_by_size}".format(**m.stats()))
@@ -582,6 +666,7 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         level, as the uniform FV1 does per cell (engine_fv.loss_end)."""
         if not lo.t1 > lo.t0:
             return
+        lo.ran_to(t)
         if lo.runon:
             cap = lo.runon_capacity(eng.h_fine())
             if cap is not None:
@@ -774,12 +859,17 @@ def _run(d, bk, progress, cancel, say, levels=None, tile=None):
         stats["breach"] = br.stats()
     if eng.culverts:
         cv.write_series(root, eng.culverts, culvert_rows)
-        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say)
+        stats["culverts"] = cv.summary(eng.culverts, eng.culvert_state(), say,
+                                       eng.culvert_cuts())
+        stats.update(cv.cut_warnings(stats["culverts"]))       # run.json
     if eng.bridges:
         stats["bridges"] = brg.summary(eng.bridges, d.bridge_settings, say)
     bw = list(getattr(d, "breakline_warnings", None) or [])
     if getattr(d, "crest", None) or bw:
         stats["breaklines"] = brk.summary(getattr(d, "crest", None) or {}, d.z, d.nx, d.dx)
+        if eng.notch_faces is not None:
+            stats["breaklines"]["breach"] = eng.notch_faces.stats()
+            say(eng.notch_faces.line())
         if bw:
             stats["breaklines"]["warnings"] = bw          # outputs.manifest_warnings: run.json
     say("Boann, quadtree FV1 ({}, {}): {} steps, {:.2f} h simulated in {:.1f} min on {:,} cells "
