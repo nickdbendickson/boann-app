@@ -464,6 +464,10 @@ inline float mf_series(uint k, float tm, device const uint* ser_off,
 // the edge cell, which steepened the surface into it, which raised the floor, until the edge cell
 // held a few cm moving at 20 m/s and the momentum it carried out backed the river up behind it
 // (a 200 m channel at normal depth 1.42 m stood at 2.6 m at 2 m cells, 4.6 m at 1 m).
+// Boann 17.0.5: mf_edge_face holds it at the wave speed sqrt(g h), as FV2's does since 16.1.9. Faster
+// water needs no help to leave, and lifted to the normal-depth speed while it still speeds up (a dam
+// break that reaches the edge of a steep or smooth slope) it carried out more momentum than came in,
+// until the edge cell stood still and a false spike stood behind it.
 inline float mf_free_und(float etac, float etain, float hc, float n2c, float dx, float zc,
                          float zin) {
     float slope = fmin(etain - etac, zin - zc) / dx;
@@ -506,7 +510,7 @@ inline F3 mf_edge_face(float lev, bool fr, bool has_in, float etain, float zin, 
         return fl;                    // a dry cell at a FREE or closed edge: nothing crosses
     } else if (fr) {
         float und = has_in ? mf_free_und(zi + hi, etain, hi, n2i, dx, zi, zin) : 0.0f;
-        un = mf_free_un(un, und, sgn);
+        un = mf_free_un(un, fmin(und, sqrt(g * hi)), sgn);
         // the bed and the surface fall outward over one cell (<= 0): the ghost's bed keeps the
         // bed's fall, its surface the larger of the two falls
         float dzo = has_in ? fmin(zi - zin, 0.0f) * (cs / dx) : 0.0f;

@@ -29,7 +29,8 @@ from . import fvdeck as mfe
 from .fvdeck import Deck, _f, _setf
 
 NAME = "Boann, shock-capturing (HLLC finite volume, on the GPU via Metal)"
-VERSION = "0.18.1"    # 0.18.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
+VERSION = "0.18.2"    # 0.18.2 (Boann 17.0.5): the outflow floor of a FREE edge stops at the wave speed; a flood that still sped up there left a false spike behind the edge.
+# was: VERSION = "0.18.1"    # 0.18.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
 # was: VERSION = "0.18.0"   # 0.18.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has, a breach cuts the breaklines on its notch; 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.
 # was: VERSION = "0.17.2"   # 0.17.2 (Boann 16.1.7): water comes in through a water-level edge no faster than the level's own wave speed (mf_ghost_level); it came in faster at every step where the water inside ran off fast.
 # was: VERSION = "0.17.1"   # 0.17.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell; on a FREE edge whose ground falls outward, the outflow speed there too.

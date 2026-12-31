@@ -2,6 +2,16 @@
 
 ## 0.7.0
 
+- Boann 17.0.6 (boann repo 52fb19f), was 17.0.4. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. Results of existing studies move only where an fv,
+  quadtree fv, dg2 or subfv study lets water reach a FREE edge slower than its own waves while
+  the slope there would drive it faster (17.0.5): the outflow floor now stops at the wave
+  speed, so a false spike behind the edge is gone. Screen and Everyday stay acc, so those
+  settings do not move. Final stays fv. The app already asks for `--stats-json` in a folder it
+  has made; 17.0.5 writes that file after the maps, and 17.0.6 names the maps' error when the
+  file cannot be written. The reservoir and deck-list checks of 17.0.5 do not reach the app's
+  studies: it writes no reservoir file and leaves those lists to Boann's defaults. Screen,
+  Everyday and Final stay acc, acc and fv.
 - Boann 17.0.4 (boann repo 1fd4e8b), was 16.2.0. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. Results of existing studies move only where: culverts
   or pumps that share a cell asked for more water than it held (17.0.0); a breakline, weir or

@@ -29,7 +29,8 @@ from .engine_fv import Deck, Engine, EngineError, Cancelled  # noqa: F401
 from .engine_fv import run_par as _run_par_fv
 
 NAME = "Boann, discontinuous Galerkin 2nd order (RKDG2, on the GPU via Metal)"
-VERSION = "0.14.1"    # 0.14.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
+VERSION = "0.14.2"    # 0.14.2 (Boann 17.0.5): the outflow floor of a FREE edge stops at the wave speed; a flood that still sped up there left a false spike behind the edge.
+# was: VERSION = "0.14.1"    # 0.14.1 (Boann 17.0.1): a water level that stands above the conjugate depth of water running out supercritically comes in against it (mf_ghost_level); it was ignored.
 # was: VERSION = "0.14.0"    # 0.14.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has, a breach cuts the breaklines on its notch, and the eddy viscosity stops at a crest or gate as far as it is shut; 0.13.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add_rk), so rain on deep water is all kept; without rain nothing moves.
 # was: VERSION = "0.13.1"    # 0.13.1 (Boann 16.1.7): water comes in through a water-level edge no faster than the level's own wave speed (mf_ghost_level, as FV1).
 # was: VERSION = "0.13.0"    # 0.13.0 (Boann 16.0.0): each cell keeps what rounding leaves over of its depth in a run with rain (mf_add_rk), so rain on deep water is all kept; without rain nothing moves.
