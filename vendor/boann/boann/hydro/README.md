@@ -33,6 +33,11 @@ surface, which is 0. With 32,000 m3 standing on a 0.5 % slope, 20 m3/s let in an
 FREE, 400 s let out 29,099 m3 on FV1 and the quadtree FV1, 29,059 on DG2 and 30,848 on sub-grid FV, but
 56 on FV2 and none on ACC, the quadtree ACC and NIT.
 
+Where a flood reaches a FREE edge while it still speeds up (a dam break down a steep or a smooth slope), FV1,
+DG2, the quadtree FV1 and sub-grid FV up to 17.0.4 stood a false spike of water behind the edge: 12.35 m for
+5.02 on FV1 and 15.04 for 5.06 on DG2 with 8 m let go on a 2 % slope at n 0.015. FV2 had the same up to 16.1.8.
+Rerun such a case if its depths near the edge matter.
+
 On a Mac with a Metal GPU it runs there. On Windows with an Intel Arc, ACC, FV1, FV2, `fv2h`, DG2 and
 sub-grid FV run on the Arc through OpenCL (Boann 14.19.0). Everything else runs on the CPU build of
 the same kernels (a C++ compiler, or a prebuilt library); another OpenCL GPU runs when asked for.
@@ -441,7 +446,10 @@ rating, or with `"tailwater": "grid"` through the grid's own level at `tailwater
 the middle of the inject line): the run is then repeated, each pass routing the pool against the
 level the last pass computed (half old, half new, so the passes settle), up to `passes`
 (default 4) runs or until the peak outflow moves less than `tol` (default 0.01 = 1 %). The run
-stats list the peak of each pass.
+stats list the peak of each pass. Put `tailwater_point` on the stream bed just below the dam: while the
+point is dry its ground counts as the tailwater. From 17.0.5 a point on ground as high as the pool stops
+the case (the breach shut, and the run ended with no flood and no warning), and one on ground that alone
+holds back a tenth of the breach's flow or more is named in `run.json`.
 
 ```json
 {"version": 1,

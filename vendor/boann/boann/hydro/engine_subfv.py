@@ -35,7 +35,8 @@ from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.6.0"   # 0.6.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has; 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
+VERSION = "0.6.1"   # 0.6.1 (Boann 17.0.5): the outflow floor of a FREE edge stops at the wave speed; a flood that still sped up there left a false spike behind the edge.
+# was: VERSION = "0.6.0"   # 0.6.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has; 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
 # was: VERSION = "0.5.0"    # 0.5.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
 # was: VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
 G = bl.G

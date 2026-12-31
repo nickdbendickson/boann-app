@@ -63,6 +63,9 @@ FILES = ("demfile", "startfile", "manningfile", "bcifile", "bdyfile", "gaugefile
 ZERO = {"saveint": "no snapshots", "massint": "one row, at the end of the run",
         "restartint": "no restart files", "sampleint": "the default", "ncint": "the default"}
 INTERVALS = tuple(sorted(ZERO))
+# lists of numbers, read only once the run is over (17.0.5: a slip in one cost the run its run.json)
+LISTS = {"arrival_depths": ("depths in m", "0.001 0.3 0.6"), "extent_depths": ("depths in m", "0.001 0.3 0.6 1 2 3"),
+         "arrival_bands": ("hours", "0.25 0.5 1 2 4")}
 
 # the solvers that neither write nor read a restart file
 NO_RESTART = ("accq", "fvq", "subfv")
@@ -263,10 +266,26 @@ def refusal(par):
         if v is not None and not v >= 0.0:
             return "the deck's {} is {}: give an interval in seconds, or 0 for {}".format(
                 w, par[w], ZERO[w])
+    why = bad_list(par)
+    if why:
+        return why
     v = _seconds(par, "initial_tstep")
     if v is not None and not v > 0.0:
         return "the deck's initial_tstep is {}: give a time step in seconds, over 0".format(
             par["initial_tstep"])
+    return None
+
+
+def bad_list(par, words=tuple(LISTS)):
+    """What to say of a list of depths or hours that is not one, or None."""
+    from .outputs import parse_list
+    for w in words:
+        try:
+            got = parse_list(par.get(w), (0.0,))
+        except ValueError:
+            got = ()
+        if not got or not all(math.isfinite(v) for v in got):
+            return "the deck's {} is {}: give {} as numbers only, such as {}".format(w, par[w], *LISTS[w])
     return None
 
 

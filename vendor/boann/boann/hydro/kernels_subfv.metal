@@ -1240,6 +1240,9 @@ inline F3 mf_subfv_edge(device const float* zf, uint R, float wsub, float etac, 
                         float I1, float un, float ut, float dzo, float und, float sgn, float g) {
     F3 f; f.A = 0.0f; f.Fn = g * I1; f.Ft = 0.0f; f.smax = 0.0f;
     if (A <= 0.0f) return f;
+    // Boann 17.0.5: the floor stops at the wave speed of the face's own section. Water that still speeds
+    // up, lifted past it, took out more momentum than came in and left a false spike behind the edge
+    und = fmin(und, sqrt(g * A / fmax(W, 1.0e-12f)));
     if (und > 0.0f) un = sgn > 0.0f ? fmax(un, und) : fmin(un, -und);
     un = sgn > 0.0f ? fmax(un, 0.0f) : fmin(un, 0.0f);   // outflow only: nothing enters from outside
     float Ag, Wg, I1g;

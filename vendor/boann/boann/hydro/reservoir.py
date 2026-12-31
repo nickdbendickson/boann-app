@@ -46,7 +46,10 @@ The JSON (version 1; levels in m, flows in m3/s, times in hours unless the key s
                                      middle of the inject line) drowns it: the
                                      run is repeated, each pass routing the pool against the
                                      level the last pass computed, up to "passes" (default 4)
-                                     runs or until the peak outflow moves under "tol" (0.01)
+                                     runs or until the peak outflow moves under "tol" (0.01).
+                                     Put the point on the stream bed just below the dam: while
+                                     it is dry its ground is the tailwater, so a point on ground
+                                     as high as the pool stops the case
     "dt_s": 2.0                      routing step (RK4)
 
 The breach opening is a trapezoid. Its flow is critical flow over a broad crest, derived from
@@ -468,7 +471,31 @@ class Reservoir:
             seg = self.inject
             tp = seg.mean(axis=0) if len(seg) <= 2 else seg[len(seg) // 2]
         self.tail_point = (float(tp[0]), float(tp[1]))
+        self.tail_note = None                         # tail_ground() sets it
         self.below_table_s = self.empty_s = None      # route() sets them
+
+    def tail_ground(self, ground, table):
+        """Check the ground at the tailwater point against the pool of the free routing `table`
+        (tailwater "grid", where a dry point counts as its ground). On ground as high as the pool the
+        breach shuts, dry or wet, and no water then comes to say otherwise: the run used to end with
+        no outflow and pass for settled. It stops here (17.0.5). Ground that is lower but well above
+        the breach bottom holds water back by itself, which is said in run.json."""
+        if not table["breach_m3s"].max() > 0.0:
+            return                                           # nothing for a tailwater to drown
+        top, low = float(table["level_m"].max()), self.breach.bottom
+        where = "the tailwater point ({:.1f}, {:.1f}) is on ground at {:.2f} m".format(*self.tail_point, ground)
+        move = ("Give tailwater_point as a point on the stream bed just below the dam (without one it is the "
+                "middle of the inject line), or leave tailwater out")
+        if ground >= top:
+            raise ReservoirError("{}, and the pool never stands above {:.2f} m: read there, the tailwater would "
+                                 "shut the breach and the run would show no flood. {}".format(where, top, move))
+        if ground > low:
+            held = 1.0 - (1.0 - ((ground - low) / (top - low)) ** 1.5) ** 0.385
+            if held >= 0.1:
+                self.tail_note = ("{}, {:.2f} m above the breach bottom ({:g} m). The tailwater is never taken lower "
+                                  "than that ground, which by itself holds back about {:.0f} % of the breach's flow at "
+                                  "the highest pool. If the stream bed below the dam is lower, the flood is too small. "
+                                  "{}".format(where, ground - low, low, 100.0 * held, move))
 
     def q_in(self, t):
         return float(np.interp(t, *self.inflow))
@@ -814,6 +841,8 @@ def prepare(par_path, sim_time=None, log=None, tw_series=None, table_now=True):
         if not tc:
             raise ReservoirError("the tailwater point is off the grid or on a no-data cell")
         ground = float(z[tc[0]])
+        if res.passes > 1:
+            res.tail_ground(ground, table)             # table: the free routing, in every pass
         if tw_series is not None:                      # a dry sample is the ground level
             t_tw, w_tw = tw_series
             res.tw_series = (np.asarray(t_tw, np.float64),
@@ -906,8 +935,9 @@ def prepare(par_path, sim_time=None, log=None, tw_series=None, table_now=True):
                "reservoir_passes_max": res.passes, "reservoir_tol": res.tol,
                "reservoir_notes": list(br.source), "reservoir_csv": csv_out,
                "reservoir_deck": par_out}
-    if res.warnings:
-        summary["reservoir_warnings"] = res.warnings
+    said = res.warnings + ([res.tail_note] if res.tail_note else [])
+    if said:
+        summary["reservoir_warnings"] = said
     if table_now:
         write_table(csv_out, table)
     else:

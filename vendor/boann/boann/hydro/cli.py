@@ -317,8 +317,10 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
     from . import deckwords, outputs
     if key != "external":                       # a plugin may read words of its own
         why = deckwords.refusal(deckio_par(par_path))    # before anything is solved (14.16.0)
-        if why:
-            raise CliError(why)
+    else:                                       # but Boann makes its maps by these (17.0.5)
+        why = deckwords.bad_list(deckio_par(par_path), ("extent_depths", "arrival_bands"))
+    if why:
+        raise CliError(why)
     if restart_from and (key == "external" or key in deckwords.NO_RESTART):
         raise CliError("--restart works with acc, fv, fv2, fv2h, dg2 and nit, not {}".format(key))
     try:
@@ -348,6 +350,8 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         z_units, xy_units = deckio.resolve_units(deckio_par(par_path))
     except deckio.EngineError as e:
         raise CliError(str(e))
+    if stats_json:
+        _can_write(stats_json)              # before the solve, not once it is done (17.0.5)
     # Boann 13.4.0 (#687): a level-pool reservoir with a breach (reservoirfile) is routed here and
     # its outflow put on the grid as point inflows in a derived deck (reservoir.py). After the
     # coordinate-system check and the declaration, so a .par case they stop writes nothing (a
@@ -523,14 +527,23 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
             # once (and only when not quiet); do not print them here too (would double them, and
             # would speak under --quiet, whose contract is errors only).
             stats["external_unverified"] = list(unverified)
-    if stats_json:
-        with open(stats_json, "w", encoding="utf-8") as f:
-            json.dump(stats, f, indent=2, default=str)
     # Boann 10.2.0: the standalone products (GeoTIFF, CSV, GeoJSON, run.json) from the result grids
-    manifest = outputs.post_run(par_path, stats, solver=key, products=products,
-                                command=command, started=started,
-                                log=None if quiet else out, earlier=earlier)
+    try:
+        manifest = outputs.post_run(par_path, stats, solver=key, products=products,
+                                    command=command, started=started,
+                                    log=None if quiet else out, earlier=earlier)
+    except BaseException:
+        # the statistics are kept all the same, and where they cannot be written either, the run
+        # still ends with the products' error (17.0.6)
+        try:
+            _write_stats(stats_json, stats)
+        except Exception as e:                                   # noqa: BLE001
+            print("ERROR: --stats-json {} was not written: {}".format(
+                stats_json, getattr(e, "strerror", None) or e), file=sys.stderr)
+        raise
     stats["run_json"] = manifest.get("_path")
+    # after the products, so that a disk that fails here costs the run none of them
+    _write_stats(stats_json, stats)
     if not quiet:
         old = outputs.left_over(root, earlier)
         for ext, what in OUTPUTS:
@@ -547,6 +560,27 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
             for line in profile_lines(stats):
                 out(line)
     return stats
+
+
+def _write_stats(path, stats):
+    """The run's statistics as JSON, where --stats-json asked for them."""
+    if path:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2, default=str)
+
+
+def _can_write(path):
+    """Stop (CliError) where --stats-json cannot be written; its folder is made. An earlier run's
+    file is left as it is, and no empty one is left behind."""
+    new = not os.path.exists(path)
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a", encoding="utf-8"):
+            pass
+        if new:
+            os.remove(path)
+    except OSError as e:
+        raise CliError("--stats-json {} cannot be written: {}".format(path, e.strerror or e))
 
 
 def _parser():
