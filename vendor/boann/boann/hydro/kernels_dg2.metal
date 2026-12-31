@@ -112,7 +112,7 @@ using namespace metal;
 #define MF_FIXR 1.0e-3f
 #define MF_FIXN 16384.0f
 
-// Dry-tile skip. Same tiles as FV1 (MF_TILE 16, state word 18). Exact when all three hold
+// Dry-tile skip. Same tiles as FV1 (MF_TILE 8, state word 18). Exact when all three hold
 // (tests/test_boann_fv_tiles.py, bit for bit):
 // 1. A dry element (average depth 0) stays dry. mf_sx / mf_sy return 0 at or below MF_DRYSLOPE
 //    and mf_pvel returns 0 at or below MF_HVEL, so the edge state is zero depth and zero velocity
@@ -124,12 +124,12 @@ using namespace metal;
 //    twice the mean discharge).
 // 2. Two stages a step, each one faces-and-cont sweep: R = 2. The limiter reads one neighbour,
 //    and only while the cell is above MF_DRYSLOPE, so that read does not write the neighbour.
-//    Chunk 4 and a 1-tile ring cover 4 * 2 + 2 = 10 cells; an off cell is at least 17 away.
+//    Chunk 3 and a 1-tile ring cover 3 * 2 + 2 = 8 cells; an off cell is at least 9 away.
 // 3. Uh0, Uhu0, Uhv0 are written by k_save_dg2 at stage 0, and the face fluxes by k_faces_dg2,
 //    before k_cont_dg2 reads them. A face runs when either cell beside it is on.
 // Reductions still include every lane with a dry cell's values. S_TILES is 1 for the batch's
 // first redraw and 2 after k_tgrow_dg2.
-#define MF_TILE 16u
+#define MF_TILE 8u
 #define MF_TILE_RING 1u
 
 struct Params {
@@ -1684,7 +1684,15 @@ kernel void k_culv_plan_dg2(MF_ARGS_DG2) {
 // each variable) for the RK2 blend, before k_cont_dg2 overwrites the state. A no-op at the corrector.
 kernel void k_save_dg2(MF_ARGS_DG2) {
     device float* sf = (device float*)st;
-    if (sf[S_DT] <= 0.0f || st[S_STAGE] != 0u || !mf_on(st, ton, gid.x, gid.y, p)) {
+    // The three tests are read into locals first (Boann 17.0.9). With the tile test inside the
+    // `if`, PoCL 7.2 (the CPU OpenCL device of CI) built a kernel that saved nothing where the
+    // window's first tile was off: the corrector then blended against a stale U^n and the water
+    // went, with no clip booked. Intel's CPU OpenCL, the C++ build and Metal read either form the
+    // same way.
+    const bool on = mf_on(st, ton, gid.x, gid.y, p);
+    const uint stage = st[S_STAGE];
+    const float dt = sf[S_DT];
+    if (dt <= 0.0f || stage != 0u || !on) {
         return;
     }
     uint r = p.r0 + gid.y;

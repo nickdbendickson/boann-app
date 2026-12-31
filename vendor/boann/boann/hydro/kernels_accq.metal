@@ -726,6 +726,22 @@ inline real a9_speed(real q, real hf, constant Params& p) {
     return hf > p.h_vel ? fabs(q) / hf : RL(0.0);
 }
 
+// The speed of a face as the maps show it (Boann 17.0.7). ACC carries a discharge, not a speed: where the
+// water over a face falls away within a few steps the discharge follows late, and q / hf read
+// hundreds of m/s for a moment in water a hand deep. No more is shown than A9_FR_SHOWN times the
+// wave speed, or, where the surface falls down the flow on both sides of the cell (S: the smaller of
+// the two slopes, as down a steep smooth chute; 0 at the grid's edge, where the surface draws down) and drives steady flow faster than that over the
+// face's roughness, that Manning speed. The flow and the time step keep q / hf.
+#define A9_FR_SHOWN RL(2.0)
+inline real a9_shown(real v, real hf, real S, real nf2, constant Params& p) {
+    const real w2 = A9_FR_SHOWN * A9_FR_SHOWN * p.g * hf;
+    if (v * v <= w2 || nf2 <= RL(0.0)) {
+        return v;                        // without friction nothing bounds the speed
+    }
+    const real m2 = a9_max(S, RL(0.0)) / (nf2 * a9_inv73(hf) * hf);      // S hf^(4/3) / n^2
+    return a9_min(v, sqrt(a9_max(w2, m2)));
+}
+
 // -- culverts (Boann culvert design, 2026-12-05) ------------------------------------------------
 //
 // A culvert links an inlet patch of cells to an outlet patch. Each step k_head reads the
@@ -1208,6 +1224,51 @@ inline real aq_side_speed(device const real* z, device const real* h, device con
     return u;
 }
 
+// how far the surface falls from cell i to its neighbours on side sd, per metre between the centres:
+// the mean over the side's faces; 0 past an edge or a wall
+inline real aq_fall(device const real* z, device const real* h, device const real* sz,
+                    device const uint* fcn, device const uint* finfo, device const uint* coff,
+                    device const uint* cface, uint i, uint sd, constant Params& p) {
+    const real etac = z[i] + h[i];
+    real s = RL(0.0), m = RL(0.0);
+    for (uint k = coff[4u * i + sd]; k < coff[4u * i + sd + 1u]; ++k) {
+        const uint f = cface[k];
+        if (((finfo[f] >> 1) & 7u) == AQ_IN) {
+            const uint o = fcn[4u * f] == i ? fcn[4u * f + 1u] : fcn[4u * f];
+            s += (etac - (z[o] + h[o])) / (RL(0.5) * (sz[i] + sz[o]) * p.dx);
+            m += RL(1.0);
+        }
+    }
+    return m > RL(0.0) ? s / m : RL(0.0);
+}
+
+// fastest face speed over side sd as the maps show it (a9_shown): as aq_side_speed, with the smaller
+// slope of the surface over the cell toward side sd (to) or away from it (fro)
+inline real aq_side_shown(device const real* z, device const real* h, device const real* nm,
+                          device const real* qf, device const uint* fcn,
+                          device const uint* finfo, device const uint* coff,
+                          device const uint* cface, uint i, uint sd, real to, real fro,
+                          constant Params& p) {
+    const real hc = h[i], zc = z[i], etac = zc + hc;
+    const bool up = sd == AQ_E || sd == AQ_S;            // the side a positive discharge runs to
+    real u = RL(0.0);
+    for (uint k = coff[4u * i + sd]; k < coff[4u * i + sd + 1u]; ++k) {
+        const uint f = cface[k];
+        const uint kind = (finfo[f] >> 1) & 7u;
+        real hf = hc, n = nm[i];
+        if (kind == AQ_IN) {
+            const uint o = fcn[4u * f] == i ? fcn[4u * f + 1u] : fcn[4u * f];
+            hf = a9_max(z[o] + h[o], etac) - a9_max(z[o], zc);
+            n = RL(0.5) * (nm[o] + nm[i]);
+        } else if (kind != AQ_EDGE_L && kind != AQ_EDGE_R) {
+            continue;
+        }
+        const real S = (qf[f] > RL(0.0)) == up ? to : fro;
+        u = a9_max(u, a9_shown(a9_speed(qf[f], hf, p), hf, S, n * n, p));
+    }
+    return u;
+}
+
 // the dry-tile skip (Boann 13.7.0): whether a cell's tile runs this chunk. A tile off holds no
 // water and none can reach it before the host redraws the tiles (engine_accq.Engine.redraw), so
 // its cells and the faces between two of them would change nothing (two dry cells carry no flow).
@@ -1586,7 +1647,19 @@ kernel void k_obs(AQ_ARGS) {
                                aq_side_speed(z, h, qf, fcn, finfo, coff, cface, C, AQ_E, p));
         const real uy = a9_max(aq_side_speed(z, h, qf, fcn, finfo, coff, cface, C, AQ_N, p),
                                aq_side_speed(z, h, qf, fcn, finfo, coff, cface, C, AQ_S, p));
-        const real vel = sqrt(ux * ux + uy * uy);
+        const real fw = aq_fall(z, h, sz, fcn, finfo, coff, cface, C, AQ_W, p);
+        const real fe = aq_fall(z, h, sz, fcn, finfo, coff, cface, C, AQ_E, p);
+        const real fn = aq_fall(z, h, sz, fcn, finfo, coff, cface, C, AQ_N, p);
+        const real fs = aq_fall(z, h, sz, fcn, finfo, coff, cface, C, AQ_S, p);
+        const real s_e = a9_min(-fw, fe), s_w = a9_min(-fe, fw);
+        const real s_s = a9_min(-fn, fs), s_n = a9_min(-fs, fn);
+        const real vx = a9_max(
+            aq_side_shown(z, h, nm, qf, fcn, finfo, coff, cface, C, AQ_W, s_w, s_e, p),
+            aq_side_shown(z, h, nm, qf, fcn, finfo, coff, cface, C, AQ_E, s_e, s_w, p));
+        const real vy = a9_max(
+            aq_side_shown(z, h, nm, qf, fcn, finfo, coff, cface, C, AQ_N, s_n, s_s, p),
+            aq_side_shown(z, h, nm, qf, fcn, finfo, coff, cface, C, AQ_S, s_s, s_n, p));
+        const real vel = sqrt(vx * vx + vy * vy);
         const real t = p.t_base + st[S_T] + st[S_DT];
         if (hc > hmax[C]) {
             hmax[C] = hc;

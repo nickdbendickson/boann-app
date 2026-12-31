@@ -29,6 +29,7 @@ from . import outputs
 
 DEFAULT_THRESHOLDS = (0.001, 0.3, 0.6)          # m
 DEFAULT_SAMPLEINT = 60.0                        # s
+FR_SHOWN, GRAVITY = 2.0, 9.81                   # kernels_acc9.metal A9_FR_SHOWN; m/s2
 VEL_DEPTH = 0.01                                # m: no velocity in shallower water
 FRAME_TARGET = 96                               # default NetCDF frames over the run
 
@@ -559,9 +560,27 @@ def for_run(par_path, ny, nx, xll, yll, dx, z, valid, sim, saveint, frames=()):
     return Tracker(par, base, root, ny, nx, xll, yll, dx, z, valid, sim, saveint, want, frames)
 
 
-def cell_velocity(qx, qy, h, depth=VEL_DEPTH):
+def _shown(v, h, eta, n, dx, axis):
+    """Velocity component v along axis (positive toward a higher index) as ACC and NIT show it (Boann
+    17.0.7; why: kernels_acc9.metal a9_shown): at most FR_SHOWN times the wave speed, or the Manning
+    speed where the surface falls along v on both sides of the cell. eta: level, NaN off the DEM."""
+    fall = np.nan_to_num(-np.diff(eta, axis=axis)) / dx
+    pad = [(0, 0), (0, 0)]
+    pad[axis] = (1, 1)
+    fall = np.pad(fall, pad)                        # level with the cell past the grid's edge
+    a, b = (fall[:-1], fall[1:]) if axis == 0 else (fall[:, :-1], fall[:, 1:])
+    s = np.maximum(np.where(v > 0.0, np.minimum(a, b), np.minimum(-a, -b)), 0.0)
+    rough = n > 0.0                                 # without friction nothing bounds the speed
+    steady = h ** (2.0 / 3.0) * np.sqrt(s) / np.where(rough, n, 1.0)
+    top = np.maximum(FR_SHOWN * np.sqrt(GRAVITY * h), steady)
+    return np.where(rough, np.clip(v, -top, top), v)
+
+
+def cell_velocity(qx, qy, h, depth=VEL_DEPTH, surface=None):
     """East / north velocity at cell centres from face unit discharges: qx (ny, nx + 1) east
-    positive, qy (ny + 1, nx) positive toward increasing row (south)."""
+    positive, qy (ny + 1, nx) positive toward increasing row (south). surface: (water level, NaN off
+    the DEM; Manning n; cell size; the depth the bound goes by) holds each component to what the peak
+    speed map shows (_shown)."""
     qx = np.asarray(qx, np.float64)
     qy = np.asarray(qy, np.float64)
     h = np.asarray(h, np.float64)
@@ -569,4 +588,8 @@ def cell_velocity(qx, qy, h, depth=VEL_DEPTH):
     qs = 0.5 * (qy[:-1, :] + qy[1:, :])
     wet = h > depth
     hs = np.where(wet, h, 1.0)
-    return np.where(wet, qe / hs, 0.0), np.where(wet, -qs / hs, 0.0)
+    u, vs = np.where(wet, qe / hs, 0.0), np.where(wet, qs / hs, 0.0)
+    if surface is not None:
+        eta, n, dx, deep = surface
+        u, vs = (_shown(v, np.maximum(deep, 0.0), eta, n, dx, ax) for v, ax in ((u, 1), (vs, 0)))
+    return u, -vs

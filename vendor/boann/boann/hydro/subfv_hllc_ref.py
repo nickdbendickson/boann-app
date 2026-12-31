@@ -117,7 +117,9 @@ def _edge(zf, wsub, etac, A, W, I1, un, ut, dzo, und, sgn):
     the edge holds the edge cell's surface lowered by dzo (<= 0: the larger of the lowest-sub-cell
     fall and the surface fall into the edge cell) on the same edge sub-bed, with the
     edge cell's velocity raised to the floor und outward and cut to outflow only; the interior HLLC
-    flux between the two; a face that would draw water in is a wall. Returns FA, FN, FT, smax."""
+    flux between the two; a face that would draw water in is a wall. The floor stops at the wave
+    speed of the face's own section, as the kernel's does since 17.0.5. Returns FA, FN, FT, smax."""
+    und = np.minimum(und, np.sqrt(G * A / np.maximum(W, 1e-12)))
     if sgn > 0:
         un = np.where(und > 0.0, np.maximum(un, und), un)
         un = np.maximum(un, 0.0)

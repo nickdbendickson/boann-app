@@ -1802,6 +1802,22 @@ inline real a9_speed(real q, real hf, constant Params& p) {
     return hf > p.h_vel ? fabs(q) / hf : RL(0.0);
 }
 
+// The speed of a face as the maps show it (Boann 17.0.7). ACC carries a discharge, not a speed: where the
+// water over a face falls away within a few steps the discharge follows late, and q / hf read
+// hundreds of m/s for a moment in water a hand deep. No more is shown than A9_FR_SHOWN times the
+// wave speed, or, where the surface falls down the flow on both sides of the cell (S: the smaller of
+// the two slopes, as down a steep smooth chute; 0 at the grid's edge, where the surface draws down) and drives steady flow faster than that over the
+// face's roughness, that Manning speed. The flow and the time step keep q / hf.
+#define A9_FR_SHOWN RL(2.0)
+inline real a9_shown(real v, real hf, real S, real nf2, constant Params& p) {
+    const real w2 = A9_FR_SHOWN * A9_FR_SHOWN * p.g * hf;
+    if (v * v <= w2 || nf2 <= RL(0.0)) {
+        return v;                        // without friction nothing bounds the speed
+    }
+    const real m2 = a9_max(S, RL(0.0)) / (nf2 * a9_inv73(hf) * hf);      // S hf^(4/3) / n^2
+    return a9_min(v, sqrt(a9_max(w2, m2)));
+}
+
 // a9_outside over the level edges of cell (r, c)
 inline real a9_edges_outside(device const real* ser_ab, device const uint* ekind,
                              device const uint* eser, uint r, uint c, real zc, real hc,
@@ -1836,25 +1852,53 @@ kernel void k_obs(A9_ARGS) {
             real hc = h[C], zc = z[C], etac = zc + hc;
             uint xw = r * (nx + 1u) + c;
             real hw = hc, he = hc, hn = hc, hs = hc;       // edge faces: the cell's own depth
+            // the neighbours' levels (level with the cell past an edge or a cell with no data) and
+            // the faces' n, for a9_shown
+            real ew = etac, ee = etac, en = etac, es = etac;
+            const real n0 = nm[C];
+            real nw = n0, ne = n0, nn = n0, ns = n0;
             if (c > 0u) {
                 uint W = C - 1u;
                 hw = a9_max(z[W] + h[W], etac) - a9_max(z[W], zc);
+                if ((ok[W] & A9_OK_VALID) != 0) {
+                    ew = z[W] + h[W];
+                    nw = RL(0.5) * (nm[W] + n0);
+                }
             }
             if (c + 1u < nx) {
                 uint E = C + 1u;
                 he = a9_max(z[E] + h[E], etac) - a9_max(z[E], zc);
+                if ((ok[E] & A9_OK_VALID) != 0) {
+                    ee = z[E] + h[E];
+                    ne = RL(0.5) * (nm[E] + n0);
+                }
             }
             if (r > 0u) {
                 uint N = C - nx;
                 hn = a9_max(z[N] + h[N], etac) - a9_max(z[N], zc);
+                if ((ok[N] & A9_OK_VALID) != 0) {
+                    en = z[N] + h[N];
+                    nn = RL(0.5) * (nm[N] + n0);
+                }
             }
             if (r + 1u < ny) {
                 uint S = C + nx;
                 hs = a9_max(z[S] + h[S], etac) - a9_max(z[S], zc);
+                if ((ok[S] & A9_OK_VALID) != 0) {
+                    es = z[S] + h[S];
+                    ns = RL(0.5) * (nm[S] + n0);
+                }
             }
-            real ux = a9_max(a9_speed(qx[xw], hw, p), a9_speed(qx[xw + 1u], he, p));
-            real uy = a9_max(a9_speed(qy[C], hn, p), a9_speed(qy[C + nx], hs, p));
-            real vel = sqrt(ux * ux + uy * uy);
+            const real vw = a9_speed(qx[xw], hw, p), ve = a9_speed(qx[xw + 1u], he, p);
+            const real vn = a9_speed(qy[C], hn, p), vs = a9_speed(qy[C + nx], hs, p);
+            const real ux = a9_max(vw, ve), uy = a9_max(vn, vs);         // the time step's
+            const real sx = a9_min(ew - etac, etac - ee) / p.dx, rx = a9_min(ee - etac, etac - ew) / p.dx;
+            const real sy = a9_min(en - etac, etac - es) / p.dx, ry = a9_min(es - etac, etac - en) / p.dx;
+            const real vx = a9_max(a9_shown(vw, hw, qx[xw] > RL(0.0) ? sx : rx, nw * nw, p),
+                                   a9_shown(ve, he, qx[xw + 1u] > RL(0.0) ? sx : rx, ne * ne, p));
+            const real vy = a9_max(a9_shown(vn, hn, qy[C] > RL(0.0) ? sy : ry, nn * nn, p),
+                                   a9_shown(vs, hs, qy[C + nx] > RL(0.0) ? sy : ry, ns * ns, p));
+            real vel = sqrt(vx * vx + vy * vy);
             real t = p.t_base + st[S_T] + st[S_DT];
             if (hc > hmax[C]) {
                 hmax[C] = hc;

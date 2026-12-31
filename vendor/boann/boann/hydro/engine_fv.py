@@ -46,13 +46,14 @@ DRY_M = bl.DRY_M
 NODATA = bl.NODATA
 BATCH_STEPS = 64
 WINDOW_MARGIN = BATCH_STEPS + 4
-# FV1: R = 1, 1-tile ring, chunk 8 (17 > 8). FV2 and DG2: two stages and a slope stencil,
-# R = 2, stencil 2; a chunk of 4 with the 1-tile ring covers 10 cells and an off cell is 17 away.
+# Tiles of 8 cells (backends.TILE), so an off cell is 9 away from every seed. FV1: R = 1, 1-tile
+# ring, chunk 8 (9 > 8). FV2 and DG2: two stages and a slope stencil, R = 2, stencil 2; a chunk of
+# 3 with the 1-tile ring covers 8 cells. fv2h: R = 1, stencil 1; a chunk of 7 covers 8 cells.
 # A 2-tile ring with a chunk of 8 runs more cells on a thin flood, so the shorter chunk is used.
 SKIP_CHUNK_FV = 8
-SKIP_CHUNK_FV2 = 4
-SKIP_CHUNK_FV2H = 8          # one stage: water moves one cell a step, as FV1
-SKIP_CHUNK_DG2 = 4
+SKIP_CHUNK_FV2 = 3
+SKIP_CHUNK_FV2H = 7          # one stage: water moves one cell a step, as FV1
+SKIP_CHUNK_DG2 = 3
 
 EngineError = bl.EngineError
 Cancelled = bl.Cancelled

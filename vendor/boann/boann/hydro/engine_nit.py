@@ -73,7 +73,7 @@ from . import fvdeck
 from . import tracker
 
 NAME = "Boann NIT, sub-grid local inertial (coarse local inertial with LiDAR sub-cells)"
-VERSION = "3.7.1"   # 3.7.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 3.7.0 (Boann 17.0.0): rain and mean bed over the pixels that hold ground, open edges end where the DEM ends, links that share a cell are held to the water it has; 3.6.0 (Boann 14.6.0): ice cover on the fine grids (ice.py), off by default; 3.5.0 (Boann 14.3.0): face structures (weirs, roads, gates on coarse faces; pumps; structure.py); 3.4.0 (Boann 14.2.0): opt-in per-sub-edge roughness (nitsubn) and fine-terrain downscaled peak outputs (nitdownscale); 3.3.0 (Boann 13.3.0): run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 3.2.0 (Boann 13.2.0): nitfloor; 3.1.0 (Boann 13.1.0): opt-in conveyance ladders (nitconvtable); 3.0.0 (Boann 13.0.0): friction on the new discharge, clamp after the rain; 2.1.0 (Boann 11.2.0): rainfall losses (losses.py; off by default) and the .mass rain column as a running total; 2.0.0 (Boann 11.0.0): bridge cap on the upstream energy level; 1.2.0 (Boann 10.11.0): bridges (bridgefile); 1.1.0 (Boann 10.7.0): culverts
+VERSION = "3.7.2"   # 3.7.2 (Boann 17.0.7): the speeds shown no longer spike where water thins quickly, as ACC 14.8.2; 3.7.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 3.7.0 (Boann 17.0.0): rain and mean bed over the pixels that hold ground, open edges end where the DEM ends, links that share a cell are held to the water it has; 3.6.0 (Boann 14.6.0): ice cover on the fine grids (ice.py), off by default; 3.5.0 (Boann 14.3.0): face structures (weirs, roads, gates on coarse faces; pumps; structure.py); 3.4.0 (Boann 14.2.0): opt-in per-sub-edge roughness (nitsubn) and fine-terrain downscaled peak outputs (nitdownscale); 3.3.0 (Boann 13.3.0): run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 3.2.0 (Boann 13.2.0): nitfloor; 3.1.0 (Boann 13.1.0): opt-in conveyance ladders (nitconvtable); 3.0.0 (Boann 13.0.0): friction on the new discharge, clamp after the rain; 2.1.0 (Boann 11.2.0): rainfall losses (losses.py; off by default) and the .mass rain column as a running total; 2.0.0 (Boann 11.0.0): bridge cap on the upstream energy level; 1.2.0 (Boann 10.11.0): bridges (bridgefile); 1.1.0 (Boann 10.7.0): culverts
 DEFAULT_R = 4
 MAX_R = 16
 DEFAULT_CONV_LEVELS = 32   # "nitconvtable" with no number
@@ -966,7 +966,12 @@ def _run(d, bk, progress, cancel, say):
             if trk.needs(tt)[0]:
                 hc = a["V"].reshape(nyc, nxc).astype(np.float64) / (dxc * dxc)
                 upf = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:d.nyf, :d.nxf]  # noqa
-                u, v = (upf(x) for x in tracker.cell_velocity(qx, qy, hc))
+                eta = np.where(m.ok, m.eta(), np.nan)
+                # the bound goes by the water over the cell's lowest ground: a channel narrower than
+                # the cell runs faster than the mean depth would let it
+                deep = np.where(m.ok, m.eta() - m.t.zbed, 0.0)
+                u, v = (upf(x) for x in
+                        tracker.cell_velocity(qx, qy, hc, surface=(eta, m.ncell, dxc, deep)))
             trk.sample(tt, m.fine_depth(m.eta()), u, v, faces=(qx, qy))
 
         if trk is not None:
