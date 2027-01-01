@@ -45,7 +45,7 @@ from . import deckwords
 from .deckio import EngineError, Cancelled  # noqa: F401  (re-exported for callers)
 
 NAME = "Boann ACC (local inertial)"
-VERSION = "14.8.1"    # 14.8.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 14.8.0 (Boann 17.0.0): links that share a cell are held to the water it has (culvert.share_table); a breach cuts the breaklines on its notch; 14.7.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py), off by default: without it every result is bit for bit as before.
+VERSION = "14.8.2"    # 14.8.2 (Boann 17.0.7): the speeds shown (.maxVc, .maxDV, point gauges, NetCDF) no longer spike where water thins quickly (kernels_acc9.metal a9_shown); depths and steps unchanged; 14.8.1 (Boann 17.0.2): the step counts the water outside a level edge (HFIX, HVAR) that stands well over its cell, as at first on dry ground; 14.8.0 (Boann 17.0.0): links that share a cell are held to the water it has (culvert.share_table); a breach cuts the breaklines on its notch; 14.7.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py), off by default: without it every result is bit for bit as before.
 # was: VERSION = "14.6.0"   # 14.6.0: ice cover (ice.py) and depth-varying n (roughness.py, k_ndep), off by default; 14.3.0: face structures (weirs, roads, gates; pumps on the culvert link; structure.py); 13.3.0: run-on infiltration, frozen ground, snowmelt, soil recovery, return flow (losses.py; off by default); 13.0.0: friction on the new discharge (thin-sheet pulses); 11.2.0: rainfall losses (losses.py; off by default); 11.1.0: breaklines (crest faces); 11.0.0: bridge cap on the upstream energy level; 10.8.0: bridges
 
 G = 9.81                 # spec constant g
@@ -829,7 +829,14 @@ def _run(d, bk, progress, cancel, say):
     def track(t):
         vel, _faces = trk.needs(t)
         qx, qy = eng.faces()
-        u, v = tracker.cell_velocity(qx, qy, h_now()) if vel else (None, None)
+        u = v = None
+        if vel:
+            hh = h_now()
+            eta = np.where(d.valid, hh + (d.z if bed is None else bed), np.nan)
+            # the host's n, as looking the grid up on a GPU would send it back up; one that changes
+            # with depth is the kernels' own
+            nn = d.n if d.depth_n is None else np.asarray(eng.grid("nm"), np.float64)
+            u, v = tracker.cell_velocity(qx, qy, hh, surface=(eta, nn, d.dx, hh))
         trk.sample(t, eng.grid("h"), u, v, faces=(qx, qy), z=bed)
 
     # the batch halts for each product sample due on its way (run_steps)

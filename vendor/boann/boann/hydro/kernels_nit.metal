@@ -1502,6 +1502,28 @@ inline nreal nit_speed(nreal q, NitFace f) {
     return (f.h > (nreal)NIT_H_VEL) ? fabs(q) / f.h : (nreal)0;
 }
 
+// the speed v of a face as the maps show it (Boann 17.0.7; why: kernels_acc9.metal a9_shown): no more
+// than NIT_FR_SHOWN times the wave speed, or the Manning speed of the face where the surface falls
+// by S (> 0) down the flow on both sides of the cell. n <= 0: no friction, no bound. The wave speed is
+// that of the water over the face's lowest sill, d (nit_deep), as at the gauges: a channel narrower
+// than the cell runs faster than the face's mean depth would let it (17.0.10).
+#define NIT_FR_SHOWN 2.0
+inline nreal nit_deep(constant Params& p, device const nreal* sill, nreal ef) {
+    nreal z = sill[0];
+    for (uint k = 1; k < p.r; ++k) {
+        if (sill[k] < z) z = sill[k];
+    }
+    return (ef > z) ? ef - z : (nreal)0;
+}
+inline nreal nit_shown(nreal v, NitFace f, nreal d, nreal S, nreal n) {
+    nreal w2 = (nreal)(NIT_FR_SHOWN * NIT_FR_SHOWN) * (nreal)NIT_G * d;
+    if (v * v <= w2 || n <= 0) return v;
+    nreal m = (S > 0) ? f.K * sqrt(S) / (n * f.h) : (nreal)0;
+    nreal w = sqrt(w2);
+    if (m > w) w = m;
+    return (v < w) ? v : w;
+}
+
 // every cell, on the state at the end of the step: maxima and arrival (spec "Outputs and maxima"),
 // and the next step's signal speed and storage rate
 kernel void k_track_nit(MF_ARGS_NIT) {
@@ -1527,6 +1549,17 @@ kernel void k_track_nit(MF_ARGS_NIT) {
     uint fx = j * (nx + 1u) + i;
     // speeds: the larger of each axis's two faces
     nreal ux = 0, uy = 0;
+    nreal vx = 0, vy = 0;                    // as shown (nit_shown)
+    nreal fl[4];                             // the surface's fall to the W, E, N, S neighbour
+    for (uint side = 0; side < 4u; ++side) {
+        bool xa = side < 2u;
+        bool hi = (side & 1u) != 0u;
+        bool edge = xa ? (hi ? i + 1u == nx : i == 0u) : (hi ? j + 1u == ny : j == 0u);
+        fl[side] = 0;
+        if (edge) continue;
+        uint o = xa ? (hi ? c + 1u : c - 1u) : (hi ? c + nx : c - nx);
+        if (ok[o] != 0) fl[side] = (ec - eta[o]) / dx;
+    }
     for (uint side = 0; side < 4u; ++side) {
         bool xa = side < 2u;
         bool hi = (side & 1u) != 0u;        // east / south
@@ -1535,20 +1568,31 @@ kernel void k_track_nit(MF_ARGS_NIT) {
         nreal q = xa ? qx[fi] : qy[fi];
         if (cst[C_W] < (nreal)1.0) q = qo[xa ? fi : ny * (nx + 1u) + fi];     // the state
         bool edge = xa ? (hi ? i + 1u == nx : i == 0u) : (hi ? j + 1u == ny : j == 0u);
-        nreal v = 0;
+        nreal v = 0, w = 0;
+        uint lo = (xa ? 0u : 2u) + (q > 0 ? 0u : 1u), to = (xa ? 0u : 2u) + (q > 0 ? 1u : 0u);
+        nreal S = (-fl[lo] < fl[to]) ? -fl[lo] : fl[to];     // the smaller fall down the flow
         if (edge) {
-            v = nit_speed(q, nit_face_p(p, sill, ec, dxf, dx));
+            NitFace f = nit_face_p(p, sill, ec, dxf, dx);
+            v = nit_speed(q, f);
+            w = nit_shown(v, f, nit_deep(p, sill, ec), S, nf[c]);
         } else {
             uint o = xa ? (hi ? c + 1u : c - 1u) : (hi ? c + nx : c - nx);
             if (ok[o] != 0) {
                 uint L = hi ? c : o, R = hi ? o : c;
                 nreal eL = eta[L], eR = eta[R];
-                nreal top = (eL > eR) ? eL : eR;
                 nreal ef = nit_face_level(p, cst, s, V, eL, eR, L, R, zb, sill, r, dx);
-                v = nit_speed(q, nit_face_p(p, sill, ef, dxf, dx));
+                NitFace f = nit_face_p(p, sill, ef, dxf, dx);
+                v = nit_speed(q, f);
+                w = nit_shown(v, f, nit_deep(p, sill, ef), S, (nreal)0.5 * (nf[c] + nf[o]));
             }
         }
-        if (xa) { if (v > ux) ux = v; } else { if (v > uy) uy = v; }
+        if (xa) {
+            if (v > ux) ux = v;
+            if (w > vx) vx = w;
+        } else {
+            if (v > uy) uy = v;
+            if (w > vy) vy = w;
+        }
     }
     nreal u = (ux > uy) ? ux : uy;
     rc[R_WSIG] = (h > (nreal)NIT_H_DRY) ? sqrt((nreal)NIT_G * h) + u : (nreal)0;
@@ -1604,7 +1648,7 @@ kernel void k_track_nit(MF_ARGS_NIT) {
     }
     rc[R_RATE] = rate;
     // maxima and arrival
-    nreal spd = sqrt(ux * ux + uy * uy);
+    nreal spd = sqrt(vx * vx + vy * vy);
     if (h > (nreal)NIT_H_DRY && ec > mc[M_ETA]) mc[M_ETA] = ec;
     if (h > mc[M_H]) { mc[M_H] = h; mc[M_TMAX] = tn; }
     if (spd > mc[M_VMAX]) mc[M_VMAX] = spd;

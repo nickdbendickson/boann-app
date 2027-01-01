@@ -63,7 +63,7 @@ S_WORDS = 32
 # The FV kernels' dry-tile skip on the GPU (Runner 3.90.0, Boann 5.5.0; MF_TILE in the kernels):
 # tiles of TILE x TILE cells, the state word that turns it on, and the switch. DAMSAFETY_MF_TILES=0
 # runs the whole window, which changes the time and nothing else.
-TILE = 16
+TILE = 8
 S_TILES = 18
 TILES_ENV = "DAMSAFETY_MF_TILES"
 

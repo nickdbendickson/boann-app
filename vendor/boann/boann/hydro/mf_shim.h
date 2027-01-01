@@ -20,7 +20,15 @@ struct uint2 {
     uint x, y;
 };
 
-#define kernel
+// A kernel is a function of this file alone, always built into the loop that calls it
+// (cpu_kernels_*.cpp hand it to their dispatcher as a template argument). Left as an ordinary
+// function the compiler kept the larger kernels out of line, and every cell of every dispatch paid
+// for a call that passes some thirty buffers. The arithmetic is the same, so no bit moves.
+#if defined(__GNUC__)
+#define kernel static inline __attribute__((always_inline))
+#else
+#define kernel static inline
+#endif
 #define device
 #define constant const
 #define thread
@@ -108,6 +116,19 @@ inline uint atomic_fetch_or_explicit(atomic_uint* a, uint v, mf_memory_order) {
 }
 extern "C" int mf_threads(int) { return 1; }
 #endif
+// The dry-tile skip of the finite-volume kernels on the CPU build (mf_dispatch in cpu_kernels_fv.cpp,
+// _fv2, _fv2h, _dg2): whether a thread of tile column tx in row y of a grid dispatch can do anything.
+// ton holds one mark per tile of ts x ts cells, ntx by nty of them. A cell thread works in a marked
+// tile; a face thread works when a cell beside its face is on, that is its own cell or the one to
+// the west (x-face) or north (y-face) of it. So the threads of a tile are called when it or the
+// tile west, north or north-west of it is marked. The closing row and column of the face grid
+// (y = wr, x = wc) belong to the last tile, as in mf_on.
+inline bool mf_tile_runs(const uint* ton, uint ntx, uint nty, uint ts, uint tx, uint y) {
+    uint ty = y / ts < nty ? y / ts : nty - 1u;
+    uint tn = y > 0u ? ((y - 1u) / ts < nty ? (y - 1u) / ts : nty - 1u) : ty;
+    uint tw = tx > 0u ? tx - 1u : tx;
+    return (ton[ty * ntx + tx] | ton[ty * ntx + tw] | ton[tn * ntx + tx] | ton[tn * ntx + tw]) != 0u;
+}
 template <typename T> inline T simd_sum(T v) { return v; }
 template <typename T> inline T simd_max(T v) { return v; }
 template <typename T> inline T simd_min(T v) { return v; }

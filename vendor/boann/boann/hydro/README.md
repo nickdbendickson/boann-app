@@ -335,7 +335,12 @@ The quadtree engines (`accq`, `fvq`) and the sub-grid FV do not sample.
 | `<resroot>_flowlines.csv` | `flowlines` (GeoJSON LineStrings with a `name`, or text lines `name x1 y1 x2 y2 ...`): discharge across each line, positive from its left to its right as drawn. The line is snapped to cell edges and sums the engine's own face fluxes, so it books the water the engine moves (on the test valley it matches the engine's section gauge within 0.2 %). NIT's lines follow its coarse cells. |
 
 Velocity is the cell's discharge over its depth (none under 1 cm); NIT's is the coarse cell's,
-spread over its fine cells, while depths are the fine grid's.
+spread over its fine cells, while depths are the fine grid's. ACC, accq and NIT show no speed over
+twice the wave speed `sqrt(g h)`, unless the surface falls down the flow on both sides of the cell
+steeply enough to drive steady (Manning) flow faster; then that speed is the bound (Boann 17.0.7; on NIT the depth is that over the lowest ground of the face since 17.0.10). They
+carry a discharge, which follows late where water thins within a few steps, and `q / h` read hundreds
+of m/s there for a moment. The same holds for `.maxVc` and `.maxDV`. Depths and the time step do not
+use the bound.
 
 ## Restart files and ensembles (Boann 10.4.0)
 

@@ -91,7 +91,7 @@ using namespace metal;
 //    -0, so a cell the skip never writes (it stays +0) matches a cell the full window writes.
 // 2. Water and numerical influence move at most one cell per step (one faces-and-cont sweep,
 //    and a face reads only its two cells): R = 1. An unmarked tile is at least
-//    MF_TILE * MF_TILE_RING + 1 = 17 cells from every seed, and 17 > 8 * 1.
+//    MF_TILE * MF_TILE_RING + 1 = 9 cells from every seed, and 9 > 8 * 1.
 // 3. Face fluxes are scratch. A face is computed when either cell beside it is on, so an on
 //    cell's fluxes are rewritten by k_faces_fv before k_cont_fv reads them. An off cell is not
 //    read.
@@ -102,7 +102,9 @@ using namespace metal;
 // may have moved, and ton is not cleared between batches). k_tgrow_fv then sets S_TILES to 2,
 // and a later redraw of the same batch does not re-read a cell whose tile was off. Thread
 // (0, 0) still marks every source. k_tclear_fv still runs.
-#define MF_TILE 16u
+// Tiles of 8 cells since Boann 17.0.9 (16 before): the ring of dry cells that runs around a flood
+// is half as wide. The result is the same bit for bit with any tile size the chunk fits.
+#define MF_TILE 8u
 #define MF_TILE_RING 1u
 
 struct Params {

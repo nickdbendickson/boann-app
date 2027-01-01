@@ -94,7 +94,7 @@ using namespace metal;
 #define MF_FIXR 1.0e-3f
 #define MF_FIXN 16384.0f
 
-// Dry-tile skip. Same tiles as FV1 (MF_TILE 16, state word 18), with a wider reach.
+// Dry-tile skip. Same tiles as FV1 (MF_TILE 8, state word 18), with a wider reach.
 // Exact when all three hold (tests/test_boann_fv_tiles.py, bit for bit):
 // 1. A cell with h = hu = hv = 0 between dry cells stays exactly 0. It reconstructs eta = z,
 //    so a dry-dry face's minmod eta-slope is a minmod of bed differences. A wet neighbour only
@@ -106,16 +106,17 @@ using namespace metal;
 //    the depth update is the flux and a non-positive depth is stored as +0 with momentum
 //    cleared, so the cell stays +0, matching a cell the skip never writes.
 // 2. Two stages per step, each a faces-and-cont sweep, so influence moves one cell per stage:
-//    R = 2. The slope reads one more neighbour (stencil 2). A chunk of 4 with a 1-tile ring
-//    covers 4 * 2 + 2 = 10 cells, and an off cell is at least MF_TILE * MF_TILE_RING + 1 = 17
-//    cells from a seed.
+//    R = 2. The slope reads one more neighbour (stencil 2). A chunk of 3 with a 1-tile ring
+//    covers 3 * 2 + 2 = 8 cells, and an off cell is at least MF_TILE * MF_TILE_RING + 1 = 9
+//    cells from a seed. The one-stage step (fv2h) moves one cell a step and reads one more:
+//    a chunk of 7 covers 7 + 1 = 8 cells.
 // 3. h0, hu0, hv0 and hs are written by k_save_fv2 at the start of a stage, and the face fluxes
 //    by k_faces_fv2, before k_cont_fv2 reads them. A face runs when either cell beside it is on,
 //    so an on cell never reads a flux the skip left stale. An off cell is dry, so the hs a
 //    neighbour would read is 0, the same as its depth.
 // Reductions still include every lane, with a dry cell's values. The host sets S_TILES to 1
 // once per batch so the first redraw reads every cell; k_tgrow_fv2 then sets it to 2.
-#define MF_TILE 16u
+#define MF_TILE 8u
 #define MF_TILE_RING 1u
 
 struct Params {

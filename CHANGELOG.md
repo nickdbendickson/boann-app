@@ -2,6 +2,15 @@
 
 ## 0.7.0
 
+- Boann 17.0.11 (boann repo 1ecc594), was 17.0.6. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. Screen and Everyday stay acc: their depths, extents
+  and arrival times do not move, but peak velocity and depth x velocity can (17.0.7): where
+  water thinned within a few steps ACC showed a late discharge over the new, thin depth, up
+  to hundreds of m/s, and a class that rested on that speed can drop. Final stays fv: those
+  depths do not move further (the FREE-edge spike was 17.0.5). FV1, FV2, fv2h and DG2 run
+  faster with the same results (17.0.8, 17.0.9) except DG2 with `padaptive`. NIT peak speeds
+  in a channel narrower than its cell are no longer cut (17.0.10). 17.0.11 is the float64
+  sub-grid FV reference only; no run uses it. Screen, Everyday and Final stay acc, acc and fv.
 - Boann 17.0.6 (boann repo 52fb19f), was 17.0.4. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. Results of existing studies move only where an fv,
   quadtree fv, dg2 or subfv study lets water reach a FREE edge slower than its own waves while
