@@ -9,40 +9,29 @@
 // the kernel is a template argument, so the compiler inlines it into the loop.
 // fxs / fys (the thin-film face bed terms, Boann 9.0.0) are buffers 24 and 25; tseed / ton (uint)
 // are the dry-tile skip, buffers 26 and 27; Params is bound at 28.
-// ton: the dry-tile skip's marks (mf_run_batch_tiles), for a kernel that does nothing outside the
-// marked tiles and the faces beside them (mf_on, mf_face_x, mf_face_y). The threads of every other
-// tile are then not called at all (mf_tile_runs, mf_shim.h): they would return at once, and take
-// part in the totals with zeros only, so this changes the time and not a bit of the result.
-// nullptr: every thread, as the GPU dispatches them.
+// pl: the plan of the rows for the tile marks now drawn (mf_run_batch_tiles; mf_plan in mf_shim.h),
+// for a kernel that does nothing outside the marked tiles and the faces beside them (mf_on,
+// mf_face_x, mf_face_y). The threads of every other tile are then not called at all: they would
+// return at once, and take part in the totals with zeros only, so this changes the time and not a
+// bit of the result. nullptr: every thread, as the GPU dispatches them. Either way mf_rows shares
+// the rows between the cores (Boann 17.1.3).
 template <void (*K)(const float*, const float*, float*, float*, float*, float*, float*, float*,
                     float*, float*, const uchar*, const uint*, const uint*, const uint*,
                     const float*, const float*, uint*, uint*, float*, float*, float*, float*,
                     float*, float*, float*, float*, uint*, uint*, const Params&, uint2)>
-static void mf_dispatch(void** b, const Params& p, uint w, uint hgt, const uint* ton = nullptr) {
-    const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
-    MF_PAR_FOR
-    for (uint y = 0; y < hgt; ++y) {
-        for (uint x0 = 0, x1 = w; x0 < w; x0 = x1) {
-            x1 = w;
-            if (ton != nullptr) {                  // one tile's columns of this row
-                uint tx = x0 / MF_TILE;
-                x1 = tx + 1u < ntx ? (tx + 1u) * MF_TILE : w;
-                if (!mf_tile_runs(ton, ntx, nty, MF_TILE, tx, y)) {
-                    continue;
-                }
-            }
-            for (uint x = x0; x < x1; ++x) {
-                uint2 g = {x, y};
-                K((const float*)b[0], (const float*)b[1], (float*)b[2], (float*)b[3],
-                  (float*)b[4], (float*)b[5], (float*)b[6], (float*)b[7], (float*)b[8],
-                  (float*)b[9], (const uchar*)b[10], (const uint*)b[11], (const uint*)b[12],
-                  (const uint*)b[13], (const float*)b[14], (const float*)b[15], (uint*)b[16],
-                  (uint*)b[17], (float*)b[18], (float*)b[19], (float*)b[20], (float*)b[21],
-                  (float*)b[22], (float*)b[23], (float*)b[24], (float*)b[25], (uint*)b[26],
-                  (uint*)b[27], p, g);
-            }
+static void mf_dispatch(void** b, const Params& p, uint w, uint hgt, const mf_plan* pl = nullptr) {
+    mf_rows(pl, w, hgt, [&](uint y, uint x0, uint x1) {
+        for (uint x = x0; x < x1; ++x) {
+            uint2 g = {x, y};
+            K((const float*)b[0], (const float*)b[1], (float*)b[2], (float*)b[3],
+              (float*)b[4], (float*)b[5], (float*)b[6], (float*)b[7], (float*)b[8],
+              (float*)b[9], (const uchar*)b[10], (const uint*)b[11], (const uint*)b[12],
+              (const uint*)b[13], (const float*)b[14], (const float*)b[15], (uint*)b[16],
+              (uint*)b[17], (float*)b[18], (float*)b[19], (float*)b[20], (float*)b[21],
+              (float*)b[22], (float*)b[23], (float*)b[24], (float*)b[25], (uint*)b[26],
+              (uint*)b[27], p, g);
         }
-    }
+    });
 }
 
 extern "C" {
@@ -82,6 +71,7 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
     const uint ntx = (p.wc + MF_TILE - 1u) / MF_TILE, nty = (p.wr + MF_TILE - 1u) / MF_TILE;
     const uint* ton = (const uint*)b[27];
     long long run = 0;
+    mf_plan plan;
     size_t cells = (size_t)p.wr * p.wc;
     if (chunk < 1) chunk = nsteps > 0 ? nsteps : 1;
     for (int s = 0; s < nsteps; ++s) {
@@ -89,6 +79,7 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
             mf_dispatch<k_tclear_fv>(b, p, ntx, nty);
             mf_dispatch<k_tseed_fv>(b, p, p.wc, p.wr);
             mf_dispatch<k_tgrow_fv>(b, p, ntx, nty);
+            plan.build(ton, ntx, nty, MF_TILE, p.wc, p.wr, mf_threads(0));   // the rows, for these marks
             cells = 0;
             for (uint ty = 0; ty < nty; ++ty) {
                 for (uint tx = 0; tx < ntx; ++tx) {
@@ -106,13 +97,13 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
             mf_dispatch<k_culv_apply>(b, p, 1, 1);
         }
         if (p.ndep != 0u) mf_dispatch<k_ndep_fv>(b, p, p.wc, p.wr);   // Boann 14.6.0 (_fv_plan)
-        mf_dispatch<k_faces_fv>(b, p, p.wc + 1, p.wr + 1, ton);
+        mf_dispatch<k_faces_fv>(b, p, p.wc + 1, p.wr + 1, &plan);
         if (nsh != 0u) {                       // links that share cells
             mf_dispatch<k_culv_room>(b, p, nsh, 1);
             mf_dispatch<k_culv_draw>(b, p, 1, 1);
             mf_dispatch<k_culv_book>(b, p, p.n_culv, 1);
         }
-        mf_dispatch<k_cont_fv>(b, p, p.wc, p.wr, ton);
+        mf_dispatch<k_cont_fv>(b, p, p.wc, p.wr, &plan);
         mf_dispatch<k_end_fv>(b, p, 1, 1);
         run += (long long)cells;
     }

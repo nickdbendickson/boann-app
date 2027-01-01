@@ -48,6 +48,22 @@
 using namespace metal;
 #define B(i) [[buffer(i)]]
 #define GID [[thread_position_in_grid]]
+// A shared word that the threads of a dispatch only raise (the next step's wave speed, a side of the
+// wet box, a tile's mark) or only lower is read first, and the atomic is done only when this
+// thread's value would move the word (Boann 17.1.2). The word moves one way within a dispatch, so a
+// value that does not move the word as read cannot move the word as it now is: the word ends as it
+// did when every SIMD group did the atomic. Far fewer atomics on one address. mf_shim.h (the CPU
+// build) and ocl_shim.h (OpenCL) do the same under these names. No kernel reads what they return.
+inline uint mf_fetch_max(device atomic_uint* a, uint v) {
+    uint o = atomic_load_explicit(a, memory_order_relaxed);
+    return v > o ? atomic_fetch_max_explicit(a, v, memory_order_relaxed) : o;
+}
+inline uint mf_fetch_min(device atomic_uint* a, uint v) {
+    uint o = atomic_load_explicit(a, memory_order_relaxed);
+    return v < o ? atomic_fetch_min_explicit(a, v, memory_order_relaxed) : o;
+}
+#define atomic_fetch_max_explicit(a, v, o) mf_fetch_max((a), (v))
+#define atomic_fetch_min_explicit(a, v, o) mf_fetch_min((a), (v))
 #endif
 
 #define MF_NODATA (-9999.0f)
@@ -114,10 +130,34 @@ using namespace metal;
 //    by k_faces_fv2, before k_cont_fv2 reads them. A face runs when either cell beside it is on,
 //    so an on cell never reads a flux the skip left stale. An off cell is dry, so the hs a
 //    neighbour would read is 0, the same as its depth.
-// Reductions still include every lane, with a dry cell's values. The host sets S_TILES to 1
+// Reductions still include every lane of a group that works, with a dry cell's values (a group
+// that is all idle returns ahead of them: MF_IDLE_RETURN, 17.1.2). The host sets S_TILES to 1
 // once per batch so the first redraw reads every cell; k_tgrow_fv2 then sets it to 2.
 #define MF_TILE 8u
 #define MF_TILE_RING 1u
+// Threads with nothing to do return before the kernel's reductions (Boann 17.1.2): they would add
+// only zeros to them and write nothing. A SIMD group (Metal) or a subgroup (OpenCL) returns only
+// when every thread of it is idle, so a group that goes on still holds all its threads, and its
+// sums and its first thread are what they were: an idle thread beside a busy one goes on with its
+// zeros as before. The vote is reached by every thread of the group (the tests ahead of it are the
+// same for all). On the CPU build and an OpenCL device without subgroups a thread is its own group.
+#if defined(MF_CL_SUBGROUPS)
+#define MF_IDLE_RETURN(idle) if (sub_group_all((idle) ? 1 : 0) != 0) { return; }
+#elif defined(MF_CPU)
+#define MF_IDLE_RETURN(idle) if (idle) { return; }
+#else
+#define MF_IDLE_RETURN(idle) if (simd_all(idle)) { return; }
+#endif
+// The dry shortcuts of the face and cell kernels leave out work whose result is known (nothing passes
+// between two dry cells; a dry cell that nothing reaches stays dry):
+// MF_DRY_EXIT(c) is c. A build with MF_DRY_FULL defined takes the full path everywhere;
+// tests/test_boann_dry_exit.py builds both and compares every result file byte for byte, so a later
+// change to the full path cannot part from a shortcut unseen.
+#if defined(MF_DRY_FULL)
+#define MF_DRY_EXIT(c) false
+#else
+#define MF_DRY_EXIT(c) (c)
+#endif
 
 struct Params {
     uint nx, ny;
@@ -574,24 +614,26 @@ inline bool mf_on(device const uint* st, device const uint* ton, uint gx, uint g
     return ton[ty * ntx + tx] != 0u;
 }
 
-inline bool mf_face_x(device const uint* st, device const uint* ton, uint gx, uint gy,
+// an x-face / y-face runs when either cell beside it is on, so a face on the edge of an on tile
+// is still computed and its flux is rewritten before the on cell reads it. `on` is the thread's own
+// mark, mf_on of (gx, gy). The cell west or north of the thread lies in the thread's own tile and
+// has that mark, unless the thread is in the tile's first column or row: only there is a second
+// tile looked up (Boann 17.1.2; before, every thread looked up both cells of both its faces). The
+// closing face (gx = wc, gy = wr) belongs to the window's last tile, as the cell before it does.
+inline bool mf_face_x(bool on, device const uint* st, device const uint* ton, uint gx, uint gy,
                       constant Params& p) {
     if (gy >= p.wr) {
         return false;
     }
-    bool right = mf_on(st, ton, gx, gy, p);
-    bool left = gx > 0u && mf_on(st, ton, gx - 1u, gy, p);
-    return left || right;
+    return on || (gx % MF_TILE == 0u && gx > 0u && mf_on(st, ton, gx - 1u, gy, p));
 }
 
-inline bool mf_face_y(device const uint* st, device const uint* ton, uint gx, uint gy,
+inline bool mf_face_y(bool on, device const uint* st, device const uint* ton, uint gx, uint gy,
                       constant Params& p) {
     if (gx >= p.wc) {
         return false;
     }
-    bool south = mf_on(st, ton, gx, gy, p);
-    bool north = gy > 0u && mf_on(st, ton, gx, gy - 1u, p);
-    return north || south;
+    return on || (gy % MF_TILE == 0u && gy > 0u && mf_on(st, ton, gx, gy - 1u, p));
 }
 
 // -- breaklines (FV2, Boann 14.10.0; FV1's crest-face rules of 11.1.0) -------------------------
@@ -1601,8 +1643,10 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
     float g = p.g;
     float outflow = 0.0f;
     float wlin = 0.0f;               // water in through a water-level edge
-    bool xon = mf_face_x(st, ton, gid.x, gid.y, p);
-    bool yon = mf_face_y(st, ton, gid.x, gid.y, p);
+    const bool on = mf_on(st, ton, gid.x, gid.y, p);
+    bool xon = mf_face_x(on, st, ton, gid.x, gid.y, p);
+    bool yon = mf_face_y(on, st, ton, gid.x, gid.y, p);
+    MF_IDLE_RETURN(!xon && !yon)
 
     if (xon) {                        // x-face at (row r, face column c), 0..nx
         uint f = r * (nx + 1u) + c;
@@ -1612,7 +1656,11 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
         if (c > 0u && c < nx) {       // interior face between l and rr
             uint l = r * nx + c - 1u;
             uint rr = l + 1u;
-            if (ok[l] != 0 && ok[rr] != 0) {
+            // between two dry cells nothing passes (Boann 17.1.2, as FV1 and fv2h): both
+            // reconstructed face depths are 0 whatever the cells one step further out hold, so the
+            // flux below would come out 0 too. A crest, structure or bridge face still runs in full
+            if (ok[l] != 0 && ok[rr] != 0 &&
+                !MF_DRY_EXIT(h[l] <= 0.0f && h[rr] <= 0.0f && (ok[l] & (MF_OK_CX | MF_OK_BX)) == 0u)) {
                 // x-slopes of L and R, computed inline from their own x-neighbours
                 bool hlL = (c > 1u) && ok[l - 1u] != 0;          // L's left neighbour
                 Slp sL = mf_slopes(z, h, hu, hv, l, (c > 1u) ? l - 1u : l, rr, hlL, true,
@@ -1733,7 +1781,8 @@ kernel void k_faces_fv2(MF_ARGS_FV2) {
         if (r > 0u && r < ny) {
             uint u = (r - 1u) * nx + c;
             uint d = u + nx;
-            if (ok[u] != 0 && ok[d] != 0) {
+            if (ok[u] != 0 && ok[d] != 0 &&
+                !MF_DRY_EXIT(h[u] <= 0.0f && h[d] <= 0.0f && (ok[u] & (MF_OK_CY | MF_OK_BY)) == 0u)) {
                 // y-slopes of U and D, computed inline from their own y-neighbours (stride nx)
                 bool hlU = (r > 1u) && ok[u - nx] != 0;          // U's up neighbour
                 Slp sU = mf_slopes(z, h, hu, hv, u, (r > 1u) ? u - nx : u, d, hlU, true,
@@ -1864,13 +1913,16 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     uint ny = p.ny;
     uint r = p.r0 + gid.y;
     uint c = p.c0 + gid.x;
-    // a skipped cell stays exactly dry and joins the stage-1 reductions with zeros (see MF_TILE).
-    // Stage 0 has no reduction: every thread returns together, on or off.
+    // a skipped cell stays exactly dry: it returns here when its whole group is idle, and otherwise
+    // joins the stage-1 reductions with zeros (see MF_TILE). Stage 0 has no reduction: every thread
+    // returns together, on or off.
+    const bool on = mf_on(st, ton, gid.x, gid.y, p);
+    MF_IDLE_RETURN(!on)
     float hL = 0.0f;
     float clip = 0.0f;
     float wcell = 0.0f;
     uint i = r * nx + c;
-    if (mf_on(st, ton, gid.x, gid.y, p)) {
+    if (on) {
     uint fx = r * (nx + 1u) + c;
     float dx = p.dx;
     float g = p.g;
@@ -1878,6 +1930,13 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     // stage-start depths (hs, saved by k_save_fv2): this kernel writes h in place, so a neighbour's h
     // may already hold its new value here; hs never does, whatever order the cells run in
     float h0c = hs[i];
+    float hSt = 0.0f, huSt = 0.0f, hvSt = 0.0f;   // this stage's state, before the blend
+    float hR = 0.0f;                 // with rain: this stage's depth, its rounding kept (mf_add_rk)
+    // A dry cell that no face brings water to, with no source and no rain, ends the stage with no
+    // water and so with no momentum (Boann 17.1.2): its slopes, bed terms and momentum fluxes are
+    // not worked out, as they were only to be thrown away. Most cells of a marked tile are such.
+    if (!MF_DRY_EXIT(p.rain == 0u && h0c == 0.0f && src[i] == 0.0f && fxh[fx] == 0.0f &&
+                     fxh[fx + 1u] == 0.0f && fyh[i] == 0.0f && fyh[i + nx] == 0.0f)) {
     float etaI = z[i] + h0c;
     // the cell's own eta-slopes, recomputed inline (consistent with k_faces_fv2's reconstruction)
     bool hlx = (c > 0u) && ok[i - 1u] != 0;
@@ -2031,16 +2090,15 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     // a fixed point of either stage (F(U + dt g h S) = U, the FV1 balance), so normal depth comes
     // out exact. Friction applied to the blended U^{n+1} after the predictor's (the form before
     // 8.9.0) is the one that doubled it: a steady momentum of (2 + a) / (3 + 2a) of the true one.
-    float hSt = h0c + dh + srcterm;
-    float huSt = hu[i] + dhu;
-    float hvSt = hv[i] + dhv;
+    hSt = h0c + dh + srcterm;
+    huSt = hu[i] + dhu;
+    hvSt = hv[i] + dhv;
     if (p.n_culv != 0u && src[i] < 0.0f && hSt > 0.0f) {
         // a culvert inlet cell: the water drawn takes its share of the stage's momentum (FV1)
         float f = hSt / (hSt - srcterm);
         huSt *= f;
         hvSt *= f;
     }
-    float hR = 0.0f;                 // with rain: this stage's depth, its rounding kept (mf_add_rk)
     if (p.rain != 0u) {
         // rainfall on every valid cell, wet or dry (FV1's; p.rain 2: the cell's share, losses.py)
         float rd = sf[S_RAIN] * dt;
@@ -2084,6 +2142,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
         huSt = 0.0f;                 // blend below divides an unretarded discharge by a film:
         hvSt = 0.0f;                 // 89 m/s in a 0.1 mm cell on the valley deck)
     }
+    }   // not a dry cell left alone
     float huL, hvL;
     if (stage == 0u) {               // predictor: U* = F(U^n + dt L(U^n) + source)
         hL = p.rain != 0u ? hR : hSt;
@@ -2128,7 +2187,7 @@ kernel void k_cont_fv2(MF_ARGS_FV2) {
     if (stage == 0u) {
         return;
     }
-    if (mf_on(st, ton, gid.x, gid.y, p)) {
+    if (on) {
     float th = (p.t0 + sf[S_T] + dt) / 3600.0f;
     float vmagn = 0.0f;
     if (hL > MF_HVEL) {
@@ -2526,8 +2585,10 @@ kernel void k_faces_fv2h(MF_ARGS_FV2) {
     uint nx = p.nx, ny = p.ny;
     uint r = p.r0 + gid.y, c = p.c0 + gid.x;
     float outflow = 0.0f, wlin = 0.0f;
-    bool xon = mf_face_x(st, ton, gid.x, gid.y, p);
-    bool yon = mf_face_y(st, ton, gid.x, gid.y, p);
+    const bool on = mf_on(st, ton, gid.x, gid.y, p);
+    bool xon = mf_face_x(on, st, ton, gid.x, gid.y, p);
+    bool yon = mf_face_y(on, st, ton, gid.x, gid.y, p);
+    MF_IDLE_RETURN(!xon && !yon)
     float tm = p.t0 + sf[S_T];
     uint i = r * nx + c;                       // the thread's cell, the + side of both its faces
     bool gr = r < ny, gc = c < nx;
@@ -2536,8 +2597,8 @@ kernel void k_faces_fv2h(MF_ARGS_FV2) {
     C1 qN = mf_cell(z, h, hu, hv, ok, i - nx, gc && r > 0u);
     bool inC = qC.on, inW = xon && qW.on, inN = yon && qN.on;
     // between two dry cells nothing passes and the bed terms are 0 (MF_TILE's rule 1)
-    bool xgo = xon && (c == 0u || c == nx || qC.h > 0.0f || (inW && qW.h > 0.0f));
-    bool ygo = yon && (r == 0u || r == ny || qC.h > 0.0f || (inN && qN.h > 0.0f));
+    bool xgo = xon && !MF_DRY_EXIT(!(c == 0u || c == nx || qC.h > 0.0f || (inW && qW.h > 0.0f)));
+    bool ygo = yon && !MF_DRY_EXIT(!(r == 0u || r == ny || qC.h > 0.0f || (inN && qN.h > 0.0f)));
     H1 C;
     if (inC && (xgo || ygo)) {
         C1 qE = mf_cell(z, h, hu, hv, ok, i + 1u, c + 1u < nx);
@@ -2646,17 +2707,26 @@ kernel void k_cont_fv2h(MF_ARGS_FV2) {
     uint r = p.r0 + gid.y;
     uint c = p.c0 + gid.x;
     // a skipped cell is far from water: it stays exactly dry (depth 0, nothing clipped, no
-    // maximum) and takes part in the SIMD-group reductions below with those zeros (see MF_TILE)
+    // maximum). It returns here when its whole group is idle (MF_IDLE_RETURN), and otherwise takes
+    // part in the SIMD-group reductions below with those zeros (see MF_TILE)
+    const bool on = mf_on(st, ton, gid.x, gid.y, p);
+    MF_IDLE_RETURN(!on)
     float hn = 0.0f;
     float clip = 0.0f;
     float wcell = 0.0f;
-    if (mf_on(st, ton, gid.x, gid.y, p)) {
+    if (on) {
     uint i = r * nx + c;
     uint fx = r * (nx + 1u) + c;      // left x-face of the cell; right is fx+1
     float dx = p.dx;
     float g = p.g;
 
     float h0 = h[i];
+    float hun = 0.0f;
+    float hvn = 0.0f;
+    // A dry cell that no face brings water to, with no source and no rain, stays dry (Boann 17.1.2):
+    // the update below ends at the same three zeros, after work that is thrown away.
+    if (!MF_DRY_EXIT(p.rain == 0u && h0 == 0.0f && src[i] == 0.0f && fxh[fx] == 0.0f &&
+                     fxh[fx + 1u] == 0.0f && fyh[i] == 0.0f && fyh[i + nx] == 0.0f)) {
     // the bed source is already in the normal momentum fluxes, per side (k_faces_fv2h, mf_side): the
     // cell is the - side of its right / south face (fxhu, fyhv) and the + side of its left / north
     // face (hu0, hv0)
@@ -2674,8 +2744,8 @@ kernel void k_cont_fv2h(MF_ARGS_FV2) {
     } else {
         hn = h0 + dh + src[i] * dt / (dx * dx) + sf[S_RAIN] * dt;
     }
-    float hun = hu[i] + dhu;
-    float hvn = hv[i] + dhv;
+    hun = hu[i] + dhu;
+    hvn = hv[i] + dhv;
     if (p.n_culv != 0u && src[i] < 0.0f && hn > 0.0f) {
         // a culvert inlet cell: the water drawn takes its share of the cell's momentum
         float hpre = hn - src[i] * dt / (dx * dx);
@@ -2732,6 +2802,7 @@ kernel void k_cont_fv2h(MF_ARGS_FV2) {
             }
         }
     }
+    }   // not a dry cell left alone
     if (ok[i] == 0) {
         hn = 0.0f; hun = 0.0f; hvn = 0.0f;
     }

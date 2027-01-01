@@ -2,6 +2,12 @@
 
 ## 0.7.0
 
+- Boann 17.1.4 (boann repo 70a336e), was 17.0.11. What each version changed is in
+  `vendor/boann/boann/hydro/version.py`. 17.1.0 adds automatic crests (`autocrest`, off by
+  default); the app does not write the word, so no study uses it. NIT, accq and fvq stop on
+  it. 17.1.1 cuts sub-grid FV memory. 17.1.2–17.1.4 run faster on the CPU (and 17.1.2 on the
+  GPU too) with the same result files. Screen, Everyday and Final stay acc, acc and fv.
+  Existing studies' depths, extents, arrivals and speeds do not move.
 - Boann 17.0.11 (boann repo 1ecc594), was 17.0.6. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. Screen and Everyday stay acc: their depths, extents
   and arrival times do not move, but peak velocity and depth x velocity can (17.0.7): where

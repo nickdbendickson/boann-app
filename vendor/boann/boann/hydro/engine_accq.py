@@ -46,6 +46,7 @@ import time
 import numpy as np
 
 from . import acc9_backend as ab
+from . import autocrest as atc
 from . import bc9
 from . import breakline as bl
 from . import bridge as br
@@ -594,6 +595,9 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
         if log:
             log(msg)
     d = e9.Deck(par_path)
+    why = atc.refuse(d.par, "quadtree ACC")
+    if why:
+        raise EngineError(why)
     dio.enforce_si(d.par, d.wd)                          # SI gate: not CLI-only (L1)
     refuse(d)
     fvdeck.refuse_restart(d, "quadtree ACC", "accq", say)

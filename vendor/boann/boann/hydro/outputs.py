@@ -1256,6 +1256,44 @@ def manifest_warnings(stats, mass_pct, crs, tif=False, geojson=False):
 
 # -- the post-run pass -----------------------------------------------------------------------
 
+READ_AT_ONCE = 1 << 22             # bytes of a result grid's text turned into numbers at a time
+
+
+def _grid_values(f, hdr):
+    """The numbers of an ASCII grid's body, f standing just past its header, as one float64 array.
+    The text is read READ_AT_ONCE bytes at a time into the array the header sizes (Boann 17.1.1):
+    the whole body split into Python numbers at once took about nine times the grid's own memory,
+    which a 2 m grid of a long valley does not have. The values are the same; a body that does not
+    hold the header's count is read whole, as before, and the caller reports it."""
+    start = f.tell()
+    try:
+        n = int(hdr["nrows"]) * int(hdr["ncols"])
+        size = os.fstat(f.fileno()).st_size - start
+    except (KeyError, ValueError, OverflowError, OSError):
+        n = size = 0
+    if 0 < n <= (size + 1) // 2:
+        a = np.empty(n, np.float64)
+        k, carry = 0, b""
+        while k <= n:
+            chunk = f.read(READ_AT_ONCE)
+            words = (carry + chunk).split()
+            carry = b""
+            if chunk and not chunk[-1:].isspace() and words:
+                carry = words.pop()                       # a number cut by the end of the chunk
+            if k + len(words) > n:
+                k = n + 1                                 # too many: the whole-body read says how many
+                break
+            a[k:k + len(words)] = np.array(words, np.float64)
+            k += len(words)
+            if not chunk:
+                break
+        if k == n:
+            return a
+        del a
+        f.seek(start)
+    return np.array(f.read().split(), np.float64)
+
+
 def read_grid_raw(path):
     """(grid, xll, yll, dx, nodata) of an ASCII result grid: the values exactly as written (no
     NODATA -> NaN folding) plus the declared nodata_value. read_grid folds both a declared-NODATA
@@ -1271,10 +1309,9 @@ def read_grid_raw(path):
                 f.seek(pos)
                 break
             hdr[parts[0].decode().lower()] = float(parts[1])
-        body = f.read()
+        a = _grid_values(f, hdr)
     ny, nx = int(hdr["nrows"]), int(hdr["ncols"])
     dx = hdr["cellsize"]
-    a = np.array(body.split(), np.float64)
     if a.size != ny * nx:
         raise ValueError("{}: {} values for {} x {}".format(path, a.size, ny, nx))
     a = a.reshape(ny, nx)
@@ -1333,11 +1370,16 @@ def post_run(par_path, stats, solver=None, products=None, command=None, started=
 
     def made(ext):
         return os.path.isfile(root + ext) and os.path.basename(root) + ext not in old
+    # Boann 17.1.1: the grids are held only for a product made from them; with none asked for each
+    # is still read, so that a grid that cannot be is named in run.json, and then let go
+    keep = bool(want & {"tif", "nc", "geojson"})
     for ext, name, units, desc in GRIDS:
         p = root + ext
         if made(ext):
             try:
                 grids[ext] = read_grid(p)
+                if not keep:
+                    del grids[ext]                   # read to see that it can be: nothing uses it
             except (OSError, ValueError, KeyError) as e:
                 # Boann 14.13.2: a corrupt or truncated result grid must not crash post-processing
                 # (which would lose run.json and every warning with it). Skip its conversions, keep

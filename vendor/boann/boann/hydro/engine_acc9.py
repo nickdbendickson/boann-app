@@ -28,6 +28,7 @@ import time
 import numpy as np
 
 from . import acc9_backend as ab
+from . import autocrest as atc
 from . import bc9
 from . import bridge as br
 from . import breach_trigger
@@ -303,6 +304,14 @@ class Deck:
                 raise EngineError(str(e))
             except OSError as e:
                 raise EngineError("cannot read the breakline file: {}".format(e))
+        if atc.asked(par):                  # automatic crests (autocrest.py), off unless asked for
+            try:
+                self.crest = atc.load(par, self.wd, self.grid, self.z, self.crest,
+                                      notes=self.breakline_warnings)
+            except bl.BreaklineError as e:
+                raise EngineError(str(e))
+            except (OSError, ValueError) as e:
+                raise EngineError("cannot read the autocrest DEM: {}".format(e))
 
         # weirs, roads, gates and pumps (structure.py): face laws on crest faces; pumps ride on
         # the culvert link after the culverts

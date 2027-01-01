@@ -423,14 +423,16 @@ def _dg2_plan(p):
     faces = (p.wc + 1, p.wr + 1, 1)
     cells = (p.wc, p.wr, 1)
     # one SSP-RK2 step: predictor sweep (stage 0), then corrector sweep (stage 1), then close.
-    # k_save_dg2 copies U^n once at stage 0; k_limit_dg2 is a no-op when Params.limiter is 0.
+    # k_save_dg2 copies U^n once at stage 0, so only the predictor calls it (the corrector's call
+    # returned at once in every thread and was dropped in Boann 17.1.2); k_limit_dg2 is a no-op
+    # when Params.limiter is 0.
     # The culverts' plan follows the predictor's k_begin_dg2, only when the deck has them.
     return [("k_stage_p_dg2", one), ("k_begin_dg2", one)] + (
             [("k_culv_plan_dg2", one)] if getattr(p, "n_culv", 0) else []) + (
             [("k_ndep_dg2", cells)] if p.ndep else []) + [("k_save_dg2", cells),
             ("k_limit_dg2", cells), ("k_faces_dg2", faces)] + settle_plan(p, "_dg2", False) + [
             ("k_cont_dg2", cells),
-            ("k_stage_c_dg2", one), ("k_begin_dg2", one), ("k_save_dg2", cells),
+            ("k_stage_c_dg2", one), ("k_begin_dg2", one),
             ("k_limit_dg2", cells), ("k_faces_dg2", faces)] + settle_plan(p, "_dg2") + [
             ("k_cont_dg2", cells)] + (
             # Boann 14.6.0: the Wu eddy viscosity after the corrector (only when asked)

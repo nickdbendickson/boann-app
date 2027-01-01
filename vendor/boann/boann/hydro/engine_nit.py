@@ -61,6 +61,7 @@ from . import nit_terrain as nterr
 from . import nit_backend as nb
 from . import downscale as dsc
 from . import backends as be
+from . import autocrest as atc
 from . import bc9
 from . import culvert as cv
 from . import losses
@@ -157,6 +158,9 @@ class Deck:
         def path(key):
             v = par.get(key)
             return os.path.join(wd, str(v)) if v and v is not True else None
+        why = atc.refuse(par, "NIT")
+        if why:
+            raise EngineError(why)
         if path("breaklinefile"):
             raise EngineError("Boann NIT does not run breaklines (breaklinefile) yet: its coarse "
                               "faces carry sub-grid conveyance tables, not a single crest. Use ACC "

@@ -12,6 +12,7 @@
     boann DECK.par [--solver ...] [--backend ...] [-v]   the old short form of run (_legacy)
 """
 import argparse
+import gc
 import importlib
 import json
 import math
@@ -451,6 +452,10 @@ def run(par_path, solver=None, backend=None, limiter=None, progress=False, quiet
         outputs.ACTIVE = None
         outputs.EARLIER = {}
         restart.RESUME = restart.CASE = restart.SAY = None
+        # Boann 17.1.1: an engine's grids hang in reference cycles (its own closures) and stayed
+        # in memory, with the run over, while the result grids were read back for run.json: about
+        # 50 bytes a fine cell of a sub-grid FV run. Let them go now.
+        gc.collect()
         if profile:
             if was is None:
                 os.environ.pop(backends.PROFILE_ENV, None)
