@@ -123,11 +123,12 @@ against the 12.0.0 clean-room rewrite and records, in the repository:
 
 - that the features added since 13.1.0 — FREE edges, culverts, bridges, breaklines, Wu eddy
   viscosity, depth-varying n with ice, rainfall, weirs/roads/gates/pumps, and the later DG2
-  work through Boann 17.1.4 (p-adaptivity, the GPU wet-window fix, breakline weir
+  work through Boann 17.1.6 (p-adaptivity, the GPU wet-window fix, breakline weir
   coefficients, the point-inflow time-step rule, rain kept on deep water, optional
   precision, the water-level edge rules, shared culvert and pump draws, partly FREE sides,
   breaches through breaklines, eddy viscosity at levees and gates, the FREE-edge
-  outflow floor, dry-cell shortcuts, and CPU row sharing) — are the same clean-room code, or
+  outflow floor, dry-cell shortcuts, CPU row sharing, one CPU thread team per batch of steps, and the
+  Windows 4/3-power shortcut) — are the same clean-room code, or
 - what was rewritten and where.
 
 `docs/dg2-signoff-technical-record.md` sets this out per feature and leaves a concrete

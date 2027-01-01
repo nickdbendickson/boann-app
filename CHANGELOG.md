@@ -2,6 +2,11 @@
 
 ## 0.7.0
 
+- Boann 17.1.6 (boann repo a311b80), was 17.1.4. Floods on the CPU run faster, with the same
+  result files. 17.1.5 keeps one team of threads for a batch of steps (Windows gains most);
+  17.1.6 works out the friction's 4/3 power without the slow `powf` of some Windows compilers
+  (fv, fv2, fv2h, DG2, fvq and sub-grid FV; acc does not use it). The GPU kernels are not
+  touched. Existing studies' depths, extents, arrivals and speeds do not move.
 - Boann 17.1.4 (boann repo 70a336e), was 17.0.11. What each version changed is in
   `vendor/boann/boann/hydro/version.py`. 17.1.0 adds automatic crests (`autocrest`, off by
   default); the app does not write the word, so no study uses it. NIT, accq and fvq stop on

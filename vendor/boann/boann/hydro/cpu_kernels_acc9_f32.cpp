@@ -12,6 +12,16 @@
 // by the row accumulators, not by which core ran a row.
 #include "kernels_acc9.metal"
 
+// three helpers stay calls in the loops that mf_rows builds (cpu_kernels_acc9.cpp says why)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wattributes"
+__attribute__((noinline)) extern decltype(a9_bridge) a9_bridge;
+__attribute__((noinline)) extern decltype(a9_culverts) a9_culverts;
+__attribute__((noinline)) extern decltype(a9_share) a9_share;
+#pragma GCC diagnostic pop
+#endif
+
 // -- cells with nothing to do (Boann 17.1.4; speed only, the CPU build only) ----------------------
 // Most cells of a tile that runs are dry ground beside the water: on a valley flood two of three.
 // Each of the four cell kernels went through every one of them, every step, to write what was
@@ -211,7 +221,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
     std::vector<uint> busy;
     bool ask = true;                     // work out the idle cells at the next step
 #endif
-    for (int s = 0; s < nsteps; ++s) {
+    mf_batch(nsteps, [&](int) {      // one team of threads for the batch (mf_shim.h)
         a9_dispatch<k_head>(b, p, 1, 1);
         a9_dispatch<k_tiles>(b, p, ((p.c0 + p.wc) >> A9_TSH) - (p.c0 >> A9_TSH) + 1,
                              ((p.r0 + p.wr) >> A9_TSH) - (p.r0 >> A9_TSH) + 1);
@@ -238,7 +248,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         if (p.n_culv != 0u) a9_dispatch<k_draw>(b, p, 1, 1);
         a9_dispatch<k_update>(b, p, p.wc, p.wr, &plan, skip);
         a9_dispatch<k_obs>(b, p, p.wc, p.wr, &plan, skip);
-    }
+    });
     return 0;
 }
 }

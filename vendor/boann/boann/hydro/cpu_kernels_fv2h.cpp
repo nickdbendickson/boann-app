@@ -44,7 +44,7 @@ int mf_params_size(void) { return (int)sizeof(Params); }
 int mf_run_batch(void** b, const Params* pp, int nsteps) {
     const Params& p = *pp;
     const uint nsh = mf_share_cells((const uint*)b[11], (const float*)b[15], p);
-    for (int s = 0; s < nsteps; ++s) {
+    mf_batch(nsteps, [&](int) {      // one team of threads for the batch (mf_shim.h)
         mf_dispatch<k_begin_fv2h>(b, p, 1, 1);
         if (p.n_culv != 0u) {
             mf_dispatch<k_culv_rate_fv2>(b, p, p.n_culv, 1);
@@ -58,7 +58,7 @@ int mf_run_batch(void** b, const Params* pp, int nsteps) {
         }
         mf_dispatch<k_cont_fv2h>(b, p, p.wc, p.wr);
         mf_dispatch<k_end_fv2h>(b, p, 1, 1);
-    }
+    });
     return 0;
 }
 
@@ -72,7 +72,7 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
     mf_plan plan;
     size_t cells = (size_t)p.wr * p.wc;
     if (chunk < 1) chunk = nsteps > 0 ? nsteps : 1;
-    for (int s = 0; s < nsteps; ++s) {
+    mf_batch(nsteps, [&](int s) {
         if (s % chunk == 0) {
             mf_dispatch<k_tclear_fv2>(b, p, ntx, nty);
             mf_dispatch<k_tseed_fv2>(b, p, p.wc, p.wr);
@@ -103,7 +103,7 @@ long long mf_run_batch_tiles(void** b, const Params* pp, int nsteps, int chunk) 
         mf_dispatch<k_cont_fv2h>(b, p, p.wc, p.wr, &plan);
         mf_dispatch<k_end_fv2h>(b, p, 1, 1);
         run += (long long)cells;
-    }
+    });
     return run;
 }
 }
