@@ -17,6 +17,7 @@ import os
 
 import numpy as np
 
+from . import autocrest as atc
 from . import bc9
 from . import breach_trigger as btr
 from . import breakline as brk
@@ -61,6 +62,8 @@ def _setf(st, k, v):
 
 class Deck:
     """The inputs of one .par file."""
+
+    AUTOCREST = True         # automatic crests (autocrest.py) go on the deck's own grid
 
     def __init__(self, par_path):
         wd = os.path.dirname(os.path.abspath(par_path))
@@ -215,6 +218,16 @@ class Deck:
                 raise EngineError(str(e))
             except OSError as e:
                 raise EngineError("cannot read the breakline file: {}".format(e))
+        # automatic crests (autocrest.py), off unless asked for; sub-grid FV puts its own on the
+        # coarse faces
+        if self.AUTOCREST and atc.asked(par):
+            try:
+                self.crest = atc.load(par, wd, grid, self.z, self.crest,
+                                      notes=self.breakline_warnings)
+            except brk.BreaklineError as e:
+                raise EngineError(str(e))
+            except (OSError, ValueError) as e:
+                raise EngineError("cannot read the autocrest DEM: {}".format(e))
         # culverts (culvert.py): FV1, FV2 and DG2 run them; sub-grid FV refuses them
         self.culverts, self.culvert_settings = [], None
         if has("culvertfile"):

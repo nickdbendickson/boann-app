@@ -26,9 +26,28 @@
 #define atomic_uint uint
 #define memory_order_relaxed 0
 #define atomic_fetch_add_explicit(a, v, o) atomic_add((volatile __global uint*)(a), (v))
-#define atomic_fetch_max_explicit(a, v, o) atomic_max((volatile __global uint*)(a), (v))
-#define atomic_fetch_min_explicit(a, v, o) atomic_min((volatile __global uint*)(a), (v))
-#define atomic_fetch_or_explicit(a, v, o) atomic_or((volatile __global uint*)(a), (v))
+// A shared word that the work-items of a dispatch only raise (the next step's wave speed, a side of
+// the wet box, a tile's mark), only lower or only set bits in is read first, and the atomic is called
+// only when this work-item's value would move the word (Boann 17.1.2). The word moves one way
+// within a dispatch, so a value that does not move the word as read cannot move the word as it now
+// is: the word ends as it did when every work-item called the atomic. Before, each wet work-item
+// (each subgroup's first, in the subgroup build) wrote the same few addresses, one after another.
+// The CPU build's atomics look first too (mf_shim.h). No kernel reads what the atomic returns.
+static inline uint mf_fetch_max(volatile __global uint* a, uint v) {
+    uint o = *a;
+    return v > o ? atomic_max(a, v) : o;
+}
+static inline uint mf_fetch_min(volatile __global uint* a, uint v) {
+    uint o = *a;
+    return v < o ? atomic_min(a, v) : o;
+}
+static inline uint mf_fetch_or(volatile __global uint* a, uint v) {
+    uint o = *a;
+    return (o & v) != v ? atomic_or(a, v) : o;
+}
+#define atomic_fetch_max_explicit(a, v, o) mf_fetch_max((volatile __global uint*)(a), (v))
+#define atomic_fetch_min_explicit(a, v, o) mf_fetch_min((volatile __global uint*)(a), (v))
+#define atomic_fetch_or_explicit(a, v, o) mf_fetch_or((volatile __global uint*)(a), (v))
 
 #if defined(MF_CL_SUBGROUPS)
 // A device with subgroups (Intel Arc and most GPUs; opencl_backend picks it, OpenCL C 2.0+ and no

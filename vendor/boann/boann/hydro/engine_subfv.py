@@ -24,6 +24,7 @@ import numpy as np
 from . import deckio as bl
 from . import precision as pr
 from . import backends as be
+from . import autocrest as atc
 from . import bc9
 from . import breakline as brk
 from . import bridge as brg
@@ -35,7 +36,8 @@ from . import fvdeck as mfe
 from . import engine_fv as mff
 
 NAME = "Boann, sub-grid finite volume (coarse HLLC with LiDAR sub-cells, on the GPU via Metal)"
-VERSION = "0.6.1"   # 0.6.1 (Boann 17.0.5): the outflow floor of a FREE edge stops at the wave speed; a flood that still sped up there left a false spike behind the edge.
+VERSION = "0.6.2"   # 0.6.2 (Boann 17.1.1): about a third of the memory on a large fine grid (grids filled in place and let go once read, tables and level look-up some rows at a time, result grids written one at a time); every result file is the same.
+# was: VERSION = "0.6.1"   # 0.6.1 (Boann 17.0.5): the outflow floor of a FREE edge stops at the wave speed; a flood that still sped up there left a false spike behind the edge.
 # was: VERSION = "0.6.0"   # 0.6.0 (Boann 17.0.0): FREE is taken per edge cell, links that share a cell are held to the water it has; 0.5.1 (Boann 16.0.2): the step also counts the wave speed of the depth a point source reaches in it (mf_src_dt_sub), so the first step of an inflow on dry ground no longer stands the water of a whole initial_tstep up in the source cell.
 # was: VERSION = "0.5.0"    # 0.5.0 (Boann 14.17.0): a breakline can carry its own weir coefficient (`weir_c`, or `breakline_weir_c` for the deck; breakline.py). Where that cap binds, the upstream cell keeps the full water pressure on the crest. Off by default: without it every result is bit for bit as before.
 # was: VERSION = "0.4.1"   # 0.4.1 (Boann 14.14.1): reports initial_volume_m3 (see engine_fv 0.15.1); no computed result moves. 0.4.0 (Boann 14.11.0): weirs / roads / gates / pumps, culverts, bridges and breaklines on the coarse grid (no existing result moves). 0.3.0 (Boann 14.0.0): FREE edge face against a ghost on the falling ground, floor capped by the bed fall (results move at FREE edges)
@@ -60,6 +62,8 @@ _f, _setf = mfe._f, mfe._setf
 class Deck(mfe.Deck):
     """An ordinary Runner deck, plus the sub-grid coarsening factor r (deck keyword 'subgrid')."""
 
+    AUTOCREST = False        # the engine puts them on the coarse faces, not on the deck's own grid
+
     def __init__(self, par_path):
         super().__init__(par_path)
         r = int(self.par.get("subgrid", DEFAULT_R))
@@ -70,7 +74,10 @@ class Deck(mfe.Deck):
 
 
 class Engine:
-    def __init__(self, deck, backend):
+    def __init__(self, deck, backend, lean=False):
+        """lean: the deck's own ground, roughness and start-depth grids are let go (set to None)
+        as soon as the engine has taken them over, so a large 2 m grid is not held twice. The
+        ground stays in dem_fine. No result depends on it (Boann 17.1.1)."""
         self.d = d = deck
         self.b = backend
         r = self.r = d.subgrid_r
@@ -80,28 +87,44 @@ class Engine:
         nyp = ((nyf + r - 1) // r) * r
         nxp = ((nxf + r - 1) // r) * r
         self.nyp, self.nxp = nyp, nxp
-        hi = float(d.z[d.valid].max()) + 1000.0 if d.valid.any() else 1000.0
+        # Boann 17.1.1: the grids are filled in place and let go once read, and the tables are
+        # built some rows at a time (subgrid.row_chunks). A 2 m grid of a long valley has over a
+        # hundred million cells, and every spare copy of it is a gigabyte.
+        hi = (float(np.max(d.z, where=d.valid, initial=-np.inf)) + 1000.0 if d.valid.any()
+              else 1000.0)
         dem = np.full((nyp, nxp), hi)
-        dem[:nyf, :nxf] = np.where(d.valid, d.z, hi)
-        nn = np.full((nyp, nxp), 0.03)
-        nn[:nyf, :nxf] = d.n
+        np.copyto(dem[:nyf, :nxf], d.z, where=d.valid)
+        if (nyp, nxp) == (nyf, nxf) and d.n.dtype == np.float64:
+            nn = d.n                                       # no padding: read as it is
+        else:
+            nn = np.full((nyp, nxp), 0.03)
+            nn[:nyf, :nxf] = d.n
         vpad = np.zeros((nyp, nxp), bool)
         vpad[:nyf, :nxf] = d.valid
-        h0p = np.zeros((nyp, nxp))
-        h0p[:nyf, :nxf] = np.where(d.valid, d.h0, 0.0)
-        self.dem_fine = dem
+        nyc, nxc = nyp // r, nxp // r
         dxf = d.dx
+        # initial volume: the fine start water placed in each coarse cell (asub = dxf^2)
+        v0 = np.zeros((nyc, nxc))
+        if d.h0.any():
+            h0p = np.zeros((nyp, nxp))
+            np.copyto(h0p[:nyf, :nxf], d.h0, where=d.valid)
+            v0 = (dxf * dxf) * h0p.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
+            del h0p
+        if lean:
+            d.n = d.h0 = None
+        self.dem_fine = dem
         dxc = dxf * r
         self.dxc = dxc
         # fine_shape: the open-edge profiles come from the deck's true last row / column, not the pad
-        t = self.t = sg.build_from_fine(dem, nn, dxc, r, fine_shape=(nyf, nxf))
-        nyc, nxc = t.ny, t.nx
+        t = self.t = sg.build_from_fine(dem, nn, dxc, r, fine_shape=(nyf, nxf), csum=False)
+        del nn
         self.nyc, self.nxc = nyc, nxc
         # a coarse cell is active if any of its fine sub-cells is valid
         okc = vpad.reshape(nyc, r, nxc, r).any(axis=(1, 3))
         self.okc = okc
         self.share = vpad.reshape(nyc, r, nxc, r).mean(axis=(1, 3))    # of the cell, inside the grid
         zfx, nf2x, zfy, nf2y = sg.all_faces(t)
+        t.zfx = t.nf2x = t.zfy = t.nf2y = None      # the all-faces copies are the ones used from here
         # a side that is FREE on some cells only: the others' sub-edges stand as high as a NoData
         # cell's do (hi), so the coarse edge face passes water over its FREE sub-edges alone
         for side, shut in mfe.shut_cells(d).items():
@@ -111,6 +134,19 @@ class Engine:
         # culverts, pumps, bridges, breaklines and weirs / roads / gates on the coarse grid
         self.notes = []
         self._place(d, t, okc)
+        if atc.asked(d.par):
+            # automatic crests (autocrest.py): where the lowest pass between two coarse cells stands
+            # over the lowest sub-edge between them
+            try:
+                self.crest = atc.load(d.par, d.wd, self.cgrid, t.zbed, self.crest,
+                                      base=(zfx.min(axis=2), zfy.min(axis=2)),
+                                      notes=d.breakline_warnings)
+            except brk.BreaklineError as e:
+                raise EngineError(str(e))
+            except (OSError, ValueError) as e:
+                raise EngineError("cannot read the autocrest DEM: {}".format(e))
+        if lean:
+            d.z = None                                # dem_fine holds the ground from here
         if self.crest:
             # a breakline face is reconstructed on its crest: each sub-edge's sill is raised to it
             # (FV1's Audusse crest reconstruction per sub-edge; the cells' bed source sees it too)
@@ -177,8 +213,7 @@ class Engine:
         a["hmax"][:] = 0.0
         a["tmax"][:] = NODATA
         a["arr"][:] = NODATA
-        # initial volume: the fine start water placed in each coarse cell (asub = dxf^2)
-        v0 = (dxf * dxf) * h0p.reshape(nyc, r, nxc, r).sum(axis=(1, 3))
+        del zfx, nf2x, zfy, nf2y
         a["V"][:] = np.where(okc, v0, 0.0).reshape(-1)
         off = 0
         for k, (_, ts, qs) in enumerate(self.series):
@@ -310,7 +345,7 @@ class Engine:
 
     def eta2(self):
         V = self.a["V"].reshape(self.nyc, self.nxc)
-        e = sg.invert_eta(V, self.t.s, self.t.csum, self.t.asub)
+        e = sg.invert_eta(V, self.t.s, None, self.t.asub)
         return np.where(self.okc, e, self.t.zbed)
 
     def depth2(self):
@@ -368,7 +403,7 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", prec
 
 
 def _run(d, bk, progress, cancel, say):
-    eng = Engine(d, bk)
+    eng = Engine(d, bk, lean=True)
     a = eng.a
     r = eng.r
     nyf, nxf = eng.nyf, eng.nxf
@@ -479,26 +514,45 @@ def _run(d, bk, progress, cancel, say):
     finally:
         mass_f.close()
 
-    # downscale the time-maxima to the deck's native (fine) resolution
+    # downscale the time-maxima to the deck's native (fine) resolution. One grid at a time, masked
+    # in place and let go once written (Boann 17.1.1): six fine grids held together were the
+    # largest memory of the whole run.
     valid = d.valid
-    hmax_c = a["hmax"].reshape(eng.nyc, eng.nxc).astype(np.float64)
-    eta_max_c = hmax_c + eng.t.zbed                       # max water-surface elevation per coarse cell
+    nyc, nxc = eng.nyc, eng.nxc
+    cells = nyc * nxc
+
+    def coarse(x):
+        return x.reshape(nyc, nxc).astype(np.float64)
+
+    def up(x):
+        return np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:nyf, :nxf]
+
+    def put(ext, g, mask, fmt="%.3f"):
+        np.copyto(g, NODATA, where=~mask)                # g is this call's own grid
+        bl._write_asc(root + ext, g, xll, yll, dx, fmt=fmt)
+
+    eta_max_c = coarse(a["hmax"]) + eng.t.zbed            # max water-surface elevation per coarse cell
     fd_max = sg.fine_depth(eta_max_c, eng.dem_fine, r)[:nyf, :nxf]
-    up = lambda x: np.repeat(np.repeat(x, r, axis=0), r, axis=1)[:nyf, :nxf]
-    cells = eng.nyc * eng.nxc
-    vmax_f = up(a["vmax"][:cells].reshape(eng.nyc, eng.nxc).astype(np.float64))
-    dv_c = a["vmax"][cells:].reshape(eng.nyc, eng.nxc).astype(np.float64)
-    arr_f = sg.fine_arrival(a["arr"], eng.dem_fine, eng.nyc, eng.nxc, r)[:nyf, :nxf]   # per fine pixel (7.0.0)
-    tmax_f = up(a["tmax"].reshape(eng.nyc, eng.nxc).astype(np.float64))
     wetf = fd_max > DRY_M
-    dv_f = np.minimum(up(dv_c), fd_max * vmax_f)
-    dv_f = np.where(wetf, dv_f, 0.0)
+    wet = valid & wetf
     bl._write_asc(root + ".max", np.where(valid, fd_max, NODATA), xll, yll, dx)
-    bl._write_asc(root + ".maxVc", np.where(valid, vmax_f, NODATA), xll, yll, dx)
-    bl._write_asc(root + ".maxDV", np.where(valid, dv_f, NODATA), xll, yll, dx)
-    bl._write_asc(root + ".inittm", np.where(valid & wetf, arr_f, NODATA), xll, yll, dx, fmt="%.4f")
-    bl._write_asc(root + ".maxtm", np.where(valid & wetf, tmax_f, NODATA), xll, yll, dx, fmt="%.4f")
-    bl._write_asc(root + ".mxe", np.where(valid & wetf, d.z + fd_max, NODATA), xll, yll, dx)
+    vmax_c = coarse(a["vmax"][:cells])
+    put(".maxVc", up(vmax_c), valid)
+    dv_f = up(coarse(a["vmax"][cells:]))
+    for i0, i1 in sg.row_chunks(nyc, nxc * r * r):       # dv = min(peak d x v, peak d x peak v)
+        f0, f1 = i0 * r, min(i1 * r, nyf)
+        if f0 >= f1:
+            break
+        v = np.repeat(np.repeat(vmax_c[i0:i1], r, axis=0), r, axis=1)[:f1 - f0, :nxf]
+        np.minimum(dv_f[f0:f1], fd_max[f0:f1] * v, out=dv_f[f0:f1])
+    np.copyto(dv_f, 0.0, where=~wetf)
+    put(".maxDV", dv_f, valid)
+    del dv_f, vmax_c
+    put(".inittm", sg.fine_arrival(a["arr"], eng.dem_fine, nyc, nxc, r)[:nyf, :nxf], wet,
+        "%.4f")                                          # per fine pixel (7.0.0)
+    put(".maxtm", up(coarse(a["tmax"])), wet, "%.4f")
+    put(".mxe", eng.dem_fine[:nyf, :nxf] + fd_max, wet)   # dem_fine is the deck's ground where valid
+    del fd_max, wetf, wet
 
     vol = eng.volume()
     wall = time.time() - t_start

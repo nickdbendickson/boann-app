@@ -31,7 +31,7 @@ import re
 
 # every word some Boann solver or tool reads from a deck, or answers with a message of its own
 READ = frozenset("""
-1dfriction advection arrival_bands arrival_depths bcifile bdyfile breachfile breakline_heights
+1dfriction advection arrival_bands arrival_depths autocrest autocrest_rise bcifile bdyfile breachfile breakline_heights
 breakline_weir_c breakline_width breaklinedem breaklinefile bridge_rules bridgefile cfl cn cnfile
 crs culvert_blockage culvert_blockage_method culvert_blockage_trigger culvert_coupling culvert_drawcap
 culvert_eqcap culvert_patch_depth culvert_relax culvert_sense culvertfile demfile depthoff dirroot
@@ -53,7 +53,7 @@ theta upwind visc xy_units z_units
 # compares this list with the TOML case's). qt_blockmap names files a run writes
 FILES = ("demfile", "startfile", "manningfile", "bcifile", "bdyfile", "gaugefile", "rainfall",
          "breachfile", "pointfile", "flowlines", "restartfile", "crs", "reservoirfile",
-         "culvertfile", "bridgefile", "breaklinefile", "breaklinedem", "structurefile", "icefile",
+         "culvertfile", "bridgefile", "breaklinefile", "breaklinedem", "autocrest", "structurefile", "icefile",
          "nclassfile", "ndepthfile", "cnfile", "ga_ksfile", "ga_psifile", "ga_dthetafile",
          "frozen_capfile", "return_fracfile", "snowmelt", "snow_tempfile", "swefile", "qt_areas",
          "qt_levels")

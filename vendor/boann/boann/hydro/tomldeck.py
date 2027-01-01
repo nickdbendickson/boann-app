@@ -129,6 +129,7 @@ PATHS = {("domain", "dem"): "DEMfile", ("domain", "roughness_file"): "manningfil
          ("sources", "reservoir"): "reservoirfile",
          ("sources", "culverts"): "culvertfile", ("sources", "bridges"): "bridgefile",
          ("sources", "breaklines"): "breaklinefile", ("sources", "breakline_dem"): "breaklinedem",
+         ("sources", "autocrest"): "autocrest",
          ("sources", "structures"): "structurefile",
          ("sources", "ice"): "icefile", ("domain", "roughness_classes"): "nclassfile",
          ("domain", "roughness_depth_table"): "ndepthfile",

@@ -51,6 +51,7 @@ import numpy as np
 from . import deckio as bl
 from . import precision as pr
 from . import roughness as rough
+from . import autocrest as atc
 from . import backends as be
 from . import breakline as brk
 from . import bridge as brg
@@ -586,6 +587,9 @@ def run_par(par_path, progress=None, cancel=None, log=None, backend="auto", leve
             log(msg)
 
     deck = Deck(par_path)
+    why = atc.refuse(deck.par, "quadtree FV1")
+    if why:
+        raise mfe.EngineError(why)
     deck.boann_par_path = os.path.abspath(par_path)
     bl.enforce_si(deck.par, os.path.dirname(deck.boann_par_path))   # SI gate: not CLI-only (L1)
     rough.refuse(deck, "Boann quadtree FV1 (fvq)")

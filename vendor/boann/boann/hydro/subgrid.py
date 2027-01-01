@@ -56,7 +56,20 @@ class Tables:
         self.edges = edges
 
 
-def build_from_fine(dem_fine, n_fine, dx, r, fine_shape=None):
+AT_ONCE = 1 << 22     # values worked on at a time where a whole 2 m grid's would not fit in memory
+
+
+def row_chunks(ny, per_row):
+    """(first, end) coarse rows, about AT_ONCE values at a time. The tables, the level from the
+    volume and the downscaling are all per cell, so working through them in rows of cells gives the
+    same numbers bit for bit as the whole grid at once, without the whole grid's temporaries
+    (Boann 17.1.1)."""
+    step = max(1, AT_ONCE // max(int(per_row), 1))
+    for i0 in range(0, ny, step):
+        yield i0, min(ny, i0 + step)
+
+
+def build_from_fine(dem_fine, n_fine, dx, r, fine_shape=None, csum=True):
     """Build sub-grid tables from a fine DEM and roughness grid.
 
     dem_fine, n_fine : (ny*r, nx*r) fine bed elevation (m) and Manning n.
@@ -66,6 +79,8 @@ def build_from_fine(dem_fine, n_fine, dx, r, fine_shape=None):
                        padding). The south and east domain-edge profiles are then read from the last
                        true row / column, not from the padding: a padded edge would otherwise be a
                        wall of padding and an open (FREE) edge could never drain. None = not padded.
+    csum             : False leaves Tables.csum out (None): invert_eta then sums each cell's
+                       sub-elevations as it goes, which saves a grid the size of the fine DEM.
     """
     dem = np.asarray(dem_fine, float)
     nn = np.asarray(n_fine, float)
@@ -81,14 +96,19 @@ def build_from_fine(dem_fine, n_fine, dx, r, fine_shape=None):
                 and dem.shape[1] - R < true_cols <= dem.shape[1]):
             raise ValueError("fine_shape must be the padded shape less under r rows / columns")
     # (ny, nx, r, r) blocks -> (ny, nx, m) sorted sub-elevations
-    blk = dem.reshape(ny, R, nx, R).transpose(0, 2, 1, 3).reshape(ny, nx, R * R)
-    s = np.sort(blk, axis=-1)
-    csum = np.cumsum(s, axis=-1)
+    # and the plan-area-mean Manning n per cell, some rows of cells at a time (row_chunks)
+    s = np.empty((ny, nx, R * R))
+    ncell = np.empty((ny, nx))
+    for i0, i1 in row_chunks(ny, nx * R * R):
+        c = i1 - i0
+        blk = dem[i0 * R:i1 * R].reshape(c, R, nx, R).transpose(0, 2, 1, 3).reshape(c, nx, R * R)
+        s[i0:i1] = np.sort(blk, axis=-1)
+        nblk = nn[i0 * R:i1 * R].reshape(c, R, nx, R).transpose(0, 2, 1, 3)   # (c, nx, r_row, r_col)
+        ncell[i0:i1] = nblk.reshape(c, nx, R * R).mean(-1)
+    csum = np.cumsum(s, axis=-1) if csum else None
     asub = (dx / R) ** 2
     zbed = s[:, :, 0].copy()
     zbank = s[:, :, -1].copy()
-    nblk = nn.reshape(ny, R, nx, R).transpose(0, 2, 1, 3)   # (ny, nx, r_row, r_col)
-    ncell = nblk.reshape(ny, nx, R * R).mean(-1)            # plan-area-mean Manning n per cell
     # x-face between coarse cols j and j+1: the shared vertical edge, r sub-rows tall. Left cell's
     # east sub-column is fine col (j*R + R-1); right cell's west sub-column is fine col ((j+1)*R).
     left_e = dem[:, R - 1::R][:, :-1]             # (ny*R, nx-1) east edge of each left cell
@@ -135,9 +155,22 @@ def invert_eta(V, s, csum, asub):
     V(eta) is piecewise linear and increasing with breakpoints at the sorted sub-elevations s.
     On the segment above the k-th sub-cell, k+1 sub-cells are wet and
         V = asub * ((k+1) eta - sum_{j<=k} s[j])   ->   eta = (V/asub + csum[k]) / (k+1).
+    csum None: the running sums are made here from s. A large grid is worked through some rows
+    of cells at a time (row_chunks); the numbers are the same either way.
     """
-    m = s.shape[-1]
     V0 = np.maximum(np.asarray(V, float), 0.0)
+    if s.ndim != 3 or V0.shape != s.shape[:2] or s.size <= AT_ONCE:
+        return _invert(V0, s, csum, asub)
+    out = np.empty(V0.shape)
+    for i0, i1 in row_chunks(s.shape[0], s.shape[1] * s.shape[2]):
+        out[i0:i1] = _invert(V0[i0:i1], s[i0:i1], None if csum is None else csum[i0:i1], asub)
+    return out
+
+
+def _invert(V0, s, csum, asub):
+    if csum is None:
+        csum = np.cumsum(s, axis=-1)
+    m = s.shape[-1]
     kk = np.arange(m)
     pref = csum - s                                  # sum_{j<k} s[j]
     Vb = asub * (kk * s - pref)                      # V at each breakpoint eta = s[k]
@@ -189,7 +222,10 @@ def fine_depth(eta, dem_fine, r):
     dem = np.asarray(dem_fine, float)
     r = int(r)
     up = np.repeat(np.repeat(eta, r, axis=0), r, axis=1)
-    return np.maximum(up - dem, 0.0)
+    if up.shape != dem.shape:
+        return np.maximum(up - dem, 0.0)
+    np.subtract(up, dem, out=up)                     # in place: one fine grid, not three
+    return np.maximum(up, 0.0, out=up)
 
 
 # --- face stage curves ----------------------------------------------------------------------------
@@ -216,11 +252,18 @@ def fine_arrival(arr, dem_fine, nyc, nxc, r):
     pixel takes the slot of its own rank in its cell (np.sort order, ties broken as argsort's
     stable order, so equal pixels share the same threshold and time)."""
     m = r * r
-    blk = np.asarray(dem_fine)[:nyc * r, :nxc * r].reshape(nyc, r, nxc, r).transpose(0, 2, 1, 3)
-    blk = blk.reshape(nyc, nxc, m)
-    rank = np.empty((nyc, nxc, m), dtype=np.int64)
-    np.put_along_axis(rank, np.argsort(blk, axis=-1, kind="stable"),
-                      np.broadcast_to(np.arange(m), (nyc, nxc, m)), axis=-1)
-    slots = np.asarray(arr, dtype=np.float64).reshape(nyc, nxc, m)
-    fine = np.take_along_axis(slots, rank, axis=-1)
-    return fine.reshape(nyc, nxc, r, r).transpose(0, 2, 1, 3).reshape(nyc * r, nxc * r)
+    dem = np.asarray(dem_fine)
+    slots = np.asarray(arr).reshape(nyc, nxc, m)
+    out = np.empty((nyc * r, nxc * r))
+    kk = np.arange(m)
+    for i0, i1 in row_chunks(nyc, nxc * m):          # some rows of cells at a time
+        c = i1 - i0
+        blk = dem[i0 * r:i1 * r, :nxc * r].reshape(c, r, nxc, r).transpose(0, 2, 1, 3)
+        blk = blk.reshape(c, nxc, m)
+        rank = np.empty((c, nxc, m), dtype=np.int64)
+        np.put_along_axis(rank, np.argsort(blk, axis=-1, kind="stable"),
+                          np.broadcast_to(kk, (c, nxc, m)), axis=-1)
+        fine = np.take_along_axis(np.asarray(slots[i0:i1], dtype=np.float64), rank, axis=-1)
+        out[i0 * r:i1 * r] = fine.reshape(c, nxc, r, r).transpose(0, 2, 1, 3).reshape(c * r,
+                                                                                    nxc * r)
+    return out
